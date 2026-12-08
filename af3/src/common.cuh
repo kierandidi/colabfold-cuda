@@ -764,7 +764,7 @@ inline std::vector<std::tuple<std::string, BRec, std::vector<double>>> blobRecor
     b.elements = n;
     if (r.dtype == "float32") b.kind = 0;
     else if (r.dtype == "float16") b.kind = 1;
-    else if (r.dtype == "uint16") b.kind = 7;
+    else if (r.dtype == "uint16" || r.dtype == "bfloat16") b.kind = 7;
     else if (r.dtype == "int8") {
       auto sc = recs.find(name + "__q_scale");
       if (sc == recs.end() || sc->second.dtype != "float32" || r.shape.empty() || sc->second.file != r.file) {
