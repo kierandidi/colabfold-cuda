@@ -45,13 +45,11 @@ static const char* USAGE =
     "  --ensemble=<K>    average over K document realisations (default 1)\n"
     "  --seed=<N>        the realisations' seed (default 0)\n"
     "  --top=<N>         keep only the N highest-scoring pairs in contacts.json (default all)\n"
-    "  --weights=<dir>   the exported weights (default weights/ beside the binary)\n"
+    "  --weights=<dir>   the exported weights (default weights/mfold/ beside the binary)\n"
     "\n"
     "PRECISION AND DIAGNOSTICS\n"
     "  --fast            tensor cores in the projections (the default)\n"
     "  --exact           float32 throughout, for the oracle arm\n"
-    "  --oracle=<dir>    a reference dump (model.idx/model.bin) to compare against\n"
-    "  --check           with --oracle, print the residual of every stage and exit non-zero past its bound\n"
     "  --mem             the device memory each stage holds\n"
     "\n"
     "The weights are not in the checkout. Export them once:\n"
@@ -270,13 +268,22 @@ static int foldOne(const mfold::Config& c, const std::vector<int>& aa, const std
   return 0;
 }
 
+// weights/mfold beside the binary. weights/ itself is cf-msap's, and is read only if it holds an older export of this model
+static std::string defaultWeights() {
+  char self[4096];
+  ssize_t n = readlink("/proc/self/exe", self, sizeof self - 1);
+  std::string dir = n > 0 ? std::string(self, n) : ".", first;
+  dir = dir.substr(0, dir.rfind('/')) + "/weights";
+  std::getline(std::ifstream(dir + "/model.idx"), first);
+  return first.rfind("t f/mfold/", 0) == 0 && access((dir + "/mfold/model.idx").c_str(), R_OK) != 0 ? dir : dir + "/mfold";
+}
+
 int main(int argc, char** argv) {
   processSettings(argc, argv);
   FAST = true;
-  std::string seqArg, fasta, out = "mfold-out", name, weights, oracle, idsArg, probe, batch;
+  std::string seqArg, fasta, out = "mfold-out", name, weights, idsArg, probe, batch;
   int ensemble = 1, top = 0;
   uint64_t seed = 0;
-  bool check = false;
   for (int i = 1; i < argc; ++i)
     if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) { fputs(USAGE, stdout); return 0; }
   for (int i = 1; i < argc; ++i) {
@@ -288,11 +295,9 @@ int main(int argc, char** argv) {
     else if (!strncmp(argv[i], "--seed=", 7)) seed = strtoull(argv[i] + 7, nullptr, 10);
     else if (!strncmp(argv[i], "--top=", 6)) top = atoi(argv[i] + 6);
     else if (!strncmp(argv[i], "--weights=", 10)) weights = argv[i] + 10;
-    else if (!strncmp(argv[i], "--oracle=", 9)) oracle = argv[i] + 9;
     else if (!strncmp(argv[i], "--ids=", 6)) idsArg = argv[i] + 6;
     else if (!strncmp(argv[i], "--probe=", 8)) probe = argv[i] + 8;
     else if (!strncmp(argv[i], "--batch=", 8)) batch = argv[i] + 8;
-    else if (!strcmp(argv[i], "--check")) check = true;
     else if (!strcmp(argv[i], "--exact")) FAST = false;
     else if (!strcmp(argv[i], "--fast")) {}
     else { fprintf(stderr, "Error: unknown flag %s\n\n%s", argv[i], USAGE); return 1; }
@@ -308,11 +313,7 @@ int main(int argc, char** argv) {
         if (into && sscanf(tag, "%d", &v) == 1) into->push_back(v);
       }
       fclose(f); }
-    if (weights.empty()) {
-      char self[4096]; ssize_t n = readlink("/proc/self/exe", self, sizeof self - 1);
-      std::string dir = n > 0 ? std::string(self, n) : ".";
-      weights = dir.substr(0, dir.rfind('/')) + "/weights";
-    }
+    if (weights.empty()) weights = defaultWeights();
     M.load(weights);
     CB(cublasCreate(&H)); CB(cublasSetStream(H, STREAM));
     CB(cublasSetMathMode(H, FAST ? CUBLAS_TF32_TENSOR_OP_MATH : CUBLAS_PEDANTIC_MATH));
@@ -351,11 +352,7 @@ int main(int argc, char** argv) {
       j = idsArg.find(',', i); if (j == std::string::npos) j = idsArg.size();
       want.push_back(atoi(idsArg.substr(i, j - i).c_str()));
     }
-    if (weights.empty()) {
-      char self[4096]; ssize_t n = readlink("/proc/self/exe", self, sizeof self - 1);
-      std::string dir = n > 0 ? std::string(self, n) : ".";
-      weights = dir.substr(0, dir.rfind('/')) + "/weights";
-    }
+    if (weights.empty()) weights = defaultWeights();
     M.load(weights);
     CB(cublasCreate(&H)); CB(cublasSetStream(H, STREAM));
     CB(cublasSetMathMode(H, FAST ? CUBLAS_TF32_TENSOR_OP_MATH : CUBLAS_PEDANTIC_MATH));
@@ -389,19 +386,13 @@ int main(int argc, char** argv) {
   if (L > RING) { fprintf(stderr, "Error: %d residues is past contacts-v1's %d-index ring\n", L, RING); return 1; }
   if (name.empty()) name = "sequence";
 
-  if (weights.empty()) {      // beside the binary, as the other ports
-    char self[4096];
-    ssize_t n = readlink("/proc/self/exe", self, sizeof self - 1);
-    std::string dir = n > 0 ? std::string(self, n) : ".";
-    weights = dir.substr(0, dir.rfind('/')) + "/weights";
-  }
+  if (weights.empty()) weights = defaultWeights();
   if (access((weights + "/model.idx").c_str(), R_OK) != 0) {
     fprintf(stderr, "Error: no MarinFold weights in %s: export them first with\n"
                     "  python3 dev/tools/export_mfold.py\n", weights.c_str());
     return 1;
   }
   M.load(weights);
-  if (!oracle.empty()) M.load(oracle);
   CB(cublasCreate(&H));
   CB(cublasSetStream(H, STREAM));
   CB(cublasSetMathMode(H, FAST ? CUBLAS_TF32_TENSOR_OP_MATH : CUBLAS_PEDANTIC_MATH));
@@ -433,7 +424,6 @@ int main(int argc, char** argv) {
   double secs = 0;
   if (int rc = foldOne(c, aa, name, out, ensemble, seed, top, &secs)) return rc;
 
-  if (check && oracle.empty()) { fprintf(stderr, "Error: --check needs --oracle=<dir>\n"); return 1; }
   printf("mfold: %s, %d residues, %d realisation%s in %.2f s -> %s\n", name.c_str(), L, ensemble,
          ensemble == 1 ? "" : "s", secs, out.c_str());
   return 0;

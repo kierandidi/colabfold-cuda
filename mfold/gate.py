@@ -132,7 +132,7 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--write", action="store_true", help="re-record this machine's baseline")
     p.add_argument("--only", default="", help="one arm (contacts, repeat, refusals) or one case")
-    p.add_argument("--weights", default="", help="the exported weights (default weights/ beside the binary)")
+    p.add_argument("--weights", default="", help="the exported weights (default weights/mfold/ beside the binary)")
     p.add_argument("--tmp", default="/tmp/mfold-gate")
     a = p.parse_args()
     if not os.path.exists(BINARY):

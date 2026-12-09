@@ -4,7 +4,7 @@
     pip install torch numpy safetensors huggingface_hub
     python3 dev/tools/export_mfold.py [<out dir>] [--weights=<checkpoint dir>] [--model=<nickname>]
 
-<out dir> defaults to weights/ at the top of the checkout, where cf-mfold looks. The checkpoint
+<out dir> defaults to weights/mfold/ at the top of the checkout, where cf-mfold looks. The checkpoint
 (buckets/open-athena/MarinFold on Hugging Face, ~5.9 GB of float32) is downloaded into <checkpoint dir>
 (default ~/.cache/localfold/mfold-checkpoint) if it is not there already. The export is ~5.9 GB of float32.
 
@@ -37,13 +37,13 @@ Entries (f/ prefix, as ef2's F() reads them):
         nTerm, cTerm, unk), pos0 (the id of <p0>; <pN> is pos0 + N) and aa/<one letter> for the 20 amino acids.
         Read from the checkpoint's own tokenizer.json, never assumed: a later checkpoint may append to the vocab.
 """
-import glob, json, os, sys
+import glob, json, os, re, sys
 import numpy as np
 
 args = [x for x in sys.argv[1:] if not x.startswith("--")]
 opts = dict(x[2:].split("=", 1) for x in sys.argv[1:] if x.startswith("--") and "=" in x)
 HERE = os.path.dirname(os.path.abspath(__file__))
-out_dir = args[0] if args else os.path.join(HERE, "..", "..", "weights")
+out_dir = args[0] if args else os.path.join(HERE, "..", "..", "weights", "mfold")
 src = os.path.expanduser(opts.get("weights", "~/.cache/localfold/mfold-checkpoint"))
 nickname = opts.get("model", "contacts-v1-exp277-m2-p06-full-epoch-1.5B")
 REPO, PREFIX = "buckets/open-athena/MarinFold", "checkpoints/%s/hf" % nickname
@@ -60,12 +60,16 @@ def find_checkpoint(path):
     """<path> itself if it holds the checkpoint, else download the HF bucket folder into it."""
     if glob.glob(os.path.join(path, "*.safetensors")):
         return path
-    from huggingface_hub import snapshot_download
-    print("downloading %s/%s -> %s" % (REPO, PREFIX, path), flush=True)
-    os.makedirs(path, exist_ok=True)
-    got = snapshot_download(REPO, repo_type="model", allow_patterns=[PREFIX + "/*"], local_dir=path)
-    sub = os.path.join(got, PREFIX)
-    return sub if glob.glob(os.path.join(sub, "*.safetensors")) else got
+    from huggingface_hub import list_bucket_tree, sync_bucket      # (a bucket is not a model repo: snapshot_download refuses its name)
+    # (MarinFold publishes a checkpoint as hf/step-<N>/: the newest alone is fetched)
+    files = list_bucket_tree(REPO.split("/", 1)[1], PREFIX, recursive=True)
+    steps = [n for f in files for n in re.findall(r"/hf/step-(\d+)/", f.path)]
+    folder = "%s/step-%s" % (PREFIX, max(steps, key=int)) if steps else PREFIX
+    print("downloading %s/%s -> %s" % (REPO, folder, path), flush=True)
+    sub = os.path.join(path, folder)
+    os.makedirs(sub, exist_ok=True)
+    sync_bucket("hf://%s/%s" % (REPO, folder), sub)
+    return sub
 
 
 def read_tensors(path):
@@ -110,11 +114,11 @@ def token_ids(path):
 
 def rope_meta(cfg):
     """theta and the llama3 scaling, from the checkpoint's own config - never defaulted"""
-    scaling = cfg.get("rope_scaling") or {}
+    scaling = cfg.get("rope_scaling") or cfg.get("rope_parameters") or {}      # (transformers 5 writes only the second)
     kind = scaling.get("rope_type", scaling.get("type", "default"))
     if kind not in ("default", "llama3"):
         raise SystemExit("rope_type %r is not one the port implements (default, llama3)" % kind)
-    return {"ropeTheta": float(cfg.get("rope_theta", 10000.0)),
+    return {"ropeTheta": float(scaling.get("rope_theta") or cfg["rope_theta"]),
             "ropeFactor": float(scaling.get("factor", 1.0)) if kind == "llama3" else 1.0,
             "ropeLowFreq": float(scaling.get("low_freq_factor", 1.0)) if kind == "llama3" else 0.0,
             "ropeHighFreq": float(scaling.get("high_freq_factor", 4.0)) if kind == "llama3" else 0.0,

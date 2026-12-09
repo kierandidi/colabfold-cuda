@@ -422,7 +422,7 @@ inline void qOpmFast(float* pair, const float* m, int S, int L, int l, float* w)
   half* prod = scratch<half>("opm.prodh", (size_t)Ib * 16 * LC);
   const half* Wi = swigluWeight(O + "toPair", 256, 256);
   static bool attr = false;
-  if (!attr) { smemAttr(opmProjectK<float>, (int)SG_SMEM); smemAttr(opmProjectK<__nv_bfloat16>, (int)SG_SMEM); attr = true; }
+  if (!attr) { smemAttr(opmProjectK<float>, (int)sgSmem()); smemAttr(opmProjectK<__nv_bfloat16>, (int)sgSmem()); attr = true; }
   for (int i0 = 0; i0 < L; i0 += Ib) {
     const int ib = std::min(Ib, L - i0);
     // prod (col-major [(i, c)][(j, e)] = row-major [(i, c)][(j, e)]) = sum_s b[s][(j, e)] a[s][(i, c)]: both operands as
@@ -430,9 +430,9 @@ inline void qOpmFast(float* pair, const float* m, int S, int L, int l, float* w)
     CB(cublasGemmEx(H, CUBLAS_OP_N, CUBLAS_OP_T, (int)LC, ib * 16, S, &one, bs, CUDA_R_16F, (int)LC, as + (size_t)i0 * 16,
                     CUDA_R_16F, (int)LC, &zero, prod, CUDA_R_16F, (int)LC, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
     const dim3 grid(256 / SG_BN, (L + SG_BM - 1) / SG_BM, ib);
-    if (PAIR_BF16) opmProjectK<<<grid, SG_NTH, SG_SMEM, STREAM>>>(prod, ib, L, Wi, F(O + "toPairBias"), wsum,
+    if (PAIR_BF16) opmProjectK<<<grid, SG_NTH, sgSmem(), STREAM>>>(prod, ib, L, Wi, F(O + "toPairBias"), wsum,
                                                                     reinterpret_cast<__nv_bfloat16*>(pair), i0);
-    else opmProjectK<<<grid, SG_NTH, SG_SMEM, STREAM>>>(prod, ib, L, Wi, F(O + "toPairBias"), wsum, pair, i0);
+    else opmProjectK<<<grid, SG_NTH, sgSmem(), STREAM>>>(prod, ib, L, Wi, F(O + "toPairBias"), wsum, pair, i0);
   }
 }
 inline void qOpm(float* pair, const float* m, int S, int L, int l, float* w) {
@@ -475,7 +475,7 @@ inline void qOpmFixed(float* pair, const float* m, int B, int S, int L, int l, c
   half* prod = scratch<half>("opm.prodh", (size_t)Ib * 16 * LC);
   const half* Wi = swigluWeight(O + "toPair", 256, 256);
   static bool attr = false;
-  if (!attr) { smemAttr(opmProjectK<float>, (int)SG_SMEM); smemAttr(opmProjectK<__nv_bfloat16>, (int)SG_SMEM); attr = true; }
+  if (!attr) { smemAttr(opmProjectK<float>, (int)sgSmem()); smemAttr(opmProjectK<__nv_bfloat16>, (int)sgSmem()); attr = true; }
   for (int b = 0; b < B; ++b) {
     const half *asb = as + (size_t)b * R * 16, *bsb = bs + (size_t)b * R * 16;
     for (int i0 = 0; i0 < L; i0 += Ib) {
@@ -483,9 +483,9 @@ inline void qOpmFixed(float* pair, const float* m, int B, int S, int L, int l, c
       CB(cublasGemmEx(H, CUBLAS_OP_N, CUBLAS_OP_T, (int)LC, ib * 16, S, &one, bsb, CUDA_R_16F, (int)LC, asb + (size_t)i0 * 16,
                       CUDA_R_16F, (int)LC, &zero, prod, CUDA_R_16F, (int)LC, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
       const dim3 grid(256 / SG_BN, (L + SG_BM - 1) / SG_BM, ib);
-      if (PAIR_BF16) opmProjectK<<<grid, SG_NTH, SG_SMEM, STREAM>>>(prod, ib, L, Wi, F(O + "toPairBias"), wsum,
+      if (PAIR_BF16) opmProjectK<<<grid, SG_NTH, sgSmem(), STREAM>>>(prod, ib, L, Wi, F(O + "toPairBias"), wsum,
                                                                       reinterpret_cast<__nv_bfloat16*>(pair) + (size_t)b * P * 256, i0);
-      else opmProjectK<<<grid, SG_NTH, SG_SMEM, STREAM>>>(prod, ib, L, Wi, F(O + "toPairBias"), wsum, pair + (size_t)b * P * 256, i0);
+      else opmProjectK<<<grid, SG_NTH, sgSmem(), STREAM>>>(prod, ib, L, Wi, F(O + "toPairBias"), wsum, pair + (size_t)b * P * 256, i0);
     }
   }
 }

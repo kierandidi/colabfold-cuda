@@ -37,6 +37,7 @@ inline Alignment readA3m(const std::string& path) {
     a.rows.push_back(cur); cur.clear();
   };
   while (std::getline(in, line)) {
+    line.erase(std::remove(line.begin(), line.end(), '\0'), line.end());     // (MMseqs2 ends an alignment with a NUL)
     if (!line.empty() && line.back() == '\r') line.pop_back();
     if (line.empty()) continue;
     if (line[0] == '#') {               // ColabFold's paired header: "#len1,len2 card1,card2"
