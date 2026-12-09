@@ -116,6 +116,35 @@ build_data
 colabfold-cuda-runtime
 ```
 
+Use a separate Python 3.12 environment for this wheel pair. Do not also install
+`alphafold3-open` there: both distributions supply the `alphafold3` import
+namespace. The native wheel declares the shared adapter's `annotated-cif` extra
+and pip cuBLAS dependency; an additional host CUDA toolkit is unnecessary.
+Run `build_data` before importing the inference runner. It downloads the full
+CCD and builds the lookup files that inference imports require.
+
+The full CCD bootstrap needs CPU memory independently of GPU inference. An
+installation check with 52,351 components exceeded an 8 GB allocation while
+writing its CCD pickle; the same dictionary completed with 16 GB. Budget at
+least that tested allocation for bootstrap, and keep the installed data for
+later offline runs. A failed conversion does not require redownloading an
+already complete `components.cif`.
+
+For an offline installation, copy a previously downloaded **full** CCD into the
+new environment, then build its lookup files locally:
+
+```sh
+site_dir=$(python -c 'import site; print(site.getsitepackages()[0])')
+mkdir -p "$site_dir/share/libcifpp"
+cp /path/to/full/components.cif "$site_dir/share/libcifpp/components.cif"
+build_data
+```
+
+`LIBCIFPP_DATA_DIR=/path/to/full/ccd build_data` also accepts an external full
+dictionary. Keep that directory configured for native inference, or copy the
+dictionary into the environment as above. Do not substitute a small per-input
+CCD: `build_data` explicitly refuses partial dictionaries.
+
 The platform wheel contains the four native folding executables, CPU featurizers
 and libzstd. pip supplies cuBLAS. It needs an NVIDIA driver and a GPU supported by
 the wheel's architecture manifest; no CUDA compiler is required at runtime.
@@ -126,6 +155,19 @@ requires a separately built checkout:
 bash build.sh af3 ef2 af2 bioemu2
 python -m pip install -e .
 ```
+
+For a source installation that remains usable after leaving the checkout,
+install non-editably with the compiled runtime included:
+
+```sh
+COLABFOLD_CUDA_RUNTIME="$PWD" python -m pip install .
+```
+
+This packages the already built executables; it does not compile CUDA during
+installation. The matching shared adapter must still be installed from its
+qualified wheel or source revision. Check installed paths with
+`colabfold-cuda-runtime`, and retain wheel/source hashes alongside qualification
+results.
 
 ```python
 from colabfold_cuda.annotated_cif import ModelRunner, supported_models
