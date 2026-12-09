@@ -138,7 +138,7 @@ inline void writePdb(const std::string& templatePath, const std::string& out, co
                      const std::vector<float>* bfactor = nullptr) {
   std::ifstream in(templatePath);
   if (!in) { fprintf(stderr, "no %s (cpp/featurise/ef2-featurise writes it)\n", templatePath.c_str()); lfExit(1); }
-  FILE* f = fopen(out.c_str(), "w");
+  FILE* f = openOut(out, "w");
   if (!f) { fprintf(stderr, "cannot write %s: %s\n", out.c_str(), strerror(errno)); lfExit(1); }
   std::string line;
   while (std::getline(in, line)) {

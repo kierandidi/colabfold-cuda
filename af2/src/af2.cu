@@ -165,7 +165,7 @@ static float tmFromTerms(const std::vector<double>& tm, int L, const std::vector
 static std::string writeWarmInput(int L, int N, int E, int T) {
   std::string dir = "/dev/shm/af2-warm-" + std::to_string(getpid()) + "-" + std::to_string(std::hash<std::thread::id>{}(std::this_thread::get_id()) % 1000000);
   if (mkdir(dir.c_str(), 0755) && errno != EEXIST) { fprintf(stderr, "cannot make %s\n", dir.c_str()); lfExit(1); }
-  FILE* bin = fopen((dir + "/model.bin").c_str(), "wb");
+  FILE* bin = openOut(dir + "/model.bin", "wb");
   std::string idx; size_t offset = 0;
   auto put = [&](char kind, const std::string& name, size_t n, float fv, bool cycle = false) {
     std::vector<uint32_t> v(n);
@@ -193,7 +193,7 @@ static std::string writeWarmInput(int L, int N, int E, int T) {
   idx += "m meta/tokens " + std::to_string(L) + "\nm meta/msa_rows " + std::to_string(N) + "\nm meta/extra_rows " +
          std::to_string(E) + "\nm meta/passes 1\n";
   fclose(bin);
-  FILE* f = fopen((dir + "/model.idx").c_str(), "w"); fputs(idx.c_str(), f); fclose(f);
+  FILE* f = openOut(dir + "/model.idx", "w"); fputs(idx.c_str(), f); fclose(f);
   return dir;
 }
 // AlphaFold 3's confidence files beside the PDB, as af3 writes them (sampler.cuh) and the page's
@@ -226,7 +226,7 @@ void writeConfidences(const std::string& pdb, const float* pair, int L, const fl
   auto matrix = [&](FILE* f, const std::vector<float>& m) {
     std::string j; appendMatrix2(j, m.data(), L); fwrite(j.data(), 1, j.size(), f);
   };
-  FILE* f = fopen((stem + "_confidences.json").c_str(), "w");
+  FILE* f = openOut(stem + "_confidences.json", "w");
   std::string chains, values;
   for (int i = 0; i < L; ++i) {
     int aa = std::min(std::max(aatype[i], 0), 19);
@@ -274,7 +274,7 @@ void writeConfidences(const std::string& pdb, const float* pair, int L, const fl
     }
   }
   for (int a = 0; a < nc; ++a) chainPlddt[a] /= count[a];
-  f = fopen((stem + "_summary_confidences.json").c_str(), "w");
+  f = openOut(stem + "_summary_confidences.json", "w");
   fprintf(f, "{");
   list(f, "chain_ptm", cs.ptm);
   if (nc > 1) list(f, "chain_iptm", cs.iptm);
@@ -795,7 +795,7 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
     }
     const std::string stem = out.size() > 4 && (out.substr(out.size() - 4) == ".pdb" || cifPath(out)) ? out.substr(0, out.size() - 4) : out;
     const std::vector<float> logits = download(paeLogits, pairs * 64);
-    FILE* lf = fopen((stem + "_pae_logits.f32").c_str(), "wb");
+    FILE* lf = openOut(stem + "_pae_logits.f32", "wb");
     fwrite(logits.data(), 4, logits.size(), lf);
     fclose(lf);
     std::string j = "{\"plddt\": [";
@@ -807,7 +807,7 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
     j += "], \"ptm\": " + std::string(b) + ", \"iptm\": ";
     snprintf(b, sizeof b, "%.9g", iptm);
     j += (std::isfinite(iptm) ? std::string(b) : std::string("null")) + "}\n";
-    FILE* jf = fopen((stem + "_raw_confidences.json").c_str(), "w");
+    FILE* jf = openOut(stem + "_raw_confidences.json", "w");
     fwrite(j.data(), 1, j.size(), jf);
     fclose(jf);
   }
@@ -847,8 +847,7 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
         links.push_back({(size_t)carbon[i - 1], (size_t)nitrogen[i]});
     writeCif(out, pos, bfactor.data(), atoms, links);
   } else {
-  FILE* f = fopen(out.c_str(), "w");
-  if (!f) { fprintf(stderr, "cannot write %s: %s\n", out.c_str(), strerror(errno)); return 1; }
+  FILE* f = openOut(out, "w");
   int serial = 1;
   for (int i = 0; i < L; ++i) {
     int aa = std::min(std::max(aatype[i], 0), 19);

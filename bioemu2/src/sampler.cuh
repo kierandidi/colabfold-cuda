@@ -606,7 +606,7 @@ inline std::vector<std::vector<std::vector<float>>> propagate(const Denoiser& d,
 inline void writePdb(const std::string& templatePath, const std::string& out, const std::vector<float>& x) {
   std::ifstream in(templatePath);
   if (!in) { fprintf(stderr, "no %s (cpp/featurise/bioemu2-featurise writes it)\n", templatePath.c_str()); lfExit(1); }
-  FILE* f = fopen(out.c_str(), "w");
+  FILE* f = openOut(out, "w");
   if (!f) { fprintf(stderr, "cannot write %s: %s\n", out.c_str(), strerror(errno)); lfExit(1); }
   fprintf(f, "REMARK   1 BioEmu2 (bioemu2-preview): no confidence head - the B-factor column is zero, not a pLDDT\n");
   std::string line;

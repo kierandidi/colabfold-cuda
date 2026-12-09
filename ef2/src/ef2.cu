@@ -28,7 +28,7 @@ __global__ void gatherStateK(const float* x, const int* tokenToRow, float* out, 
 static std::string writeWarmInput(int T, int A) {
   std::string dir = "/dev/shm/ef2-warm-" + std::to_string(getpid());
   mkdir(dir.c_str(), 0755);
-  FILE* bin = fopen((dir + "/model.bin").c_str(), "wb");
+  FILE* bin = openOut(dir + "/model.bin", "wb");
   std::string idx; size_t offset = 0;
   auto put = [&](char kind, const std::string& name, const std::vector<float>& f, const std::vector<int>& i) {
     size_t n = kind == 'i' ? i.size() : f.size();
@@ -62,7 +62,7 @@ static std::string writeWarmInput(int T, int A) {
   idx += "m meta/tokens " + std::to_string(T) + "\nm meta/atoms " + std::to_string(A) + "\nm meta/lm_rows " +
          std::to_string(T + 2) + "\nm meta/classes " + std::to_string(K) + "\nm meta/msa_depth 1\n";
   fclose(bin);
-  FILE* f = fopen((dir + "/model.idx").c_str(), "w"); fputs(idx.c_str(), f); fclose(f);
+  FILE* f = openOut(dir + "/model.idx", "w"); fputs(idx.c_str(), f); fclose(f);
   return dir;
 }
 

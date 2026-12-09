@@ -80,6 +80,14 @@ namespace lfdone { inline LF_TLS std::string path; }
   }
   _exit(code);
 }
+
+// a file a fold writes its results to, or a sentence naming it and the job's end (colabfold-cuda#6: an unchecked fopen
+// crashed the process when --out named a folder that did not exist)
+inline FILE* openOut(const std::string& path, const char* mode) {
+  FILE* f = fopen(path.c_str(), mode);
+  if (!f) { fprintf(stderr, "Error: cannot write %s: %s\n", path.c_str(), strerror(errno)); lfExit(1); }
+  return f;
+}
 // ---------------------------------------------------------------- process settings
 // What a command line fixes for the whole process: taken OUT of argv by processSettings(), the first statement of every
 // port's main - before --gpus forks the ranks (each inherits them) and before anything reads one - and read through
