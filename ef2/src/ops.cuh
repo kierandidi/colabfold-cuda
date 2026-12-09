@@ -269,6 +269,102 @@ layerNormDualRegK(const float* __restrict__ x, float* __restrict__ y1, TY2* __re
     else yr2[c] = n2;
   }
 }
+// A wide row (C = 512 V, past the register kernels' 1,152): a block of 128 threads a row, V float4s a thread held in
+// registers, the mean and the variance each reduced across the block. ESM-C 6B's 2,560 took the generic layerNormK
+// (8 rows a block, the row read three times from memory): 8.2 ms of a 750-residue fold's 242 calls on a GH200
+template <int V>
+__device__ __forceinline__ void layerNormWideRow(const float* __restrict__ xr, float (&v)[V][4], float& mean, float& inv,
+                                                 float eps, float* red) {
+  constexpr int C = V * 512;
+  const int t = threadIdx.x, lane = t & 31, w = t >> 5;
+  float s = 0.f;
+  #pragma unroll
+  for (int k = 0; k < V; ++k) {
+    const float4 q = __ldg(reinterpret_cast<const float4*>(xr) + k * 128 + t);
+    v[k][0] = q.x; v[k][1] = q.y; v[k][2] = q.z; v[k][3] = q.w;
+    s += q.x + q.y + q.z + q.w;
+  }
+  #pragma unroll
+  for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(~0u, s, o);
+  if (!lane) red[w] = s;
+  __syncthreads();
+  mean = (red[0] + red[1] + red[2] + red[3]) / (float)C;
+  float q2 = 0.f;
+  #pragma unroll
+  for (int k = 0; k < V; ++k)
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) { const float d = v[k][j] - mean; q2 += d * d; }
+  #pragma unroll
+  for (int o = 16; o; o >>= 1) q2 += __shfl_xor_sync(~0u, q2, o);
+  if (!lane) red[4 + w] = q2;
+  __syncthreads();
+  inv = rsqrtf((red[4] + red[5] + red[6] + red[7]) / (float)C + eps);
+}
+template <class TY>
+__device__ __forceinline__ void layerNormWideStore(TY* yr, int c, float a, float b, float c2, float d) {
+  if constexpr (std::is_same_v<TY, half>) {
+    __half2 lo = __floats2half2_rn(a, b), hi = __floats2half2_rn(c2, d);
+    uint2 u; u.x = *reinterpret_cast<unsigned*>(&lo); u.y = *reinterpret_cast<unsigned*>(&hi);
+    *reinterpret_cast<uint2*>(yr + c) = u;
+  } else *reinterpret_cast<float4*>(yr + c) = make_float4(a, b, c2, d);
+}
+template <int V, class TY>
+__global__ void __launch_bounds__(128) layerNormWideK(const float* __restrict__ x, TY* __restrict__ y, int ldx, int ldy,
+                                                      const float* __restrict__ scale, const float* __restrict__ offset, float eps) {
+  __shared__ float red[8];
+  float v[V][4], mean, inv;
+  layerNormWideRow<V>(x + (size_t)blockIdx.x * ldx, v, mean, inv, eps, red);
+  TY* yr = y + (size_t)blockIdx.x * ldy;
+  #pragma unroll
+  for (int k = 0; k < V; ++k) {
+    const int c = (k * 128 + threadIdx.x) * 4;
+    float n[4];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      n[j] = (v[k][j] - mean) * inv;
+      if (scale) n[j] *= __ldg(scale + c + j);
+      if (offset) n[j] += __ldg(offset + c + j);
+    }
+    layerNormWideStore(yr, c, n[0], n[1], n[2], n[3]);
+  }
+}
+template <int V, class TY2>
+__global__ void __launch_bounds__(128) layerNormDualWideK(const float* __restrict__ x, float* __restrict__ y1, TY2* __restrict__ y2,
+                                                          const float* __restrict__ scale1, const float* __restrict__ offset1,
+                                                          const float* __restrict__ scale2, const float* __restrict__ offset2, float eps) {
+  __shared__ float red[8];
+  constexpr int C = V * 512;
+  float v[V][4], mean, inv;
+  layerNormWideRow<V>(x + (size_t)blockIdx.x * C, v, mean, inv, eps, red);
+  float* yr1 = y1 + (size_t)blockIdx.x * C;
+  TY2* yr2 = y2 + (size_t)blockIdx.x * C;
+  #pragma unroll
+  for (int k = 0; k < V; ++k) {
+    const int c = (k * 128 + threadIdx.x) * 4;
+    float a[4], b[4];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const float n = (v[k][j] - mean) * inv;
+      a[j] = n * __ldg(scale1 + c + j) + __ldg(offset1 + c + j);
+      b[j] = n * __ldg(scale2 + c + j) + __ldg(offset2 + c + j);
+    }
+    layerNormWideStore(yr1, c, a[0], a[1], a[2], a[3]);
+    layerNormWideStore(yr2, c, b[0], b[1], b[2], b[3]);
+  }
+}
+// whether layerNormWideK takes a row: C = 512 V for an instantiated V, every row 16-byte aligned
+inline int layerNormWideV(int C, const void* x, int lx, const void* y, int ly, size_t ySize) {
+  if (C % 512 || ((uintptr_t)x & 15) || ((uintptr_t)y & (ySize == 2 ? 7 : 15)) || (lx & 3) || (ly & 3)) return 0;
+  const int v = C / 512;
+  return v == 3 || v == 4 || v == 5 || v == 6 || v == 8 || v == 10 ? v : 0;
+}
+template <int V, class TY>
+inline void layerNormWideRun(const float* x, TY* y, size_t rows, int lx, int ly, const float* scale, const float* offset, float eps) {
+  for (size_t at = 0; at < rows; at += 2147483647u) {
+    const size_t r = std::min<size_t>(rows - at, 2147483647u);
+    layerNormWideK<V, TY><<<(unsigned)r, 128, 0, STREAM>>>(x + at * lx, y + at * ly, lx, ly, scale, offset, eps);
+  }
+}
 template <class TY = float>
 inline void layerNorm(const float* x, TY* y, size_t rows, int C, const float* scale, const float* offset,
                       float eps = 1e-5f, int ldx = 0, int ldy = 0) {
@@ -283,8 +379,16 @@ inline void layerNorm(const float* x, TY* y, size_t rows, int C, const float* sc
     case 960:  layerNormRegK<30, true, TY><<<g, 256, 0, STREAM>>>(x, y, rows, C, scale, offset, eps, lx, ly); return;
     case 1152: layerNormRegK<36, true, TY><<<g, 256, 0, STREAM>>>(x, y, rows, C, scale, offset, eps, lx, ly); return;
     default:
-      if (C <= 512) layerNormRegK<16, false, TY><<<g, 256, 0, STREAM>>>(x, y, rows, C, scale, offset, eps, lx, ly);
-      else layerNormK<TY><<<g, 256, 0, STREAM>>>(x, y, rows, C, scale, offset, eps, lx, ly);
+      if (C <= 512) { layerNormRegK<16, false, TY><<<g, 256, 0, STREAM>>>(x, y, rows, C, scale, offset, eps, lx, ly); return; }
+      switch (layerNormWideV(C, x, lx, y, ly, sizeof(TY))) {
+        case 3:  layerNormWideRun<3>(x, y, rows, lx, ly, scale, offset, eps); return;
+        case 4:  layerNormWideRun<4>(x, y, rows, lx, ly, scale, offset, eps); return;
+        case 5:  layerNormWideRun<5>(x, y, rows, lx, ly, scale, offset, eps); return;
+        case 6:  layerNormWideRun<6>(x, y, rows, lx, ly, scale, offset, eps); return;
+        case 8:  layerNormWideRun<8>(x, y, rows, lx, ly, scale, offset, eps); return;
+        case 10: layerNormWideRun<10>(x, y, rows, lx, ly, scale, offset, eps); return;
+      }
+      layerNormK<TY><<<g, 256, 0, STREAM>>>(x, y, rows, C, scale, offset, eps, lx, ly);
   }
 }
 template <class TY2 = float>
@@ -299,6 +403,17 @@ inline void layerNormDual(const float* x, float* y1, TY2* y2, size_t rows, int C
   if (C == 1152) {
     layerNormDualRegK<36, TY2><<<g, 256, 0, STREAM>>>(x, y1, y2, rows, scale1, offset1, scale2, offset2, eps);
     return;
+  }
+  if (rows && rows <= 2147483647u && scale1 && offset1 && scale2 && offset2 &&
+      layerNormWideV(C, x, C, y1, C, 4) && layerNormWideV(C, x, C, y2, C, sizeof(TY2))) {
+    switch (C / 512) {
+      case 3:  layerNormDualWideK<3,  TY2><<<(unsigned)rows, 128, 0, STREAM>>>(x, y1, y2, scale1, offset1, scale2, offset2, eps); return;
+      case 4:  layerNormDualWideK<4,  TY2><<<(unsigned)rows, 128, 0, STREAM>>>(x, y1, y2, scale1, offset1, scale2, offset2, eps); return;
+      case 5:  layerNormDualWideK<5,  TY2><<<(unsigned)rows, 128, 0, STREAM>>>(x, y1, y2, scale1, offset1, scale2, offset2, eps); return;
+      case 6:  layerNormDualWideK<6,  TY2><<<(unsigned)rows, 128, 0, STREAM>>>(x, y1, y2, scale1, offset1, scale2, offset2, eps); return;
+      case 8:  layerNormDualWideK<8,  TY2><<<(unsigned)rows, 128, 0, STREAM>>>(x, y1, y2, scale1, offset1, scale2, offset2, eps); return;
+      case 10: layerNormDualWideK<10, TY2><<<(unsigned)rows, 128, 0, STREAM>>>(x, y1, y2, scale1, offset1, scale2, offset2, eps); return;
+    }
   }
   layerNorm<float>(x, y1, rows, C, scale1, offset1, eps);
   layerNorm<TY2>(x, y2, rows, C, scale2, offset2, eps);
