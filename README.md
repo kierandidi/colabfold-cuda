@@ -186,9 +186,11 @@ make the wheel self-contained. Although repair writes a manylinux tag,
 `auditwheel show` still classifies this payload as `linux_x86_64` because cuBLAS
 is external. This is a diagnostic repair, not a release-qualified PyPI wheel.
 The host symbols also require the manylinux 2.35 baseline; older Linux support
-needs a rebuild against older system libraries. Runtime validation used the
-original wheel on H200 (`sm_90a` plus compute-90 PTX), not the repaired wheel or
-an A100. This repository does not automatically publish wheels or download weights.
+needs a rebuild against older system libraries. The original wheel passed all
+four runtime ports on H200 (`sm_90a` plus compute-90 PTX). The repaired wheel
+passed clean installation plus AF3 and BioEmu2 GPU checks with pip-provided
+cuBLAS on H200. Neither artifact has been qualified on A100. This repository
+does not automatically publish wheels or download weights.
 
 ## Speed
 
