@@ -165,9 +165,30 @@ Build isolation installs `patchelf` to replace build-machine RUNPATHs with relat
 paths. The build records source SHA256 hashes and GPU architecture stamps in
 `colabfold_cuda/_native/runtime.json`. For non-Debian build hosts, set
 `COLABFOLD_CUDA_ZSTD` and `COLABFOLD_CUDA_ZSTD_LICENSE` to the library and its
-redistribution notice. The wheel is tagged `linux_x86_64`; inspect it with
-`auditwheel show` and qualify the target Linux/GPU platform before distributing
-it. This repository does not automatically publish wheels or download weights.
+redistribution notice. The reviewed wheel is tagged `linux_x86_64` for direct
+installation; that tag is not accepted for a public Linux wheel on PyPI. A public
+release needs a build on the intended portable Linux baseline, an audited
+dependency policy, and validation on its supported Linux and GPU targets.
+
+With cuBLAS discoverable in the audit environment, the review exercised this
+repair command:
+
+```sh
+auditwheel show dist/colabfold_cuda-0.1.0-py3-none-linux_x86_64.whl
+auditwheel repair --plat manylinux_2_35_x86_64 \
+  --exclude libcublas.so.12 --exclude libcublasLt.so.12 \
+  --wheel-dir repaired dist/colabfold_cuda-0.1.0-py3-none-linux_x86_64.whl
+auditwheel show repaired/colabfold_cuda-0.1.0-py3-none-manylinux_2_35_x86_64.whl
+```
+
+The exclusions retain the dependency on pip's `nvidia-cublas-cu12`; they do not
+make the wheel self-contained. Although repair writes a manylinux tag,
+`auditwheel show` still classifies this payload as `linux_x86_64` because cuBLAS
+is external. This is a diagnostic repair, not a release-qualified PyPI wheel.
+The host symbols also require the manylinux 2.35 baseline; older Linux support
+needs a rebuild against older system libraries. Runtime validation used the
+original wheel on H200 (`sm_90a` plus compute-90 PTX), not the repaired wheel or
+an A100. This repository does not automatically publish wheels or download weights.
 
 ## Speed
 
