@@ -25,12 +25,16 @@ TOOLS = ("af3-featurise", "ef2-featurise", "af2-featurise", "bioemu2-featurise",
 class BuildPy(build_py):
     def run(self):
         super().run()
+        destination = Path(self.build_lib) / "colabfold_cuda/_native"
+        # A checkout may build a native wheel and then a bridge-only wheel.
+        # setuptools reuses build_lib, so remove this generated payload first.
+        if destination.exists():
+            shutil.rmtree(destination)
         if not NATIVE:
             return
         if platform.system() != "Linux" or platform.machine() != "x86_64":
             raise RuntimeError("Native wheels must be built on Linux x86_64")
         source = Path(NATIVE).resolve()
-        destination = Path(self.build_lib) / "colabfold_cuda/_native"
         files = [*(f"cf-{port}" for port in PORTS), "cpp/featurise/featurise"]
         provenance = {"platform": "linux_x86_64", "cuda_major": 12, "source_sha256": {}, "architecture_stamps": {}}
         # The native weight loaders dlopen libzstd, so ELF dependency scanning alone

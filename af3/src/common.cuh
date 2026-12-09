@@ -578,13 +578,19 @@ struct WeightCacheLock {
   WeightCacheLock& operator=(const WeightCacheLock&) = delete;
 };
 
-// Old caches contain one filename per line; new caches also record byte sizes.
+// Keep the filename-only done marker compatible with existing native binaries.
+// New caches record byte sizes in a separate manifest.
 // Check every record boundary in either format before trusting a published cache.
 inline std::vector<std::string> weightCacheShards(const std::string& dir) {
   std::vector<std::string> files; std::ifstream done(dir + "/done"); std::string line;
+  std::ifstream sizes(dir + "/sizes"); const bool hasSizes = bool(sizes);
+  std::map<std::string, uint64_t> sizeOf; std::string file; uint64_t size;
+  while (sizes >> file >> size) sizeOf[file] = size;
   while (std::getline(done, line)) {
-    std::istringstream row(line); std::string name; uint64_t expected = 0; row >> name; row >> expected;
+    std::istringstream row(line); std::string name; row >> name;
     if (name.empty() || name.find_first_not_of("0123456789") != std::string::npos) return {};
+    if (hasSizes && (!sizeOf.count(name) || !sizeOf[name])) return {};
+    uint64_t expected = hasSizes ? sizeOf[name] : 0;
     const std::string path = dir + "/" + name;
     int fd = open(path.c_str(), O_RDONLY); struct stat st;
     if (fd < 0) return {};
@@ -620,14 +626,15 @@ inline std::string weightCacheTemporary(const std::string& dir) {
   return tmp;
 }
 inline void weightCacheComplete(const std::string& tmp, const std::vector<std::string>& names) {
-  std::ofstream done(tmp + "/done");
+  std::ofstream done(tmp + "/done"), sizes(tmp + "/sizes");
   for (auto& name : names) {
     struct stat st;
     if (stat((tmp + "/" + name).c_str(), &st)) { fprintf(stderr, "cannot stat cache %s\n", tmp.c_str()); lfExit(1); }
-    done << name << " " << st.st_size << "\n";
+    done << name << "\n";
+    sizes << name << " " << st.st_size << "\n";
   }
-  done.close();
-  if (!done || weightCacheShards(tmp).size() != names.size() || names.empty()) {
+  done.close(); sizes.close();
+  if (!done || !sizes || weightCacheShards(tmp).size() != names.size() || names.empty()) {
     fprintf(stderr, "incomplete weight cache %s\n", tmp.c_str()); lfExit(1);
   }
 }
