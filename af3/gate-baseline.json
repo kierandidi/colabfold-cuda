@@ -61,6 +61,16 @@
   "ptm": "0.8093",
   "rmsd": 0.578
  },
+ "helico-5caj-contacts": {
+  "plddt": 90.73,
+  "ptm": "0.9318",
+  "rmsd": 1.371
+ },
+ "helico-6mrr": {
+  "plddt": 83.89,
+  "ptm": "0.7423",
+  "rmsd": 1.109
+ },
  "intellifold2-6mrr": {
   "plddt": 85.41,
   "ptm": "0.7018",
