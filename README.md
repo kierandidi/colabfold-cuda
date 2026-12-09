@@ -147,7 +147,9 @@ and residue identities. BioEmu2 has no confidence head: its pLDDT, PAE and pTM
 remain null. Coordinate targets are soft protein templates and are rejected by
 models whose registry declares templates unsupported. Unsupported chemistry,
 MSAs and bond types produce explicit errors. Polymer labels must increase within
-1–9999. The bridge uses exact FP32 computation and one seed per job.
+1–9999. The bridge uses native exact mode with FP32 model weights and one seed
+per job. Internal precision follows each native model family; exact mode does
+not imply that every intermediate operation uses FP32.
 
 To build a native wheel on Linux x86_64 after compiling all four ports:
 
