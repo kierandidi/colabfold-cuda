@@ -98,6 +98,103 @@ bash build.sh bioemu2 && ./cf-bioemu2 --sequence=$SEQ --samples=10 --out=6mrr-en
   `./cf-af3 --serve=<dir>` keeps a model loaded so each `./cf-af3 --server=<dir> --job=...` is a warm fold (about
   0.5 s for a small protein).
 
+## Annotated CIF inputs (optional Python bridge)
+
+The bridge shares chemistry, coordinate targets, MSA references and model names
+with [colabfold-jax](https://github.com/sokrypton/colabfold-jax/pull/26).
+`supported_models()` lists the 19 native folding models: ten AF3-family models,
+six ESMFold2 variants, BioEmu2, AF2 PTM and AF2 Multimer. AF2's `model_name` selects
+any of its five checkpoints per family. JAX-only models fail before starting a
+CUDA process and can be run with the shared JAX runner instead.
+
+Install a native platform wheel together with the matching shared adapter wheel,
+then run `build_data` once for the full chemical component dictionary. The
+qualified Linux artifacts below use Python 3.12:
+
+```sh
+python -m pip install \
+  /path/to/alphafold3_colabfold-3.1.5-cp312-cp312-linux_x86_64.whl \
+  /path/to/colabfold_cuda-0.1.0-py3-none-linux_x86_64.whl
+build_data
+colabfold-cuda-runtime
+```
+
+The platform wheel contains the four native folding executables, CPU featurizers
+and libzstd. pip supplies cuBLAS. It needs an NVIDIA driver and a GPU supported by
+the wheel's architecture manifest; no CUDA compiler is required at runtime.
+An installation from source without a native runtime remains a Python bridge and
+requires a separately built checkout:
+
+```sh
+bash build.sh af3 ef2 af2 bioemu2
+python -m pip install -e .
+```
+
+```python
+from colabfold_cuda.annotated_cif import ModelRunner, supported_models
+
+with ModelRunner("protenix2", "/weights/protenix2", num_recycles=9) as runner:
+    for name in ("design1", "design2"):
+        runner.fold(f"{name}.cif.zst", f"results/{name}", seed=1)
+```
+
+Pass `cuda_dir` or `COLABFOLD_CUDA_DIR` to use a checkout. `ccd` or
+`COLABFOLD_CUDA_CCD` overrides the dictionary installed by `build_data`.
+For Chai-1, place `esm2` beside the model's weight directory or pass `esm_dir`.
+ESMFold2 similarly discovers `esmc`, `esmc_600m` or `esmc_300m` using the model
+registry, with `esmc_dir` as an explicit override. AF2 accepts a converted
+`model.bin`/`model.idx` directory or a parent containing `af2_<model_name>`;
+`dev/tools/af2/export_weights.py` converts the original parameter NPZ files.
+
+One process retains weights and handles successive, possibly differently sized
+jobs. Calls on one runner are serialized; independent runners can execute
+concurrently. Outputs contain native CIF and confidence JSON with authored chain
+and residue identities. BioEmu2 has no confidence head: its pLDDT, PAE and pTM
+remain null. Coordinate targets are soft protein templates and are rejected by
+models whose registry declares templates unsupported. Unsupported chemistry,
+MSAs and bond types produce explicit errors. Polymer labels must increase within
+1–9999. The bridge uses native exact mode with FP32 model weights and one seed
+per job. Internal precision follows each native model family; exact mode does
+not imply that every intermediate operation uses FP32.
+
+To build a native wheel on Linux x86_64 after compiling all four ports:
+
+```sh
+python -m pip install build
+COLABFOLD_CUDA_RUNTIME="$PWD" python -m build --wheel
+```
+
+Build isolation installs `patchelf` to replace build-machine RUNPATHs with relative
+paths. The build records source SHA256 hashes and GPU architecture stamps in
+`colabfold_cuda/_native/runtime.json`. For non-Debian build hosts, set
+`COLABFOLD_CUDA_ZSTD` and `COLABFOLD_CUDA_ZSTD_LICENSE` to the library and its
+redistribution notice. The reviewed wheel is tagged `linux_x86_64` for direct
+installation; that tag is not accepted for a public Linux wheel on PyPI. A public
+release needs a build on the intended portable Linux baseline, an audited
+dependency policy, and validation on its supported Linux and GPU targets.
+
+With cuBLAS discoverable in the audit environment, the review exercised this
+repair command:
+
+```sh
+auditwheel show dist/colabfold_cuda-0.1.0-py3-none-linux_x86_64.whl
+auditwheel repair --plat manylinux_2_35_x86_64 \
+  --exclude libcublas.so.12 --exclude libcublasLt.so.12 \
+  --wheel-dir repaired dist/colabfold_cuda-0.1.0-py3-none-linux_x86_64.whl
+auditwheel show repaired/colabfold_cuda-0.1.0-py3-none-manylinux_2_35_x86_64.whl
+```
+
+The exclusions retain the dependency on pip's `nvidia-cublas-cu12`; they do not
+make the wheel self-contained. Although repair writes a manylinux tag,
+`auditwheel show` still classifies this payload as `linux_x86_64` because cuBLAS
+is external. This is a diagnostic repair, not a release-qualified PyPI wheel.
+The host symbols also require the manylinux 2.35 baseline; older Linux support
+needs a rebuild against older system libraries. The original wheel passed all
+four runtime ports on H200 (`sm_90a` plus compute-90 PTX). The repaired wheel
+passed clean installation plus AF3 and BioEmu2 GPU checks with pip-provided
+cuBLAS on H200. Neither artifact has been qualified on A100. This repository
+does not automatically publish wheels or download weights.
+
 ## Speed
 
 On an A100-SXM4-40GB, warm, against each model's own released code at matched settings; the ranges cover the lengths

@@ -17,6 +17,7 @@
 #include "../../cpp/bioemu2/src/potentials_yaml.h"
 #include "vjp.cuh"
 #include "../../cpp/featurise/standalone_api.h"
+#include "../../cpp/structure.h"
 #include <thread>
 #include <chrono>
 #include <unistd.h>
@@ -221,7 +222,25 @@ static std::vector<std::vector<float>> steeredFold(const Denoiser& d, const Samp
 
 
 static std::string stemOf(const std::string& pdb) {
-  return pdb.size() > 4 && pdb.substr(pdb.size() - 4) == ".pdb" ? pdb.substr(0, pdb.size() - 4) : pdb;
+  return pdb.size() > 4 && (pdb.substr(pdb.size() - 4) == ".pdb" || cifPath(pdb)) ? pdb.substr(0, pdb.size() - 4) : pdb;
+}
+
+static void writeStructure(const std::string& dir, const std::string& path, const std::vector<float>& x) {
+  if (!cifPath(path)) { writePdb(dir + "/pdb.template", path, x); return; }
+  const Json j = Json::parse(readText(dir + "/confidence.template.json"));
+  if (!j.get("atoms")) throw std::runtime_error("Re-featurise this BioEmu2 input to write mmCIF");
+  std::vector<ScoreAtom> atoms;
+  for (auto& row : j.get("atoms")->arr) {
+    const auto& v = row.arr;
+    ScoreAtom a;
+    a.slot = (size_t)v[0].num; a.chain = v[1].str; a.seq = (int)v[2].num;
+    a.res = a.comp = v[3].str; a.name = v[4].str; a.element = v[5].str;
+    a.molecule = (int)v[6].num; a.het = v[7].num != 0; a.icode = ' ';
+    atoms.push_back(a);
+  }
+  std::vector<std::pair<size_t, size_t>> bonds;
+  for (auto& pair : j.get("bonds")->arr) bonds.push_back({(size_t)pair.arr[0].num, (size_t)pair.arr[1].num});
+  writeCif(path, x, nullptr, atoms, bonds);
 }
 
 // <stem>_confidences.json and <stem>_summary_confidences.json, AlphaFold 3's layout as the other ports write it:
@@ -453,8 +472,8 @@ static int foldInput(const Opts& o) {
     printf("sampler %.1f ms (%d sample(s), %d steps)\n", ms(t0), (int)out.size(), ss.steps);
     const std::string stem = stemOf(o.out);
     for (size_t k = 0; k < out.size(); ++k) {
-      std::string path = k == 0 ? o.out : stem + "_sample-" + std::to_string(k) + ".pdb";
-      writePdb(o.dir + "/pdb.template", path, out[k]);
+      std::string path = k == 0 ? o.out : stem + "_sample-" + std::to_string(k) + (cifPath(o.out) ? ".cif" : ".pdb");
+      writeStructure(o.dir, path, out[k]);
     }
     writeConfidences(o.dir, o.out, T, contacts);
     printf("-> %s%s\n", o.out.c_str(), out.size() > 1 ? (" (+" + std::to_string(out.size() - 1) + " more samples)").c_str() : "");

@@ -485,7 +485,7 @@ static int foldInput(const Opts& o, bool warm) {
     for (int t = 1; t < T; ++t) chains |= asym[t] != asym[0];
     if (chains) say("  ipTM %.4f", conf.iptm); }
   say("\n");
-  if (!warm) { writePdb(o.dir + "/pdb.template", out, coords, &bf); writeConfidences(out, T, conf, contacts); }
+  if (!warm) { writeStructure(o.dir, out, coords, bf, T); writeConfidences(out, T, conf, contacts); }
   say("-> %s\n", out.c_str());
   // everything given back, so a warm-up leaves the real fold the card it had
   CK(cudaStreamSynchronize(STREAM));

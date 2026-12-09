@@ -54,6 +54,7 @@ inline FILE* processErr() { return stderr; }
 #include "templates.cuh"
 #include "../../cpp/featurise/ptm.h"   // (the pTM family's one definition: AF3's chain-level scores, every port's)
 #include "structure.cuh"
+#include "../../cpp/structure.h"
 #include "../../af3/src/profile.cuh"
 #include "../../cpp/featurise/af2_weights.h"   // the weight walk: the page's bundle read as published, no map
 // a chain's PDB letter, the page's (shared/af3/structure/pdb.js): upper case, lower case, then digits - it was 'A' + at
@@ -205,7 +206,7 @@ void writeConfidences(const std::string& pdb, const float* pair, int L, const fl
                              const std::vector<int>& asym, const std::vector<int>& ri, int firstAsym,
                              const std::vector<float>& plddt, const std::vector<float>& pae, float ptm, float iptm,
                              double mean, const ptm::Chains& cs, const ptm::Layout& chainLayout) {
-  std::string stem = pdb.size() > 4 && pdb.substr(pdb.size() - 4) == ".pdb" ? pdb.substr(0, pdb.size() - 4) : pdb;
+  std::string stem = pdb.size() > 4 && (pdb.substr(pdb.size() - 4) == ".pdb" || cifPath(pdb)) ? pdb.substr(0, pdb.size() - 4) : pdb;
   size_t pairs = (size_t)L * L;
   std::vector<float> centres(64);
   for (int b = 0; b < 63; ++b) centres[b] = b * (31.f / 62) + 31.f / 124;
@@ -221,7 +222,7 @@ void writeConfidences(const std::string& pdb, const float* pair, int L, const fl
     contactPairsK<<<(unsigned)((pairs + 7) / 8), 256, 0, STREAM>>>(dg, pairs, cp);
     contact = download(cp, pairs);
   }
-  auto chainId = [&](int i) { return pdbChain(asym[i] - firstAsym); };
+  auto chainId = [&](int i) { return cifPath(pdb) ? chainLabel(asym[i] - firstAsym + 1) : std::string(1, pdbChain(asym[i] - firstAsym)); };
   auto matrix = [&](FILE* f, const std::vector<float>& m) {
     std::string j; appendMatrix2(j, m.data(), L); fwrite(j.data(), 1, j.size(), f);
   };
@@ -240,7 +241,7 @@ void writeConfidences(const std::string& pdb, const float* pair, int L, const fl
   if (!contact.empty()) { fprintf(f, " \"contact_probs\": "); matrix(f, contact); fprintf(f, ",\n"); }
   fprintf(f, " \"pae\": "); matrix(f, pae);
   fprintf(f, ",\n \"token_chain_ids\": [");
-  for (int i = 0; i < L; ++i) fprintf(f, "%s\"%c\"", i ? ", " : "", chainId(i));
+  for (int i = 0; i < L; ++i) fprintf(f, "%s\"%s\"", i ? ", " : "", chainId(i).c_str());
   fprintf(f, "],\n \"token_res_ids\": [");
   for (int i = 0; i < L; ++i) fprintf(f, "%s%d", i ? ", " : "", ri[i] + 1);
   fprintf(f, "]}\n");
@@ -792,7 +793,7 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
       fprintf(stderr, "--raw-confidences needs the PAE head's logits whole, which a card this short of room never holds\n");
       return 1;
     }
-    const std::string stem = out.size() > 4 && out.substr(out.size() - 4) == ".pdb" ? out.substr(0, out.size() - 4) : out;
+    const std::string stem = out.size() > 4 && (out.substr(out.size() - 4) == ".pdb" || cifPath(out)) ? out.substr(0, out.size() - 4) : out;
     const std::vector<float> logits = download(paeLogits, pairs * 64);
     FILE* lf = fopen((stem + "_pae_logits.f32").c_str(), "wb");
     fwrite(logits.data(), 4, logits.size(), lf);
@@ -817,6 +818,35 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
   CK(cudaMemcpy(aatype.data(), Idev("aatype"), L * 4, cudaMemcpyDeviceToHost));
   CK(cudaMemcpy(ri.data(), Idev("residue_index"), L * 4, cudaMemcpyDeviceToHost));
   int firstAsym = *std::min_element(asym.begin(), asym.end());
+  const auto modelRi = ri;
+  if (M.has("output_residue_index")) ri.assign(M.i("output_residue_index"), M.i("output_residue_index") + L);
+  if (cifPath(out)) {
+    std::vector<ScoreAtom> atoms;
+    std::vector<float> bfactor((size_t)L * 37);
+    std::vector<int> carbon(L, -1), nitrogen(L, -1);
+    for (int i = 0; i < L; ++i) {
+      int aa = std::min(std::max(aatype[i], 0), 19);
+      for (int a = 0; a < 37; ++a) {
+        if (mask37[aa * 37 + a] == 0) continue;
+        ScoreAtom atom;
+        atom.slot = (size_t)i * 37 + a;
+        atom.chain = chainLabel(asym[i] - firstAsym + 1);
+        atom.res = atom.comp = RESTYPE3[aatype[i] > 19 ? 20 : aa];
+        atom.name = ATOM37[a]; atom.element = atom.name.substr(0, 1);
+        atom.seq = ri[i] + 1; atom.icode = ' '; atom.het = false; atom.molecule = 1;
+        if (atom.name == "C") carbon[i] = (int)atoms.size();
+        if (atom.name == "N") nitrogen[i] = (int)atoms.size();
+        atoms.push_back(atom); bfactor[atom.slot] = plddt[i];
+      }
+    }
+    // Authored numbering can have arbitrary gaps. Preserve implicit peptide
+    // topology explicitly in mmCIF, while real model-position gaps stay broken.
+    std::vector<std::pair<size_t, size_t>> links;
+    for (int i = 1; i < L; ++i)
+      if (asym[i] == asym[i - 1] && modelRi[i] == modelRi[i - 1] + 1 && carbon[i - 1] >= 0 && nitrogen[i] >= 0)
+        links.push_back({(size_t)carbon[i - 1], (size_t)nitrogen[i]});
+    writeCif(out, pos, bfactor.data(), atoms, links);
+  } else {
   FILE* f = fopen(out.c_str(), "w");
   if (!f) { fprintf(stderr, "cannot write %s: %s\n", out.c_str(), strerror(errno)); return 1; }
   int serial = 1;
@@ -832,6 +862,7 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
     }
   }
   fprintf(f, "END\n"); fclose(f);
+  }
   // (the last pass's pair as f32: the recycled copy where the pair itself is bf16)
   writeConfidences(out, AF2_P16 ? prevPair : t.pair, L, mask37, aatype, asym, ri, firstAsym, plddt, pae, ptm, iptm, mean,
                    chainScores, chainLayout);
@@ -845,7 +876,7 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
     // (under the capture lock: the relax allocates, frees and captures graphs of its own, which would break another
     // --multi thread's capture)
     std::string summary, relaxed; { std::lock_guard<std::recursive_mutex> l(CAPTURE_MU); relaxed = omm_relax::relaxPdbText(text, 3, 0, 0, summary); }
-    const std::string stem = out.size() > 4 && out.substr(out.size() - 4) == ".pdb" ? out.substr(0, out.size() - 4) : out;
+    const std::string stem = out.size() > 4 && (out.substr(out.size() - 4) == ".pdb" || cifPath(out)) ? out.substr(0, out.size() - 4) : out;
     writeWhole(stem + "_relaxed.pdb", relaxed.data(), relaxed.size());
     printf("relaxed: %s  -> %s_relaxed.pdb  (%.0f ms)\n", summary.c_str(), stem.c_str(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - r0).count());
   }
