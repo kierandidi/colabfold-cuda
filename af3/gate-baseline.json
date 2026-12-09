@@ -45,10 +45,10 @@
   "rmsd": null
  },
  "af3-kitchen-sink": {
-  "ligand": 0.042,
-  "nucleic": 0.034,
-  "plddt": 84.86,
-  "ptm": "0.8724",
+  "ligand": 0.044,
+  "nucleic": 0.035,
+  "plddt": 83.1,
+  "ptm": "0.8573",
   "rmsd": null
  },
  "boltz2-5caj-template": {
