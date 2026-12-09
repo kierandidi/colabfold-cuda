@@ -119,6 +119,16 @@ build_data
 colabfold-cuda-runtime
 ```
 
+Use a separate environment without `alphafold3-open`, which supplies the same
+`alphafold3` import namespace. For offline CCD bootstrap, put a previously
+obtained full `components.cif` in `site-packages/share/libcifpp` in that environment
+before running `build_data`; a small per-input dictionary is insufficient.
+
+Review builds can share package versions. To replace such a pair, add
+`--force-reinstall --no-deps` to the installation command above only when its
+dependency requirements are already installed, then check
+`colabfold-cuda-runtime`. Use a fresh environment if the requirements changed.
+
 The platform wheel contains the four native folding executables, CPU featurizers
 and libzstd. pip supplies cuBLAS. It needs an NVIDIA driver and a GPU supported by
 the wheel's architecture manifest; no CUDA compiler is required at runtime.
@@ -165,6 +175,11 @@ metadata for matching emitted bonds, embedded custom CCD references and the
 same confidence aggregates (pLDDT 0–1, PAE Angstroms; unavailable values are null).
 It does not add missing atoms or bonds.
 
+Rebuild all four ports after changing C++ featurization sources. Each predictor
+links that code through `standalone.o`; replacing only the external exporter
+leaves direct `--job` execution on older features. Package the predictors and
+exporter from the same build.
+
 To build a native wheel on Linux x86_64 after compiling all four ports:
 
 ```sh
@@ -196,12 +211,16 @@ The exclusions retain the dependency on pip's `nvidia-cublas-cu12`; they do not
 make the wheel self-contained. Although repair writes a manylinux tag,
 `auditwheel show` still classifies this payload as `linux_x86_64` because cuBLAS
 is external. This is a diagnostic repair, not a release-qualified PyPI wheel.
-The host symbols also require the manylinux 2.35 baseline; older Linux support
-needs a rebuild against older system libraries. The original wheel passed all
-four runtime ports on H200 (`sm_90a` plus compute-90 PTX). The repaired wheel
-passed clean installation plus AF3 and BioEmu2 GPU checks with pip-provided
-cuBLAS on H200. Neither artifact has been qualified on A100. This repository
-does not automatically publish wheels or download weights.
+The inspected host symbols require the manylinux 2.35 baseline; older Linux
+support needs a rebuild against older system libraries. Reviewed H200 wheel
+payloads contain `sm_90a` cubins and PTX 8.7 targeting `sm_90`, with no code
+compatible with A100 (`sm_80`). A100 requires a separate compatible build and
+execution qualification; PTX presence does not qualify newer GPUs or drivers.
+
+H200 execution and Apptainer checks apply to their recorded artifact hashes,
+not to subsequent rebuilds or all-model accuracy. Docker execution has not been
+qualified. This repository does not automatically publish wheels or download
+weights.
 
 ## Speed
 
