@@ -13,6 +13,21 @@ from alphafold3.common.folding_input import Input
 from biotite.structure.io.pdbx import CIFFile
 
 
+def _authored_token_residue_ids(fold_input: Input, chain_ids: list[str], residue_ids: list[int]) -> list[int]:
+    """Restore output labels for each token, including atomized polymer residues."""
+    numbering = fold_input.residue_numbering or {}
+    model_numbering = fold_input.model_residue_numbering or {}
+    by_chain = {}
+    for chain in fold_input.chains:
+        if not hasattr(chain, "sequence"):
+            continue
+        dense = range(1, len(chain.sequence) + 1)
+        by_chain[chain.id] = dict(zip(model_numbering.get(chain.id, dense),
+                                      numbering.get(chain.id, dense), strict=True))
+    return [by_chain[chain][residue] if chain in by_chain else residue
+            for chain, residue in zip(chain_ids, residue_ids, strict=True)]
+
+
 class ModelRunner:
     """Keep weights resident while folding successive inputs, including batches."""
 
@@ -124,6 +139,8 @@ class ModelRunner:
             dst = output / f"{fold_input.name}_{suffix}.json"
             if suffix == "confidences":
                 confidence["token_chain_ids"] = [chain_ids[c] for c in confidence["token_chain_ids"]]
+                confidence["token_res_ids"] = _authored_token_residue_ids(
+                    fold_input, confidence["token_chain_ids"], confidence["token_res_ids"])
                 confidence["atom_plddts"] = sites["B_iso_or_equiv"].as_array(float).tolist()
                 confidence["atom_chain_ids"] = sites["label_asym_id"].as_array(str).tolist()
                 src.write_text(json.dumps(confidence))
