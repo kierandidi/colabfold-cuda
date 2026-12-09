@@ -120,7 +120,9 @@ One process retains the model weights and handles successive, possibly different
 sized jobs. This is a sequential batch queue, not a tensor batch. Results are native
 CIFs and confidence JSON; original chain IDs are restored. Coordinate annotations
 are soft protein templates, unavailable in ESMFold2; ESMFold2-Fast cannot consume
-MSAs. Metal-coordination links currently raise an error. The bridge uses exact
+MSAs. Metal-coordination links, paired ESMFold2 MSAs, multiple ESMFold2 diffusion
+samples and atom names longer than four characters currently raise an error. Polymer
+residue numbers must increase within 1–9999. The bridge uses exact
 FP32 compute, Euler/Karras sampling and one seed per job; it does not substitute
 quantized folding weights. ESMFold2 requires `esmc_dir` for its language model.
 
