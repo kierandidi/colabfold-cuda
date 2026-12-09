@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=68", "wheel", "patchelf; sys_platform == 'linux'"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "colabfold-cuda"
+version = "0.1.0"
+requires-python = ">=3.12"
+description = "Annotated-CIF bridge to the native ColabFold CUDA predictors"
+dependencies = ["alphafold3-colabfold[annotated-cif]", "nvidia-cublas-cu12>=12.8,<13; sys_platform == 'linux' and platform_machine == 'x86_64'"]
+
+[project.scripts]
+colabfold-cuda-runtime = "colabfold_cuda.runtime:main"
+
+[tool.setuptools]
+packages = ["colabfold_cuda"]
