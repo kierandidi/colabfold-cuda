@@ -863,7 +863,16 @@ inline std::vector<std::tuple<std::string, BRec, std::vector<double>>> blobRecor
       }
       at += 20 + h[0] + h[1] + h[2] + 4 * (size_t)h[3];
       recs[scope + "/" + name] = { dtype, std::vector<double>(shape.begin(), shape.end()), at, (size_t)(uint32_t)h[4], (int)fi };
-      if (scope == "__meta__" && name == "__convention__" && fread(&convention, 4, 1, f) != 1) convention = 0;
+      // (read by its dtype: af3-any-model writes one int32; anything else is refused rather than reinterpreted)
+      if (scope == "__meta__" && name == "__convention__") {
+        size_t count = 1; for (int32_t d : shape) count *= (size_t)d;
+        if (dtype != "int32" || count != 1 || (uint32_t)h[4] != 4) {
+          fprintf(stderr, "%s: __meta__/__convention__ is %s with %zu element(s) in %u bytes, not one int32\n",
+                  shards[fi].c_str(), dtype.c_str(), count, (unsigned)(uint32_t)h[4]);
+          lfExit(1);
+        }
+        if (fread(&convention, 4, 1, f) != 1) { fprintf(stderr, "%s: a truncated record\n", shards[fi].c_str()); lfExit(1); }
+      }
       at += (size_t)(uint32_t)h[4];
       fseek(f, (long)at, SEEK_SET);
     }
