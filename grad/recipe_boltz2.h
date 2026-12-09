@@ -173,8 +173,7 @@ struct Boltz2Recipe {
   // single_sequence_prop 0.05, msa_sampling): the step's depth ~ randint(1, 8192 + 1) - or, one time in twenty, the
   // query alone - its rows the query and a random subset of the rest (random_subset), the same rows every recycle (no
   // MSA subsampling in the module), the profile their mean one-hot (the deletion mean theirs, zero: boltz2 keeps none);
-  // the paired feature on every row of the paired block (msa_paired), not the query's alone
-  static constexpr bool pairedFlags = true;
+  // the paired feature (msa_paired) the featuriser's, cell by cell
   int valCycles = 4;   // (validation_args recycling_steps 3)
   int msaRows(const Example& e) const { return std::min(8193, e.P); }
   void msaStep(Example& e, std::mt19937_64& gen) const {
@@ -432,6 +431,7 @@ struct Boltz2Recipe {
   bool atomizes(const Example&) const { return false; }
   std::string atomizeDraw(const Example&, std::mt19937_64&) const { return ""; }
   bool prepare(Example&) const { return true; }
+  static constexpr bool paddingOnly = false;   // (true: it trains on the template padding of an input without templates)
   int smokeEnd(double before, double after) {
     if (!confidence) return -1;
     const bool held = heldDigest() == heldBefore, fell = after < 0.9 * before;

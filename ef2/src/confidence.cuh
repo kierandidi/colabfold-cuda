@@ -10,6 +10,7 @@
 #pragma once
 #include "trunk.cuh"
 #include "../../cpp/featurise/ptm.h"   // (the pTM family's one definition: AF3's chain-level scores, every port's)
+#include "../../cpp/structure.h"       // (cifPath)
 
 __global__ void confZK(float* z, RelIdx rel, Bonds bonds, const float* wBond, const float* rows,
                        const float* cols, int T, int C) {

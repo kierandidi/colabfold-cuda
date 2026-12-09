@@ -98,7 +98,7 @@ build grad/test-af3denoise -O1 --default-stream per-thread grad/test_af3denoise.
 build grad/test-af3denoise-f64 -O2 -DGRAD_F64 --default-stream per-thread grad/test_af3denoise.cu
 build grad/test-af3embed -O1 --default-stream per-thread grad/test_af3embed.cu
 build grad/test-af3embed-f64 -O2 -DGRAD_F64 --default-stream per-thread grad/test_af3embed.cu
-build grad/test-af3conf -O1 --default-stream per-thread grad/test_af3conf.cu
+build grad/test-af3conf -O1 --default-stream per-thread grad/test_af3conf.cu af3/src/fp8pair.cu
 build grad/test-af3tmpl -O1 --default-stream per-thread grad/test_af3tmpl.cu
 build grad/test-af3tmpl-f64 -O2 -DGRAD_F64 --default-stream per-thread grad/test_af3tmpl.cu
 build grad/test-af3conf-f64 -O2 -DGRAD_F64 --default-stream per-thread grad/test_af3conf.cu

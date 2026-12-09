@@ -162,6 +162,7 @@ struct Example {
   std::vector<float> profile, delMean, seqMask, refPos, refMask, refCharge, predMask, bonds, orders;
   std::vector<int> msaCode; std::vector<float> msaDel, msaMask;      // the MSA pool [P][n]
   std::vector<char> msaPaired;                 // [P]: a row of the featuriser's paired block (the query's among them)
+  std::vector<unsigned char> msaPairedCell;    // [P][n]: the is_paired feature, where the input has it (batch.msaPairedBits)
   // a slot: the nine-projection embedder's geometry, or (fused: boltz2, protenix2, rf3) its sparse feature rows - K
   // (column, value) pairs a token pair, as the featuriser writes them
   struct Slot { double repeat = 0; std::vector<int> aatype, bin, fidx; std::vector<float> pb, uv, bb, fval; bool geo = false; int K = 0; };
@@ -280,6 +281,7 @@ static Example loadExample(const std::string& line, bool padded, bool qblock, bo
       lf::unpackMsaRow(pool, r, n, &e.msaCode[(size_t)r * n], &e.msaDel[(size_t)r * n], &e.msaMask[(size_t)r * n]);
     const int paired = M.has("batch.pairedRows") ? std::max(1, (int)M.meta("batch.pairedRows")) : 1;
     e.msaPaired.assign(e.P, 0); for (int r = 0; r < std::min(paired, e.P); ++r) e.msaPaired[r] = 1;
+    if (M.meta("batch.msaPairedBits", 0) > 0) for (size_t k = 0; k < (size_t)e.P * n; ++k) e.msaPairedCell.push_back((pool.packed[k] >> 17) & 1);
   }
   // the template slots
   {
@@ -291,9 +293,10 @@ static Example loadExample(const std::string& line, bool padded, bool qblock, bo
       auto& s = e.slots[k];
       s.repeat = M.meta(S_ + "repeat");
       s.aatype = copyOf(M.i(S_ + "aatype"), n);
-      if (M.has(S_ + "featuresIdx")) {          // (fused: a slot that weighs is a template, the rest padding)
-        s.K = (int)M.meta(S_ + "featuresK"); s.geo = s.repeat > 0;
+      if (M.has(S_ + "featuresIdx")) {          // (fused: padding can weigh too, but sets the same columns for every pair)
+        s.K = (int)M.meta(S_ + "featuresK");
         s.fidx = copyOf(M.i(S_ + "featuresIdx"), nn * s.K); s.fval = copyOf(M.f(S_ + "featuresVal"), nn * s.K);
+        s.geo = s.repeat > 0 && !std::equal(s.fidx.begin() + s.K, s.fidx.end(), s.fidx.begin());
         e.featureWidth = (int)M.meta("template.featureWidth");
       } else if (M.has(S_ + "distogramBin")) {
         s.geo = true;
@@ -396,8 +399,8 @@ static Example loadExample(const std::string& line, bool padded, bool qblock, bo
   }
   // chirals=: RF3's chirality centres (atomworks' AddAF3ChiralFeatures), each component's by atom name, onto this input's
   // residues - a residue's (chain, residue) its atoms however the input tokenises them (atomised or not), a centre where
-  // the residue has its four atoms - in place of the featuriser's (af3-any-model's: an unatomised standard residue's
-  // alone), every one of which must be among them
+  // the residue has its four atoms - in place of the featuriser's. A standard residue's must be among them; a ligand's or
+  // modified residue's that is not (RDKit and the CCD can disagree, as on SAM's sulfur) is a warning
   if (!e.chiralsPath.empty()) {
     if (!e.conformers) { fprintf(stderr, "%s: chirals= names centres by component, and the line has no conformers= to say which\n", e.input.c_str()); exit(1); }
     std::ifstream f(e.chiralsPath);
@@ -428,9 +431,11 @@ static Example loadExample(const std::string& line, bool padded, bool qblock, bo
     for (size_t k = 0; k < c.size(); ++k) mine.insert({c[k], ang[k]});
     for (size_t k = 0; k < e.chiral.size(); ++k)
       if (!mine.count({e.chiral[k], e.chiralAngle[k]})) {
-        fprintf(stderr, "%s: the featuriser's chirality centre at atoms %d %d %d %d (%.4f) is not among %s's\n", e.input.c_str(), e.chiral[k][0],
-                e.chiral[k][1], e.chiral[k][2], e.chiral[k][3], e.chiralAngle[k], e.chiralsPath.c_str());
-        exit(1);
+        const int t = e.chiral[k][0] / e.dense; const bool standard = !e.isLigand[t] && !e.isMod[t];
+        if (standard || !quiet)
+          fprintf(stderr, "%s%s: the featuriser's chirality centre at atoms %d %d %d %d (%.4f) is not among %s's\n", standard ? "" : "warning: ",
+                  e.input.c_str(), e.chiral[k][0], e.chiral[k][1], e.chiral[k][2], e.chiral[k][3], e.chiralAngle[k], e.chiralsPath.c_str());
+        if (standard) exit(1);
       }
     e.chiral = std::move(c); e.chiralAngle = std::move(ang); e.chiralIn = true;
   }
@@ -530,6 +535,7 @@ static Example subset(const Example& e, const std::vector<int>& keep, bool whole
   for (int r = 0; r < e.P; ++r) for (int a = 0; a < m; ++a) {
     const size_t s = (size_t)r * e.n + keep[a], d = (size_t)r * m + a;
     o.msaCode[d] = e.msaCode[s]; o.msaDel[d] = e.msaDel[s]; o.msaMask[d] = e.msaMask[s];
+    if (!e.msaPairedCell.empty()) o.msaPairedCell.push_back(e.msaPairedCell[s]);
   }
   for (size_t k = 0; k < e.slots.size(); ++k) {
     auto& s = o.slots[k]; const auto& f = e.slots[k];
@@ -557,7 +563,7 @@ static void sampleTemplates(Example& e, std::mt19937_64& rng, const TemplateDraw
     const std::vector<int> pick = draw((int)real.size(), n, rng);
     std::vector<char> kept(real.size(), 0); for (int i : pick) kept[i] = 1;
     for (size_t j = 0; j < real.size(); ++j) if (!kept[j]) e.slots[real[j]].repeat = 0;
-    e.templates = (int)pick.size();
+    e.templates = 0; for (const auto& s : e.slots) e.templates += (int)std::lround(s.repeat);   // (with the padding that weighs)
     return;
   }
   std::vector<int> concrete;                 // each of the e.templates slots -> its pass
@@ -824,7 +830,7 @@ struct Dev {
   int n = 0, dense = 0, S = 0;
   g::af3::AtomBatch b;
   int *ri, *ti, *asym, *ent, *sym, *aatype, *msaRows;
-  unsigned char* pairedRow = nullptr; bool flagPaired = false;   // (the rows' msa_paired flags, where the recipe keeps them)
+  unsigned char* pairedRow = nullptr;                           // (the cells' msa_paired flags, where the input has them)
   g::af3::TokenFlags flags{};                                   // (boltz2's target_feat sum reads them)
   g::real *profile, *delMean, *seqMask, *pairMask, *pairMaskT, *bonds = nullptr, *orders = nullptr, *deletion, *msaMask;
   std::vector<g::af3::TemplateSlot> slots; int templates = 0;
@@ -874,6 +880,7 @@ static void upload(Dev& d, const Example& e, bool padded, bool qblock, int S) {
   if (!e.bonds.empty()) d.bonds = d.upR(e.bonds);
   if (!e.orders.empty()) d.orders = d.upR(e.orders);
   d.msaRows = d.up(std::vector<int>((size_t)S * n, 0)); d.deletion = d.zeros((size_t)S * n); d.msaMask = d.zeros((size_t)S * n);
+  if (!e.msaPairedCell.empty()) d.pairedRow = d.up(copyOf(e.msaPairedCell.data(), (size_t)S * n));
   d.templates = e.templates;
   d.slots.resize(e.slots.size());
   for (size_t k = 0; k < e.slots.size(); ++k) {
@@ -894,19 +901,19 @@ static void putMsa(Dev& d, const Example& e, const std::vector<int>& chosen) {
   const int n = e.n, S = (int)chosen.size();
   if (S < 1) { fprintf(stderr, "%s: an MSA draw of no rows\n", e.input.c_str()); exit(1); }
   std::vector<int> codes((size_t)S * n); std::vector<g::real> del((size_t)S * n), mask((size_t)S * n);
-  std::vector<unsigned char> paired(S);
+  std::vector<unsigned char> paired((size_t)S * n);
   for (int k = 0; k < S; ++k) {
-    paired[k] = e.msaPaired[chosen[k]];
     for (int t = 0; t < n; ++t) {
       const size_t s = (size_t)chosen[k] * n + t, o = (size_t)k * n + t;
       codes[o] = e.msaCode[s]; del[o] = e.msaDel[s]; mask[o] = e.msaMask[s];
+      if (d.pairedRow) paired[o] = e.msaPairedCell[s];
     }
   }
   d.S = S;
   GK(cudaMemcpy(d.msaRows, codes.data(), codes.size() * 4, cudaMemcpyHostToDevice));
   GK(cudaMemcpy(d.deletion, del.data(), del.size() * sizeof(g::real), cudaMemcpyHostToDevice));
   GK(cudaMemcpy(d.msaMask, mask.data(), mask.size() * sizeof(g::real), cudaMemcpyHostToDevice));
-  if (d.pairedRow) GK(cudaMemcpy(d.pairedRow, paired.data(), S, cudaMemcpyHostToDevice));
+  if (d.pairedRow) GK(cudaMemcpy(d.pairedRow, paired.data(), paired.size(), cudaMemcpyHostToDevice));
 }
 // OpenFold3's per-cycle rows (MSAModuleEmbedder._subsample_all_msa): S of the valid rows (any unmasked cell) - a random
 // S where there are more, else all in order - then invalid ones to S
@@ -926,13 +933,15 @@ static std::vector<int> subsampleAllMsa(const Example& e, std::mt19937_64& rng, 
 static void keepMsaRows(Example& e, const std::vector<int>& rows) {
   const int n = e.n;
   std::vector<int> code(rows.size() * n); std::vector<float> del(rows.size() * n), mask(rows.size() * n); std::vector<char> pr(rows.size());
+  std::vector<unsigned char> cell(e.msaPairedCell.empty() ? 0 : rows.size() * n);
   for (size_t k = 0; k < rows.size(); ++k) {
     pr[k] = e.msaPaired[rows[k]];
     std::copy_n(&e.msaCode[(size_t)rows[k] * n], n, &code[k * n]);
     std::copy_n(&e.msaDel[(size_t)rows[k] * n], n, &del[k * n]);
     std::copy_n(&e.msaMask[(size_t)rows[k] * n], n, &mask[k * n]);
+    if (!cell.empty()) std::copy_n(&e.msaPairedCell[(size_t)rows[k] * n], n, &cell[k * n]);
   }
-  e.msaCode.swap(code); e.msaDel.swap(del); e.msaMask.swap(mask); e.msaPaired.swap(pr); e.P = (int)rows.size();
+  e.msaCode.swap(code); e.msaDel.swap(del); e.msaMask.swap(mask); e.msaPaired.swap(pr); e.msaPairedCell.swap(cell); e.P = (int)rows.size();
 }
 // (bonds false: without the token-bond matrix, which only the bond loss reads - n x n doubles, 580 MB and ~370 ms on a
 // whole 8,500-token entry, where a crop's choice reads the per-token fields alone)
@@ -951,8 +960,16 @@ struct OptimizerSetup {
 static const char* PROG = "train";
 
 static of3::Layout layoutOf(const Example& e, bool bonds = true) {
-  return of3::makeLayout(e.n, e.dense, e.predMask.data(), e.names.data(), e.isDna.data(), e.isRna.data(), e.isLigand.data(),
-                         e.isMod.data(), e.asym.data(), !bonds || e.bonds.empty() ? nullptr : e.bonds.data());
+  of3::Layout L = of3::makeLayout(e.n, e.dense, e.predMask.data(), e.names.data(), e.isDna.data(), e.isRna.data(), e.isLigand.data(),
+                                  e.isMod.data(), e.asym.data(), !bonds || e.bonds.empty() ? nullptr : e.bonds.data());
+  // (an atom's logits by its rank among the token's atoms, as finishConfidencePlddt reads them: a nucleotide's slot 0 is empty)
+  if (M.flag("trunk.dialect.perAtomHeadsByRank"))
+    for (int t = 0; t < e.n; ++t)
+      for (int k = 0, rank = 0; k < e.dense; ++k) {
+        L.headRows.push_back(t * e.dense + rank);
+        rank += e.names[((size_t)t * e.dense + k) * 4] != 0;
+      }
+  return L;
 }
 
 template <class Recipe> int trainMain(int argc, char** argv) {
@@ -1139,6 +1156,11 @@ template <class Recipe> int trainMain(int argc, char** argv) {
   te.F = (int)M.meta(TE + "targetFeatWidth"); te.fromSingle = M.flag("trunk.dialect.pairInitFromSingle");
   te.msaWidth = (int)(M.at(TE + "msaActivations").length / te.Cm);
   g::af3::forEachParam(te, has, load);
+  if (has(TE + "boltz2DnMsa")) {   // (a copy, as the bundle's is freed before training starts)
+    float* row; GK(cudaMalloc(&row, te.Cm * sizeof(float)));
+    GK(cudaMemcpy(row, W(TE + "boltz2DnMsa"), te.Cm * sizeof(float), cudaMemcpyDeviceToDevice));
+    te.dnMsa = row;
+  }
   g::af3::DistogramHead dh; dh.C = te.C; dh.bins = (int)M.meta("trunk.distogram.bins");
   dh.scale = M.flag("trunk.dialect.mlpDistogram") ? 0.5f : 1.f;
   if (M.has("trunk.distogram.hidden")) dh.Hd = (int)M.at("trunk.distogram.hiddenBias").length;
@@ -1297,6 +1319,8 @@ template <class Recipe> int trainMain(int argc, char** argv) {
     std::vector<Example> kept;
     for (auto& e : examples) {
       if (!rec.prepare(e)) continue;
+      if (rec.paddingOnly && std::any_of(e.slots.begin(), e.slots.end(), [](const auto& s) { return s.geo; }))
+        fprintf(stderr, "warning: %s has templates, which leave %s's template term wrong: rebuild it without them\n", e.input.c_str(), PROG);
       if (rec.mirrorProb(e) > 0) {
         if (e.mirrorPath.empty()) {
           fprintf(stderr, "%s: %s: the recipe mirrors %.0f%% of its draws and the line has no mirror= (make_of3_example.py --mirror)\n",
@@ -1382,7 +1406,9 @@ template <class Recipe> int trainMain(int argc, char** argv) {
   std::vector<g::af3::PairformerSave> pfS(nPf);
   auto embedBatch = [&](Dev& d) {
     auto eb = g::af3::EmbedBatch{d.ri, d.ti, d.asym, d.ent, d.sym, d.bonds, d.orders, d.msaRows, d.deletion, d.n, d.S};
-    if (d.flagPaired) eb.pairedRow = d.pairedRow;
+    eb.pairedRow = d.pairedRow;
+    eb.isDna = d.flags.isDna;
+    te.pairedQuery = M.flag("trunk.dialect.msaPairedQueryRow") || (M.flag("trunk.dialect.msaPairedQueryRowAligned") && d.S > 1);
     return eb;
   };
   // --offload-pairs: block j's input out to the host once block j is queued; block j waits for block j - 2's (whose
@@ -1490,7 +1516,6 @@ template <class Recipe> int trainMain(int argc, char** argv) {
     MSA_DRAW = "prefix";
     const float* refTf = buildTargetFeat();
     Trunk t = makeTrunk(nullptr, 64, false, refTf);
-    te.pairedQuery = M.flag("trunk.dialect.msaPairedQueryRow") || (M.flag("trunk.dialect.msaPairedQueryRowAligned") && t.S > 1);
     std::map<std::string, std::vector<float>> seams;
     runTrunk<float>(t, [&](const char* nm, const float* p, size_t len) {
       if (strcmp(nm, "z_init_generic") && strcmp(nm, "z_after_template") && strcmp(nm, "z_after_msa")) return;
@@ -1825,7 +1850,6 @@ template <class Recipe> int trainMain(int argc, char** argv) {
     const int c = forceCycles ? forceCycles : fixed ? 4 : 1 + (int)(synced() % (uint64_t)(maxRecycles + 1));
     if (nn > pfSeen.nn) pfSeen.keep = 0;
     const int pfKeep = trunkGrad && !fixed && ckpt && !a.off ? std::min({pfSeen.keep, nPf, maxKept}) : 0;
-    if (rec.pairedFlags) { d.pairedRow = (unsigned char*)d.zeros(((size_t)S + sizeof(g::real)) / sizeof(g::real)); d.flagPaired = true; }
     cycles(d, a, c, [&] { putMsa(d, e, rec.cycleRows(e, gen, S)); }, pfKeep);
     const auto t1 = now();
     // (a recipe's own head on the trunk's single - Boltz-2's B-factor: its loss, and the trunk's cotangent for the backward)
@@ -2659,18 +2683,19 @@ template <class Recipe> int trainMain(int argc, char** argv) {
     const Example& E = examples.at(checkPerm);
     const of3::PermInput& P = E.perm;
     std::mt19937_64 gen(5); std::normal_distribution<double> nd(0, 1);
-    std::map<int, std::vector<int>> copies; for (int t = 0; t < P.n; ++t) copies[P.ent[t]].push_back(P.sym[t]);
+    const std::vector<int> ent = of3::swappableEntities(P);
+    std::map<int, std::vector<int>> copies; for (int t = 0; t < P.n; ++t) copies[ent[t]].push_back(P.sym[t]);
     std::map<std::pair<int, int>, int> shift;   // (entity, sym) -> the sym whose coordinates it shows
     for (auto& [en, ss] : copies) {
       std::vector<int> u(ss); std::sort(u.begin(), u.end()); u.erase(std::unique(u.begin(), u.end()), u.end());
       for (size_t q = 0; q < u.size(); ++q) shift[{en, u[q]}] = u[(q + 1) % u.size()];
     }
-    std::map<std::tuple<int, int, int>, int> tokOf; for (int t = 0; t < P.n; ++t) tokOf[{P.ent[t], P.sym[t], P.molTok[t]}] = t;
+    std::map<std::tuple<int, int, int>, int> tokOf; for (int t = 0; t < P.n; ++t) tokOf[{ent[t], P.sym[t], P.molTok[t]}] = t;
     std::vector<double> xp(E.atoms() * 3, 0);
     double R[3][3]; rotation(nd, gen, R);
     int relabelled = 0, renamed = 0;
     for (int t = 0; t < P.n; ++t) {
-      const int src = tokOf.at({P.ent[t], shift.at({P.ent[t], P.sym[t]}), P.molTok[t]});
+      const int src = tokOf.at({ent[t], shift.at({ent[t], P.sym[t]}), P.molTok[t]});
       relabelled += src != t;
       auto pit = P.perms.find({P.asym[src], P.ri[src]});
       std::map<std::string, std::string> rename;
@@ -2733,7 +2758,6 @@ template <class Recipe> int trainMain(int argc, char** argv) {
       const int n = e.n; const size_t nn = (size_t)n * n, A = e.atoms();
       const int Sv = rec.msaRows(e);
       Dev d; upload(d, e, padded, qblock, Sv); d.flags.method = rec.methodId(full);
-      if (rec.pairedFlags) { d.pairedRow = (unsigned char*)d.zeros(((size_t)Sv + sizeof(g::real)) / sizeof(g::real)); d.flagPaired = true; }
       Acts a = makeActs(n, d.S, offloadPairs);
       cycles(d, a, rec.valCycles, [&] { putMsa(d, e, rec.cycleRows(e, gen, Sv)); });
       std::vector<double> scores, plddts;
@@ -2741,7 +2765,7 @@ template <class Recipe> int trainMain(int argc, char** argv) {
         g::Scratch sc;
         auto xp = rollout(d, a, e, gen, valSteps, valS);
         std::vector<double> xt, gm;
-        of3::permuteTruth(full.perm, keep, xp, xt, gm, nullptr);
+        of3::permuteTruth(full.perm, keep, xp, xt, gm, nullptr, true);
         scores.push_back(of3::lddt(Lay, xp, xt, gm));
         // the head's mean pLDDT on this sample (its ranking)
         std::vector<double> beta(n * 3, 0);
@@ -2755,8 +2779,9 @@ template <class Recipe> int trainMain(int argc, char** argv) {
         double pl = 0, cnt = 0;
         for (size_t i = 0; i < A; ++i) {
           if (!(e.predMask[i] > 0)) continue;
-          double mx = -1e300; for (int k = 0; k < ch.PB; ++k) mx = std::max(mx, (double)lg[i * ch.PB + k]);
-          double z = 0, ex = 0; for (int k = 0; k < ch.PB; ++k) { const double p = exp(lg[i * ch.PB + k] - mx); z += p; ex += p * (k + 0.5) / ch.PB; }
+          const g::real* row = &lg[Lay.headRow(i) * ch.PB];
+          double mx = -1e300; for (int k = 0; k < ch.PB; ++k) mx = std::max(mx, (double)row[k]);
+          double z = 0, ex = 0; for (int k = 0; k < ch.PB; ++k) { const double p = exp(row[k] - mx); z += p; ex += p * (k + 0.5) / ch.PB; }
           pl += ex / z; cnt += 1;
         }
         plddts.push_back(100 * pl / std::max(1.0, cnt));
@@ -2833,6 +2858,7 @@ template <class Recipe> int trainMain(int argc, char** argv) {
   int inBatch = 0;
   std::vector<double> stepTotals;   // (each step's training loss: a recipe's smoke may judge these - smokeOnTraining)
   if (profileStep) prof::init();
+  steps *= batch;   // (--steps counts optimiser steps; the loop below, examples)
   for (int step = 0; step < steps; ++step) {
     if (profileStep && step == steps - 1) { CK(cudaDeviceSynchronize()); prof::start(); }
     stepIndex = opt.step * batch + inBatch;

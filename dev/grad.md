@@ -105,7 +105,7 @@ now); a tensor no example of a step touched still took an optimiser step. Each r
 - **`train-boltz2` (Boltz-2)**: its dropout MASK SHAPE (`get_dropout_mask`: one draw a whole row i - or column j, or MSA
   row - every position and channel alike), where every stack had OpenFold's (j, channel) masks (`test-droplines`); its MSA
   (a step's depth randint(1, 8193), the query alone 5% of the time, the query first and a random subset, the same rows
-  every recycle, the profile recomputed over them, `msa_paired` on every row of the paired block - it had been the
+  every recycle, the profile recomputed over them, `msa_paired` the featuriser's, cell by cell - it had been the
   shuffled row 0); its optimiser rules (a tensor with no gradient not stepped or decayed, as torch's AdamW skips a
   grad-None parameter - its confidence head had decayed ~7% over 50k structure-stage steps; the step's mean gradient
   clipped once; the EMA's warm start); an unresolved atom centred on the resolved atoms, then on every real one, and
@@ -157,8 +157,8 @@ now); a tensor no example of a step touched still took an optimiser step. Each r
   device's smooth LDDT under RF3's rule 1e-14 against the host's, the batched float form 5e-9. On 6MRR: the trunk
   against cuda/af3's `runTrunk` 3.7e-7 (it needed an input's `chiral.` keys cleared between examples as `batch.` is),
   the whole step against central differences 23 tensors worst 7.4e-4, bf16 2.8x its TF32 control, the smoke 1.246 ->
-  0.880 in 60 steps (20 do not halve it on the int5 bundle). The paired flag is a whole row of the paired block's where
-  RF3's `residue_is_paired` is a chain's own in a paired row (the same on the query and on a fully paired row).
+  0.880 in 60 steps (20 do not halve it on the int5 bundle). The paired flag is the featuriser's, cell by cell
+  (RF3's `residue_is_paired`).
   **Its confidence stage** (`--stage=confidence`, RF3TrainerWithConfidence): every tensor but the confidence head frozen
   (237 of 4152 train); the trunk and a 20-step rollout of D samples (`--samples`, 48) without gradient, the head on each
   - the core's multi-sample confidence path (`rolloutSamples`), each sample its own rollout and draws, the truth reset
@@ -215,9 +215,9 @@ now); a tensor no example of a step touched still took an optimiser step. Each r
   `rf3_chirals.py`, `chirals=`), mapped by atom name onto each draw's residues however they are tokenised, kept where a
   crop keeps their four atoms. The featuriser's centres (af3-any-model's: an unatomised standard residue's Calpha, Ile and
   Thr's Cbeta) are a subset - checked on every load - and lose a ligand's (6OIM's inhibitor) and every atomised
-  residue's, which atomisation and a mirror image make most of; atomworks has no molecule for a renamed mirror image
-  (`MIR0`), so it has none, as in RF3. Every resolved centre's sign agrees with its truth's dihedral: 6OIM 99 of 99, its
-  mirror 96 of 96 (D forms), 6MRR and its mirror 213 of 213. (The inference port's term - cuda/af3's `chiralGradK`, a
+  residue's, which atomisation and a mirror image make most of; a renamed mirror image
+  (`MIR0`) has its source's, negated, as in RF3. Every resolved centre's sign agrees with its truth's dihedral: 6OIM 99 of 99, its
+  mirror 99 of 99, 6MRR and its mirror 213 of 213. (The inference port's term - cuda/af3's `chiralGradK`, a
   forward difference - is 6.5e-3 from RF3's closed form on 6MRR's 213 centres; its denoiser output 9.5e-5 from the
   trainer's.) **The PAE** is RF3's formula in double: RF3's own run in float64 1e-15 from it; its float32 run (a frame's
   BLAS products) moves a pair's error across a bin edge now and then - 6.5e-6 of the loss on the all-atomised 6OIM, 1e-11
@@ -368,7 +368,8 @@ one-hot one - the MSA stack, the pairformer, the distogram, the denoiser, the co
   centroid matching of every predicted molecule to an unused truth copy, then each component's naming chosen among its
   RDKit automorphisms (`GetSubstructMatches(mol, mol, uniquify=False, useChirality=False)` on the CCD graph, written by
   the example builder as `perms.txt`: Val, Leu, Phe, Tyr and a sulfate swap; Asp, Glu and Arg do not, their CCD bond
-  orders telling the oxygens apart). The prediction is the crop and the truth the whole entry. `--check-perm` disguises
+  orders telling the oxygens apart). The prediction is the crop, the truth the part of the entry symmetry-related to it,
+  and a spatial crop's anchor chosen by its centres in the crop. `--check-perm` disguises
   an entry - every repeated molecule's copies relabelled, every symmetric component renamed, moved and perturbed 0.1 A -
   and it must come back: 1BRS (three barnase/barstar pairs) 21.7 A as labelled, **0.175 A** permuted; 7BNY (four
   chains, nine sulfates) 37.3 A to 0.174.

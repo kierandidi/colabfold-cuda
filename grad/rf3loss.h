@@ -301,7 +301,7 @@ inline Frames frames(const of3::Layout& L, const int* names, const std::vector<s
   return F;
 }
 
-// pLDDT: logits [atoms * 50] (dense slots); per atom l, its lDDT over the resolved atoms m of other tokens within 15 A
+// pLDDT: logits [atoms * 50] (by headRow); per atom l, its lDDT over the resolved atoms m of other tokens within 15 A
 // in the truth (every type: no 30 A case), thresholds 0.5 / 1 / 2 / 4 as hard steps; over the resolved atoms
 template <class R> inline double plddtLoss(const of3::Layout& L, const std::vector<double>& x, const std::vector<double>& xt,
                                            const std::vector<double>& gm, const R* logits, int K, double scale, double* g) {
@@ -328,7 +328,7 @@ template <class R> inline double plddtLoss(const of3::Layout& L, const std::vect
         num += 0.25 * ((del < 4.0f) + (del < 2.0f) + (del < 1.0f) + (del < 0.5f)); cnt += 1;
       }
       const int bin = binOfF((float)num / ((float)cnt + 1e-6f), 1.0, K);
-      part += of3::crossEntropy(logits + l * K, K, bin, scale / den, g ? g + l * K : nullptr);
+      part += of3::crossEntropy(logits + L.headRow(l) * K, K, bin, scale / den, g ? g + L.headRow(l) * K : nullptr);
     }
     return part;
   }) / den;
@@ -339,7 +339,7 @@ template <class R> inline double resolvedLoss(const of3::Layout& L, const std::v
   const double den = cnt + 1e-6;
   double sum = 0;
   for (size_t i = 0; i < L.atoms(); ++i)
-    if (L.exists[i]) sum += of3::crossEntropy(logits + i * 2, 2, gm[i] > 0, scale / den, g ? g + i * 2 : nullptr);
+    if (L.exists[i]) sum += of3::crossEntropy(logits + L.headRow(i) * 2, 2, gm[i] > 0, scale / den, g ? g + L.headRow(i) * 2 : nullptr);
   return sum / den;
 }
 // PDE: logits [n * n * K] over the representative atoms both resolved, the diagonal too

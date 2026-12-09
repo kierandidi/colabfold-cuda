@@ -207,6 +207,7 @@ struct TrunkEmbedder {
   Linear left, right, single, prevPair, prevSingle, msaFromTarget, relpos;
   LayerNorm prevPairLn, prevSingleLn;
   Param msaW, bondW, bondTypeTable, unspecified;
+  const float* dnMsa = nullptr;   // [Cm]: boltz2's DN row less its N row, where the bundle has it (held, not trained)
   // chai-1's (trunk.dialect.recycleFromInit / chaiMsaFeatures): its relative encoding (134 position columns and a bias,
   // the chain-entity table, the declared bonds), its first pass recycling z_init and s_init themselves, its 41 MSA
   // columns with a bias and the single's projection; set chai before forEachParam
@@ -253,7 +254,8 @@ struct EmbedBatch {
   const real* declaredBonds = nullptr;
   const real* chaiMsa = nullptr;
   bool firstPass = true;
-  const unsigned char* pairedRow = nullptr;   // [S]: the rows msa_paired flags (null: the query row alone)
+  const unsigned char* pairedRow = nullptr;   // [S, n]: the cells msa_paired flags (null: the query row alone)
+  const int* isDna = nullptr;                 // [n]: the columns whose class 30 is boltz2's DN
 };
 // chai-1's relative encoding one-hots: [n n, 134] (the residue offset 0..66, the token offset 67..133) and [n n, 9]
 // (the chain 0..5, the entity 6..8) - af3's chaiRelativeEncodingK
@@ -316,7 +318,7 @@ __global__ void outerSumBondK(const real* l, const real* r, const real* bonds, c
   int c = t % C; size_t ij = t / C; int i = ij / n, j = ij % n;
   real v = l[(size_t)i * C + c] + r[(size_t)j * C + c];
   if (bw) v += bonds[ij] * bw[c];
-  if (table) { int o = orders ? (int)orders[ij] : 0; if (o < 0 || o >= 7) o = 0; v += table[o * C + c] + unspec[c]; }
+  if (table) { int o = orders ? bondTypeRow((int)orders[ij]) : 0; v += table[o * C + c] + unspec[c]; }
   pair[t] = v;
 }
 // d pair -> dleft, dright (written), the bond weights (added); a thread a (token, channel)
@@ -330,23 +332,24 @@ __global__ void outerSumBondBwdK(const real* d, const real* bonds, const real* o
     real a = d[((size_t)i * n + j) * C + c];
     sl += a; sr += d[((size_t)j * n + i) * C + c];
     if (dbw) sb += a * bonds[(size_t)i * n + j];
-    if (dtable) { int o = orders ? (int)orders[(size_t)i * n + j] : 0; if (o < 0 || o >= 7) o = 0; addFxT(&dtable[o * C + c], a); }
+    if (dtable) { int o = orders ? bondTypeRow((int)orders[(size_t)i * n + j]) : 0; addFxT(&dtable[o * C + c], a); }
   }
   dl[t] = sl; dr[t] = sr;
   if (dbw) addFxT(&dbw[c], sb);
   if (dunspec) addFxT(&dunspec[c], sl);
 }
-// msa = W[code] + clip(d, 0, 1) W[32] + atan(d / 3) 2/pi W[33] (+ W[34] on the query row - or, pairedRow, on each row it
-// flags: Boltz-2's msa_paired, every row of the paired block) + fromTarget[token]
+// msa = W[code] + clip(d, 0, 1) W[32] + atan(d / 3) 2/pi W[33] (+ W[34] on the query row - or, pairedRow, on each cell it
+// flags: Boltz-2's msa_paired, RF3's residue_is_paired) + fromTarget[token]
 __global__ void msaEmbedK(const int* rows, const real* del, const real* W, const real* ft, real* msa, size_t count, int n,
-                          int C, int width, bool pairedQuery, const unsigned char* pairedRow = nullptr) {
+                          int C, int width, bool pairedQuery, const unsigned char* pairedRow, const float* dnMsa, const int* isDna) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= count * C) return;
   int c = t % C; size_t row = t / C; int tok = row % n;
   int code = rows[row]; real d = del[row];
   real v = (code >= 0 && code < 32) ? W[(size_t)code * C + c] : 0;
   v += fmin(fmax(d, (real)0), (real)1) * W[32 * C + c] + atan(d / 3) * (real)(2 / 3.14159265358979) * W[33 * C + c];
-  if (width > 34 && pairedQuery && (pairedRow ? pairedRow[row / n] != 0 : row < (size_t)n)) v += W[34 * C + c];
+  if (width > 34 && (pairedRow ? pairedRow[row] != 0 : pairedQuery && row < (size_t)n)) v += W[34 * C + c];
+  if (dnMsa && isDna && code == 30 && isDna[tok]) v += dnMsa[c];
   msa[t] = v + ft[(size_t)tok * C + c];
 }
 // by (token, channel): dW rows, and d fromTarget summed over the rows
@@ -362,7 +365,7 @@ __global__ void msaEmbedBwdK(const int* rows, const real* del, const real* d, re
     if (dW && code >= 0 && code < 32) addFxT(&dW[(size_t)code * C + c], g);
     if (dW) addFxT(&dW[32 * C + c], fmin(fmax(dl, (real)0), (real)1) * g);
     if (dW) addFxT(&dW[33 * C + c], atan(dl / 3) * (real)(2 / 3.14159265358979) * g);
-    if (dW && width > 34 && pairedQuery && (pairedRow ? pairedRow[row / n] != 0 : row < (size_t)n)) addFxT(&dW[34 * C + c], g);
+    if (dW && width > 34 && (pairedRow ? pairedRow[row] != 0 : pairedQuery && row < (size_t)n)) addFxT(&dW[34 * C + c], g);
   }
   dft[t] = s;
 }
@@ -428,7 +431,7 @@ inline EmbedSave trunkEmbedForward(TrunkEmbedder& e, const EmbedBatch& b, const 
   // msa
   s.ft = ARENA.get((size_t)n * e.Cm); e.msaFromTarget.forward(tf, s.ft, n);
   msaEmbedK<<<blocks((size_t)b.S * n * e.Cm), 256, 0, STREAM>>>(b.msaRows, b.deletion, e.msaW.w, s.ft, msa, (size_t)b.S * n, n,
-                                                                e.Cm, e.msaWidth, e.pairedQuery, b.pairedRow);
+                                                                e.Cm, e.msaWidth, e.pairedQuery, b.pairedRow, e.dnMsa, b.isDna);
   return s;
 }
 // dpair, dsingle, dmsa -> every parameter; dtf, dprevPair, dprevSingle (added; any may be null)

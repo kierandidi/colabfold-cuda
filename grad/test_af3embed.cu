@@ -121,6 +121,7 @@ int main(int argc, char** argv) {
   te.pairedQuery = M.flag("trunk.dialect.msaPairedQueryRow");
   te.chai = M.flag("trunk.dialect.recycleFromInit");
   g::af3::forEachParam(te, has, load);
+  if (has(TE + "boltz2DnMsa")) te.dnMsa = W(TE + "boltz2DnMsa");
   g::af3::DistogramHead dh; dh.C = te.C; dh.bins = (int)M.meta("trunk.distogram.bins");
   dh.scale = M.flag("trunk.dialect.mlpDistogram") ? 0.5f : 1.f;
   if (M.has("trunk.distogram.hidden")) dh.Hd = (int)M.at("trunk.distogram.hiddenBias").length;
@@ -153,6 +154,7 @@ int main(int argc, char** argv) {
                         M.has("batch.bondMatrix") ? devReal(Fdev("batch.bondMatrix"), nn) : nullptr,
                         M.has("batch.bondOrderMatrix") ? devReal(Fdev("batch.bondOrderMatrix"), nn) : nullptr,
                         t.msaRows, devReal(t.deletion, (size_t)t.S * n), n, t.S};
+  eb.isDna = tfm.flags.isDna;
   // chai-1's: its ESM2 rows, its declared bonds, its MSA's 41 columns (the port's chain hits)
   g::real *esm = nullptr, *tfS = nullptr; int esmE = 0, outS = 0;
   if (chai) {
