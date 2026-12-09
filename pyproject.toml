@@ -1,0 +1,13 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "colabfold-cuda"
+version = "0.1.0"
+requires-python = ">=3.12"
+description = "Annotated-CIF bridge to the native ColabFold CUDA predictors"
+dependencies = ["alphafold3-colabfold[annotated-cif]"]
+
+[tool.setuptools]
+packages = ["colabfold_cuda"]

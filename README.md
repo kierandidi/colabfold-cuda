@@ -95,6 +95,35 @@ bash build.sh bioemu2 && ./cf-bioemu2 --sequence=$SEQ --samples=10 --out=6mrr-en
   `./cf-af3 --serve=<dir>` keeps a model loaded so each `./cf-af3 --server=<dir> --job=...` is a warm fold (about
   0.5 s for a small protein).
 
+## Annotated CIF inputs (optional Python bridge)
+
+The optional bridge imports the annotated-CIF adapter from
+[colabfold-jax](https://github.com/sokrypton/colabfold-jax/pull/26), so both engines
+read the same chemistry, coordinate targets and MSA references. Build this checkout
+and install it into an environment containing that adapter:
+
+```sh
+bash build.sh af3 ef2
+uv pip install --python /path/to/venv/bin/python --no-deps -e .
+```
+
+```python
+from colabfold_cuda.annotated_cif import ModelRunner
+
+with ModelRunner("protenix2", "/weights/protenix2", cuda_dir="/path/to/colabfold-cuda",
+                 ccd="/path/to/components.cif", num_recycles=9) as runner:
+    for name in ("design1", "design2"):
+        runner.fold(f"{name}.cif.zst", f"results/{name}", seed=1)
+```
+
+One process retains the model weights and handles successive, possibly differently
+sized jobs. This is a sequential batch queue, not a tensor batch. Results are native
+CIFs and confidence JSON; original chain IDs are restored. Coordinate annotations
+are soft protein templates, unavailable in ESMFold2; ESMFold2-Fast cannot consume
+MSAs. Metal-coordination links currently raise an error. The bridge uses exact
+FP32 compute, Euler/Karras sampling and one seed per job; it does not substitute
+quantized folding weights. ESMFold2 requires `esmc_dir` for its language model.
+
 ## Speed
 
 On an A100-SXM4-40GB, warm, against each model's own released code at matched settings; the ranges cover the lengths
