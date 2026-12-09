@@ -94,6 +94,13 @@ def cases():
     # template reached the trunk at a quarter strength and this read 1.6-2.3 A where native Boltz-2 reads 0.26-0.43
     out.append(("boltz2-5caj-template", "boltz2", [f"--sequence={seq}", f"--template={crystal_5caj}:A"], [],
                 [crystal_5caj, "A"]))
+    # Helico: from the sequence alone, and a NATURAL protein with a contact list (fixtures/5caj-a.contacts, the crystal's
+    # CB pairs within 8 A, dev/tools/helico_contacts_from_pdb.py) - where the contact table is the whole fold (pLDDT 27
+    # without it, 91 with), so a build that dropped the table, or read it wrong, cannot pass. A designed protein could:
+    # Helico folds those from the sequence alone
+    out.append(("helico-6mrr", "helico", [f"--sequence={SEQ_6MRR}"], [], [os.path.join(FIX, "6mrr-crystal.pdb")]))
+    out.append(("helico-5caj-contacts", "helico", [f"--sequence={seq}", f"--contacts={os.path.join(FIX, '5caj-a.contacts')}"],
+                [], [crystal_5caj, "A"]))
     if os.path.exists(crystal_1brs):
         a, d = chain_sequence(crystal_1brs, "A"), chain_sequence(crystal_1brs, "D")
         out.append(("af3-1brs-template", "af3",

@@ -950,6 +950,10 @@ inline void prepareTransformer(const float* pairCond, int n) {
           Cc, C);
         CK(cudaMemcpyAsync(wn + (size_t)Cc * ldn + (size_t)b * 4 * C + slot * 2 * C, ADA_RAW ? ones(C) : W(pre + "SingleCondScaleBias"),
                            C * 4, cudaMemcpyDeviceToDevice, STREAM));
+        // ...and the shift's bias beside it, where a model has one (helico: its norm_s bias's shift half, a constant)
+        if (hasW(pre + "SingleCondShift"))
+          CK(cudaMemcpyAsync(wn + (size_t)Cc * ldn + (size_t)b * 4 * C + slot * 2 * C + C, W(pre + "SingleCondShift"),
+                             C * 4, cudaMemcpyDeviceToDevice, STREAM));
         // the zero-init gate: raw weights and its bias
         CK(cudaMemcpy2DAsync(wr + (size_t)b * 2 * C + slot * C, ldr * 4, W(pre + "AdaptiveZeroCondWeights"), C * 4,
                              C * 4, Cc, cudaMemcpyDeviceToDevice, STREAM));

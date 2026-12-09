@@ -233,6 +233,9 @@ inline void adaCond(const float* cond, size_t rows, int C, int condC, const std:
   linear<float, float>(cn, scale, rows, condC, C, w + "SingleCondScaleWeights");
   addBiasRowsK<true><<<blocks((C & 3) == 0 ? (rows * (C >> 2)) : (rows * C)), 256, 0, STREAM>>>(scale, W(w + "SingleCondScaleBias"), rows, C);
   linear<float, float>(cn, shift, rows, condC, C, w + "SingleCondBias");
+  // helico: the shift's own bias (its norm_s bias's shift half, which folds into nothing else)
+  if (hasW(w + "SingleCondShift"))
+    addBiasRowsK<false><<<blocks((C & 3) == 0 ? (rows * (C >> 2)) : (rows * C)), 256, 0, STREAM>>>(shift, W(w + "SingleCondShift"), rows, C);
 }
 // The key side's scale and shift are per ATOM (a key row is a gathered query row), so they are
 // computed over the query rows and the block gathers the projected keys and values instead.

@@ -283,8 +283,9 @@ inline std::string upGatedTransition1(const std::string& B, int C, int I, bool& 
 
 // ---------------------------------------------------------------- fused weights
 // The triangle's projection and gate as one (C, 4C) matrix: [projection (2C) | gate (2C)].
-inline std::string projectionGate(const std::string& pre, int C) {
-  return concatColumns(pre + ".projectionGate~", C, {{pre + ".projection", 2 * C, false}, {pre + ".gate", 2 * C, false}});
+// (H: the hidden width, the projection's 2H columns over two; C everywhere but Protenix v1's template stack, below)
+inline std::string projectionGate(const std::string& pre, int C, int H) {
+  return concatColumns(pre + ".projectionGate~", C, {{pre + ".projection", 2 * H, false}, {pre + ".gate", 2 * H, false}});
 }
 // q, k, v and the gate as one (C, 4W) matrix. The grid attention stores q, k and the gate
 // (out, in) and v (in, out); `transposedQkg` says whether that holds.
@@ -1102,6 +1103,16 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
               bool divideByLength) {
   if (MASK_ALL_ONES) mask = nullptr;     // every token real: the mask multiplies by one - skipped, in both paths
   size_t pairs = (size_t)n * n;
+  // the hidden width H: the projection's 2H columns over two - C in every model but one, Protenix v1's (Helico's) template
+  // stack, whose triangle is 128 wide on a 64-channel pair (protenix2's, v2, is 64). Every fused and blocked form below
+  // assumes H == C, so a wider triangle takes the unfused form - a 64-channel template stack's own already
+  const int HW = (int)(lenW(pre + ".projection") / (2 * (size_t)C));
+  if ((size_t)2 * HW * C != lenW(pre + ".projection") || HW <= 0) {
+    fprintf(stderr, "%s.projection has %zu elements, not C %d x 2H\n", pre.c_str(), lenW(pre + ".projection"), C); lfExit(1);
+  }
+  if (HW != C && (mg::splitting(pair) || TIGHT_STACK)) {
+    fprintf(stderr, "%s: a triangle %d wide on a %d-channel pair runs unsharded and with room only\n", pre.c_str(), HW, C); lfExit(1);
+  }
   // a, b and their product live in a PADDED np x np space per channel, np a multiple of 8, the
   // padding zero: the contraction is unchanged and cuBLAS's GEMM runs twice as fast on an aligned
   // size (1044: 5.4 against 2.7 ms the pair of them; 522 the same). A multiple of 8 is enough for
@@ -1115,7 +1126,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
   // product and gate, five planes, would not fit with room to spare)
   // (whichever form runs gives back the other's buffers first: scratch outlives the call, so a whole form
   // taken while there was room would otherwise sit beside the blocks of the next call, which had none)
-  if (shortPair(pairs, C) || TIGHT_STACK || mg::splitting(pair)) {
+  if (HW == C && (shortPair(pairs, C) || TIGHT_STACK || mg::splitting(pair))) {
     // (TIGHT_STACK: a narrower stack - the template's 64 channels - on a trunk short of room, where its own pair is
     // under the threshold but the card is not: its whole form, 1.5 GB at 1530 tokens, was what ran out)
     // (multi-GPU: the blocked form, whose blocks the ranks share)
@@ -1126,13 +1137,13 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
     }
     releaseScratch({ "trib." });
   }
-  std::string pg = projectionGate(pre, C);
+  std::string pg = projectionGate(pre, C, HW);
   T *a = nullptr, *b = nullptr;
   float* prod = nullptr;          // f32: in f16 the contraction (a sum over n of products) overflows
   auto buffers = [&](bool writesPad = false) {
-    a = scratch<T>("tri.a", cs * C); b = scratch<T>("tri.b", cs * C); prod = scratch<float>("tri.prod", cs * C);
+    a = scratch<T>("tri.a", cs * HW); b = scratch<T>("tri.b", cs * HW); prod = scratch<float>("tri.prod", cs * HW);
     if (np != n && !writesPad) {  // the padding is written by nothing here unless triGateK covers cs
-      CK(cudaMemsetAsync(a, 0, cs * C * sizeof(T), STREAM)); CK(cudaMemsetAsync(b, 0, cs * C * sizeof(T), STREAM));
+      CK(cudaMemsetAsync(a, 0, cs * HW * sizeof(T), STREAM)); CK(cudaMemsetAsync(b, 0, cs * HW * sizeof(T), STREAM));
     }
   };
   float alpha = divideByLength ? 1.f / n : 1.f, zero = 0.f;
@@ -1140,10 +1151,10 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
   auto contract = [&]() {         // one n x n GEMM per channel: outgoing P = A B^T, incoming P = B^T A
     if (outgoing)
       CB(cublasGemmStridedBatchedEx(H, CUBLAS_OP_T, CUBLAS_OP_N, np, np, np, &alpha, b, cudaType<T>(), np,
-        cs, a, cudaType<T>(), np, cs, &zero, prod, CUDA_R_32F, np, cs, C, CUBLAS_COMPUTE_32F, algo));
+        cs, a, cudaType<T>(), np, cs, &zero, prod, CUDA_R_32F, np, cs, HW, CUBLAS_COMPUTE_32F, algo));
     else
       CB(cublasGemmStridedBatchedEx(H, CUBLAS_OP_N, CUBLAS_OP_T, np, np, np, &alpha, a, cudaType<T>(), np,
-        cs, b, cudaType<T>(), np, cs, &zero, prod, CUDA_R_32F, np, cs, C, CUBLAS_COMPUTE_32F, algo));
+        cs, b, cudaType<T>(), np, cs, &zero, prod, CUDA_R_32F, np, cs, HW, CUBLAS_COMPUTE_32F, algo));
   };
   if constexpr (std::is_same_v<T, half>) {
     // 🔴 AT 128 CHANNELS THE STREAMING KERNELS BEAT THE NARROW ONES on an SM with an A100's shared memory: the input
@@ -1162,7 +1173,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
     bool narrowFused = C == 128 && !wide128 && triFusedFits<__nv_bfloat16>();
     // (384 and 512 channels - OpenDDE, IntelliFold-2 - too: their unfused triangle was the LN, a [C, 4C] GEMM, the gate,
     // the centre norm, two GEMMs and a gated add)
-    bool wide = (C == 256 || C == 384 || C == 512 || (C == 128 && !narrowFused)) && fitsSmem(wideTriFitsSmem(C));
+    bool wide = HW == C && (C == 256 || C == 384 || C == 512 || (C == 128 && !narrowFused)) && fitsSmem(wideTriFitsSmem(C));
     if (n >= FUSED_WIDE_MIN_TOKENS && wide) {
       // LN, the projection, the gate and the gating linear in one kernel (writing the padding), the f16
       // contraction into f32, then the centre norm, the output projection, the gate and the residual
@@ -1263,7 +1274,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
       });
       return;
     }
-    if (C == 128 && triFusedFits<__nv_bfloat16>()) {   // see fusedtriangle.cuh
+    if (HW == C && C == 128 && triFusedFits<__nv_bfloat16>()) {   // see fusedtriangle.cuh
       half* t2 = scratch<half>("tri.t2whole", cs * C);
       // a, b and the contraction's product in bf16: f32's range at half the bytes (f16's
       // range is what overflowed), AF3's own activation precision
@@ -1281,38 +1292,38 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
       return;
     }
   }
-  size_t rowsPer = std::max<size_t>(1, CHUNK / (4 * C));
-  if (pairs > rowsPer && lever("tri.pgWhole", pairs * 4 * C * sizeof(T), {"tri.pg"})) rowsPer = pairs;   // (as the transition's)
-  buffers(std::is_same_v<T, half> && rowsPer >= pairs && (C & 31) == 0 && (np & 1) == 0);
+  size_t rowsPer = std::max<size_t>(1, CHUNK / (4 * HW));
+  if (pairs > rowsPer && lever("tri.pgWhole", pairs * 4 * HW * sizeof(T), {"tri.pg"})) rowsPer = pairs;   // (as the transition's)
+  buffers(std::is_same_v<T, half> && rowsPer >= pairs && (HW & 31) == 0 && (np & 1) == 0);
   T* norm = scratch<T>("tri.norm", pairs * C);
-  T* pgOut = scratch<T>("tri.pg", std::min(rowsPer, pairs) * 4 * C);
+  T* pgOut = scratch<T>("tri.pg", std::min(rowsPer, pairs) * 4 * HW);
   for (size_t r0 = 0; r0 < pairs; r0 += rowsPer) {
     size_t rows = std::min(rowsPer, pairs - r0);
     lnPairRows<T>(pair, r0, norm + r0 * C, rows, C, pre + ".leftNormInputScale", pre + ".leftNormInputOffset");
-    linear<T, T>(norm + r0 * C, pgOut, rows, C, 4 * C, pg);
-    if (std::is_same_v<T, half> && r0 == 0 && rows == pairs && (C & 31) == 0 && (np & 1) == 0) {
-      triGateK<T><<<dim3((unsigned)((cs + 63) / 64), (unsigned)(C / 32)), dim3(32, 8), 0, STREAM>>>(
-        pgOut, mask, a, b, r0, rows, C, cs, n, np);
+    linear<T, T>(norm + r0 * C, pgOut, rows, C, 4 * HW, pg);
+    if (std::is_same_v<T, half> && r0 == 0 && rows == pairs && (HW & 31) == 0 && (np & 1) == 0) {
+      triGateK<T><<<dim3((unsigned)((cs + 63) / 64), (unsigned)(HW / 32)), dim3(32, 8), 0, STREAM>>>(
+        pgOut, mask, a, b, r0, rows, HW, cs, n, np);
     } else {
-      unsigned gc = std::is_same_v<T, half> && (C & 63) == 0 ? (unsigned)(C / 64) : (unsigned)((C + 31) / 32);
+      unsigned gc = std::is_same_v<T, half> && (HW & 63) == 0 ? (unsigned)(HW / 64) : (unsigned)((HW + 31) / 32);
       triGateK<T><<<dim3((unsigned)((rows + 31) / 32), gc), dim3(32, 8), 0, STREAM>>>(
-        pgOut, mask, a, b, r0, rows, C, cs, n, np);
+        pgOut, mask, a, b, r0, rows, HW, cs, n, np);
     }
   }
   contract();
-  rowsPer = std::max<size_t>(1, CHUNK / C);
-  T* centred = scratch<T>("tri.centred", std::min(rowsPer, pairs) * C);
+  rowsPer = std::max<size_t>(1, CHUNK / std::max(C, HW));
+  T* centred = scratch<T>("tri.centred", std::min(rowsPer, pairs) * HW);
   T* t1 = scratch<T>("tri.t1", std::min(rowsPer, pairs) * C);
   T* t2 = scratch<T>("tri.t2", std::min(rowsPer, pairs) * C);
   for (size_t r0 = 0; r0 < pairs; r0 += rowsPer) {
     size_t rows = std::min(rowsPer, pairs - r0);
-    if (fitsSmem((size_t)C * 33 * 4)) {   // C * 33 floats of shared memory: past the 48 KB default from C = 373 (IntelliFold-2's 512)
-      launchCenterNorm<T>(prod, centred, r0, rows, C, cs, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"), n, np);
+    if (fitsSmem((size_t)HW * 33 * 4)) {   // C * 33 floats of shared memory: past the 48 KB default from C = 373 (IntelliFold-2's 512)
+      launchCenterNorm<T>(prod, centred, r0, rows, HW, cs, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"), n, np);
     } else {
       centerNormStreamK<T><<<(unsigned)((rows + 31) / 32), dim3(32, 8), 0, STREAM>>>(prod, centred, r0,
-        rows, C, cs, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"), n, np);
+        rows, HW, cs, W(pre + ".centerNormScale"), W(pre + ".centerNormOffset"), n, np);
     }
-    linear<T, T>(centred, t1, rows, C, C, pre + ".outputProjection");
+    linear<T, T>(centred, t1, rows, HW, C, pre + ".outputProjection");
     linear<T, T>(norm + r0 * C, t2, rows, C, C, pre + ".gatingLinear");
     WITH_PAIR_T(
       size_t gw = std::is_same_v<T, half> && std::is_same_v<PT, __nv_bfloat16> && ((rows * C) & 7) == 0 ? (rows * C) >> 3

@@ -855,6 +855,24 @@ inline void bondTypeEmbed(float* pair, size_t pairs, int C, const std::string& p
   ConstraintTable ct = boltz2ConstraintTable(pre, C);
   WITH_PT(p16, addConstraintTable<PT>(pair, ct, first, pairs, C));
 }
+// helico's contact map into z_init: pair[i][j] += contact_conditioning[state[i][j]], state 0 unknown, 1 no contact,
+// 2 contact (Helico's model/helico.py: `z_init + self.linear_contact(one_hot(contact_state, 3))`, a bias-free 3 -> C_z
+// linear, so a row lookup). With no map nothing is added, as Helico's fold(contacts=None) adds nothing - not row 0
+// everywhere. The batch's own device copy is the index: no table cached across jobs (a resident server's next job)
+inline void helicoContacts(float* pair, size_t pairs, int C, const std::string& pre, bool p16, size_t first) {
+  const bool table = hasW(pre + "helicoContact");
+  if (table && !M.flag("trunk.dialect.msaFree")) {
+    fprintf(stderr, "these weights are Helico's (contact_conditioning) and the input was featurised for another model: "
+                    "fold them as --model=helico\n");
+    lfExit(1);
+  }
+  if (!M.has("batch.contactState")) return;
+  if (!table || lenW(pre + "helicoContact") != (size_t)3 * C) {
+    fprintf(stderr, "the input carries a contact map and these weights have no 3 x %d contact table (Helico's)\n", C); lfExit(1);
+  }
+  ConstraintTable ct{Fdev("batch.contactState"), W(pre + "helicoContact"), 3};
+  WITH_PT(p16, addConstraintTable<PT>(pair, ct, first, pairs, C));
+}
 // ---------------------------------------------------------------- the trunk's pair in bf16 (t.p16)
 // Outside the pair-track updates (which read PAIR16) the trunk's own reads and writes of its pair go through
 // these, given the flag: a LayerNorm of pair rows, and a GEMM's output added into them (cuBLAS takes no bf16
@@ -1023,6 +1041,7 @@ void embed(Trunk& t, const std::function<void(const char*, const float*, size_t)
     WITH_PT(t.p16, bondEmbedK<PT><<<blocks((C & 3) == 0 ? (hp * (C >> 2)) : (hp * C)), 256, 0, STREAM>>>(base, Fdev("batch.bondMatrix"), W(E + "bondEmbedding"), hf + hp, C, hf * C));
   }
   bondTypeEmbed(base, hf + hp, C, E, t.p16, hf);
+  helicoContacts(base, hf + hp, C, E, t.p16, hf);
   onSeam("z_init_generic", t.pair, pairs * C);
   if (shortPair(pairs, C)) releaseScratch({ "emb.prevln", "emb.prevproj", "p16." });   // (not held into the template stack)
   templateEmbedding<T>(t, t.pair);     // its projection accumulated into the pair (it reads the pair first)
@@ -2740,6 +2759,9 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
   if (tight) releaseScratch({ "targetFeat.encoder.", "enc.", "apl.", "emb.", "tmpl.", "trib.", "grid.", "tri.a", "tri.b", "tri.prod", "tri.norm", "tri.pg", "tri.centred",
                               "tri.t1", "tri.t2" });
   int msaBlocks = 0; while (M.has("trunk.msaBlocks." + std::to_string(msaBlocks) + ".pairChannels")) ++msaBlocks;
+  // helico (msaFree) was trained with no MSA module at all - its blob carries the module's untrained initialisation,
+  // which no pass may run (Helico's model/helico.py: `if self.config.use_msa: z = self.msa_module(...)`)
+  if (M.flag("trunk.dialect.msaFree")) msaBlocks = 0;
   // boltz2 adds the pre-MSA pair back: its MSA module returns the updated z and the caller adds z
   // (sized at the pair's own width - it was f32 for a bf16 pair, 17.6 GB a rank at 16,549 tokens on 8 - and kept in pinned
   // host memory through the MSA stack where the card is short of room: 8.8 GB of a rank's 6.5 free there)
