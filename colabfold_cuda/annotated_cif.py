@@ -85,6 +85,8 @@ class ModelRunner:
                     template["coordinateTarget"] = True
         if fold_input.residue_numbering:
             payload["residueNumbering"] = fold_input.residue_numbering
+        if fold_input.model_residue_numbering:
+            payload["modelResidueNumbering"] = fold_input.model_residue_numbering
         source.write_text(json.dumps(payload))
         command = [str(self.cuda_dir / "cpp/featurise" / f"{self.port}-featurise"), str(data),
                    f"--job={source}", f"--ccd={self.ccd}", f"--seed={fold_input.rng_seeds[0]}"]
