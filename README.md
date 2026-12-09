@@ -156,6 +156,15 @@ python -m pip install --no-index --find-links /path/to/wheelhouse \
 Python, the full CCD and model weights must be supplied separately; package
 version numbers alone do not identify a review build.
 
+Native compressed weights expand once into a sibling `<weights-file>.raw`
+directory. Allow write access and disk space for that first extraction before
+mounting weights read-only. A complete cache can then be reused without writes.
+Keep weights and their cache together at an immutable, versioned path.
+Concurrent extraction is locked; a process killed during extraction leaves an
+unpublished `.raw.part.*` directory, and retry builds a separate complete cache.
+These abandoned directories consume disk space. Preserve them for diagnosis,
+and remove them only after confirming that no extraction is using them.
+
 The platform wheel contains the four native folding executables, CPU featurizers
 and libzstd. pip supplies cuBLAS. It needs an NVIDIA driver and a GPU supported by
 the wheel's architecture manifest; no CUDA compiler is required at runtime.
