@@ -156,6 +156,21 @@ python -m pip install --no-index --find-links /path/to/wheelhouse \
 Python, the full CCD and model weights must be supplied separately; package
 version numbers alone do not identify a review build.
 
+Successive review wheels can have the same package versions. A normal pip install,
+including `--upgrade`, can then leave the older build installed. Prefer a fresh
+environment for each qualified pair. To replace only the pair in an environment
+whose dependencies already match the qualified requirements, use:
+
+```sh
+python -m pip install --force-reinstall --no-deps \
+  /path/to/alphafold3_colabfold-3.1.5-cp312-cp312-linux_x86_64.whl \
+  /path/to/colabfold_cuda-0.1.0-py3-none-linux_x86_64.whl
+```
+
+`--no-deps` does not update dependencies. If requirements changed, create a fresh
+environment from the qualified wheelhouse and lock instead. Check the installed
+runtime manifest with `colabfold-cuda-runtime` after replacement.
+
 Native compressed weights expand once into a sibling `<weights-file>.raw`
 directory. Allow write access and disk space for that first extraction before
 mounting weights read-only. A complete cache can then be reused without writes.
