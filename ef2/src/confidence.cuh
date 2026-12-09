@@ -585,7 +585,7 @@ inline void writeConfidences(const std::string& pdb, int T, const Confidence& co
   };
   bool chains = false; for (int t = 1; t < T; ++t) chains |= asym[t] != asym[0];
   int first = *std::min_element(asym.begin(), asym.end());     // (EF2 counts chains and residues from 0;
-  FILE* f = fopen((stem + "_confidences.json").c_str(), "w");    //  the PDB from A and 1)
+  FILE* f = openOut(stem + "_confidences.json", "w");    //  the PDB from A and 1)
   {
     std::string j = "{\"pae\": ";
     appendMatrix2(j, conf.pae.data(), T);
@@ -632,7 +632,7 @@ inline void writeConfidences(const std::string& pdb, int T, const Confidence& co
     for (int a = 0; a < (int)v.size(); ++a) { if (a) fprintf(g, ", "); num(g, v[a]); }
     fprintf(g, "], ");
   };
-  f = fopen((stem + "_summary_confidences.json").c_str(), "w");
+  f = openOut(stem + "_summary_confidences.json", "w");
   fprintf(f, "{");
   {
     const std::vector<double>& chainPtm = cs.ptm; const std::vector<double>& chainIptm = cs.iptm;

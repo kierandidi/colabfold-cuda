@@ -1185,7 +1185,8 @@ static int foldMain(int argc, char** argv) {
                            dp->ck.iptm, dp->score, dp->ck.meanPlddt, dp->ss.clash, dp->ss.disordered);
       }));
     }
-    for (auto& w : hostWork) w.get();
+    // (a writer that cannot write its file says which, and ends the job: colabfold-cuda#6)
+    for (auto& w : hostWork) try { w.get(); } catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); lfExit(1); }
     for (auto& dp : done) {          // (in sample order: the lines, the ranking and the best, as before)
       if (many) {
         // (ipTM only for a complex: one chain has none, and "nan" read as a fault)
@@ -1208,7 +1209,7 @@ static int foldMain(int argc, char** argv) {
       printf("frames: %d written, %d dropped\n", frames.written, TAP().dropped);
     }
     if (lastGroup && many && out != "/dev/null") {        // AlphaFold 3's ranking_scores.csv
-      FILE* rf = fopen((stem + "_ranking_scores.csv").c_str(), "w");
+      FILE* rf = openOut(stem + "_ranking_scores.csv", "w");
       fprintf(rf, "seed,sample,ranking_score\n");
       for (auto& r : ranking) fprintf(rf, "%s\n", r.c_str());
       fclose(rf);
@@ -1220,7 +1221,9 @@ static int foldMain(int argc, char** argv) {
     auto f2 = clock();
     auto f3 = f2;
     if (lastGroup) {      // (the fold's outputs, once its every seed has run)
-    auto order = writeStructure(out, x, conf.plddt.data());     // per-atom pLDDT in the B-factor column
+    std::vector<size_t> order;
+    try { order = writeStructure(out, x, conf.plddt.data()); }   // per-atom pLDDT in the B-factor column
+    catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); lfExit(1); }
     if (out != "/dev/null") writeConfidences(out, order, t.n, dense, conf.plddt, conf.pae, conf.tmTerm, bestContact, conf.ptm,
                                              conf.iptm, bestScore, conf.meanPlddt, bestSS.clash, bestSS.disordered);
     if (many) printf("  best: seed %llu sample %d\n", (unsigned long long)bestSeed, best);

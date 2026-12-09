@@ -237,7 +237,7 @@ static void writeConfidences(const std::string& dir, const std::string& pdb, int
   std::vector<float> c((size_t)n * n);
   for (int i = 0; i < n; ++i) for (int k = 0; k < n; ++k) c[(size_t)i * n + k] = contacts[(size_t)order[i] * T + order[k]];
   const std::string stem = stemOf(pdb);
-  FILE* f = fopen((stem + "_confidences.json").c_str(), "w");
+  FILE* f = openOut(stem + "_confidences.json", "w");
   std::string s = "{\"contact_probs\": ";
   appendMatrix2(s, c.data(), n);
   fwrite(s.data(), 1, s.size(), f);
@@ -248,7 +248,7 @@ static void writeConfidences(const std::string& dir, const std::string& pdb, int
   for (int i = 0; i < n; ++i) fprintf(f, "%s%d", i ? ", " : "", (int)res[i].num);
   fprintf(f, "],\n \"note\": \"BioEmu2 has no confidence head: pLDDT, PAE and pTM are not predicted\"}\n");
   fclose(f);
-  f = fopen((stem + "_summary_confidences.json").c_str(), "w");
+  f = openOut(stem + "_summary_confidences.json", "w");
   fprintf(f, "{\"ptm\": null, \"iptm\": null, \"mean_plddt\": null, \"ranking_score\": null,"
              " \"note\": \"BioEmu2 has no confidence head\"}\n");
   fclose(f);

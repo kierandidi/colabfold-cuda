@@ -524,7 +524,7 @@ inline std::vector<size_t> writePdb(const std::string& path, const std::vector<f
   std::vector<size_t> order;
   std::ifstream tf(DATA_DIR + "/template.pdb");
   if (tf) {
-    FILE* f = fopen(path.c_str(), "w");
+    FILE* f = openOut(path, "w");
     if (!f) { fprintf(stderr, "cannot write %s: %s\n", path.c_str(), strerror(errno)); lfExit(1); }
     std::string line;
     while (std::getline(tf, line)) {
@@ -550,7 +550,7 @@ inline std::vector<size_t> writePdb(const std::string& path, const std::vector<f
   const int* aatype = M.i("batch.aatype"); const int* names = M.i("batch.refAtomNameChars");
   const int* elem = M.i("batch.refElement"); const float* mask = M.f("batch.predDenseAtomMask");
   const int* chain = M.i("batch.asymId"); const int* resIdx = M.i("batch.residueIndex");
-  FILE* f = fopen(path.c_str(), "w");
+  FILE* f = openOut(path, "w");
   if (!f) { fprintf(stderr, "cannot write %s: %s\n", path.c_str(), strerror(errno)); lfExit(1); }
   int serial = 1;
   // (PDB's fields: a serial of five digits and a chain of one letter - past 99,999 atoms the serial wraps, as the
@@ -695,7 +695,7 @@ inline void writeConfidences(const std::string& pdbPath, const std::vector<size_
   j += "],\n \"token_res_ids\": [";
   for (int i = 0; i < n; ++i) { if (i) j += ", "; j += std::to_string(res[i]); }
   j += "]}\n";
-  FILE* f = fopen((stem + "_confidences.json").c_str(), "w");
+  FILE* f = openOut(stem + "_confidences.json", "w");
   fwrite(j.data(), 1, j.size(), f);
   fclose(f);
 
@@ -710,7 +710,7 @@ inline void writeConfidences(const std::string& pdbPath, const std::vector<size_
   else { cs.pair.assign((size_t)nc * nc, NAN); cs.ptm.assign(nc, NAN); cs.iptm.assign(nc, NAN); }
   const std::vector<double>& chainPtm = cs.ptm; const std::vector<double>& chainIptm = cs.iptm; const std::vector<double>& pairIptm = cs.pair;
   auto num = [](FILE* f, double v) { if (std::isfinite(v)) fprintf(f, "%.2f", v); else fprintf(f, "null"); };
-  f = fopen((stem + "_summary_confidences.json").c_str(), "w");
+  f = openOut(stem + "_summary_confidences.json", "w");
   fprintf(f, "{\n  \"chain_ids\": [");
   for (int i = 0; i < n; ++i) fprintf(f, "%s\"%s\"", i ? ", " : "", chainId(asym[i]).c_str());
   fprintf(f, "],\n");
