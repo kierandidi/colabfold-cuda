@@ -14,6 +14,9 @@ discussions with [Milot Mirdita](https://github.com/milot-mirdita) and
 [Christian Dallago](https://github.com/sacdallago), and we all converged on it. Their own Pallas and CUDA
 implementations then set the daily targets this one was pushed against.
 
+How it was built, and how it compares with the original implementations (AlphaFold2, OpenFold3 and the AlphaFold 3
+lineage, on an A100 and a GH200): **[the case studies](https://sokrypton.github.io/colabfold-cuda/)**.
+
 ## What is here
 
 | Command | What it runs | Source and reference |

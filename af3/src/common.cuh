@@ -800,6 +800,15 @@ inline std::string findBlob(const std::string& dir) {
     while (dirent* e = readdir(d)) { std::string n = e->d_name; if (n.size() > 8 && n.compare(n.size() - 8, 8, ".bin.zst") == 0) found.push_back(n); }
     closedir(d);
   }
+  // 🔴 TWO BLOBS: TAKE THE ONE THE FETCHER LAST RECORDED (<dir>/.source names it), not a refusal. Two releases sharing one
+  // cache can each fetch their own form - ESMFold2.1 is <name>.int8.bin.zst from colabfold-cpp a37e069 and
+  // <name>.bin.zst before it - so the directory holds both and the older fetcher does not clear the newer's file.
+  if (found.size() > 1) {
+    std::ifstream src(dir + "/.source");
+    std::string url((std::istreambuf_iterator<char>(src)), std::istreambuf_iterator<char>());
+    std::string named = url.substr(url.rfind('/') + 1);
+    for (const std::string& n : found) if (n == named) { found = {n}; break; }
+  }
   if (found.size() != 1) { fprintf(stderr, "%s holds %s and no manifest.json\n", dir.c_str(), found.empty() ? "no *.bin.zst" : "more than one *.bin.zst"); lfExit(1); }
   char* real = realpath((dir + "/" + found[0]).c_str(), nullptr);      // (absolute: its shards' paths are)
   std::string path = real ? real : dir + "/" + found[0];
