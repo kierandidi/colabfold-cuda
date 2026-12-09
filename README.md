@@ -272,8 +272,14 @@ needs a rebuild against older system libraries. The original wheel passed all
 four runtime ports on H200 (`sm_90a` plus compute-90 PTX). The final review pair
 also passed all four ports in the repaired wheel and standalone Apptainer image,
 with identical raw CIFs on the installation smoke cases. These checks cover
-packaging and execution, not all-model accuracy. Neither wheel has been qualified
-on A100. This repository does not automatically publish wheels or download weights.
+packaging and execution, not all-model accuracy. Inspection of all four packaged
+executables confirms `sm_90a` cubins and PTX 8.7 targeting `sm_90`; these artifacts
+contain no compatible code for A100 (`sm_80`). A100 requires a separate compatible
+build and execution qualification. PTX presence also does not establish that a
+newer GPU or driver works with the complete runtime. Inspect a wheel's actual
+payload with `cuobjdump --list-elf` and `cuobjdump --dump-ptx`; architecture stamps
+alone are build metadata. This repository does not automatically publish wheels
+or download weights.
 
 ## Speed
 
