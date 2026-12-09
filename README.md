@@ -145,6 +145,17 @@ dictionary. Keep that directory configured for native inference, or copy the
 dictionary into the environment as above. Do not substitute a small per-input
 CCD: `build_data` explicitly refuses partial dictionaries.
 
+For offline package installation, retain both qualified wheels, their complete
+dependency wheelhouse and a requirements file with exact artifact hashes:
+
+```sh
+python -m pip install --no-index --find-links /path/to/wheelhouse \
+  --require-hashes -r requirements.lock
+```
+
+Python, the full CCD and model weights must be supplied separately; package
+version numbers alone do not identify a review build.
+
 The platform wheel contains the four native folding executables, CPU featurizers
 and libzstd. pip supplies cuBLAS. It needs an NVIDIA driver and a GPU supported by
 the wheel's architecture manifest; no CUDA compiler is required at runtime.
@@ -168,6 +179,11 @@ installation. The matching shared adapter must still be installed from its
 qualified wheel or source revision. Check installed paths with
 `colabfold-cuda-runtime`, and retain wheel/source hashes alongside qualification
 results.
+
+The CUDA source distribution contains the Python bridge and needs that explicit
+compiled runtime to produce a native wheel. Building the shared JAX adapter from
+its source distribution compiles its C++ extension and fetches pinned CMake
+dependencies. Use the prepared wheelhouse for offline installation.
 
 ```python
 from colabfold_cuda.annotated_cif import ModelRunner, supported_models
@@ -229,10 +245,11 @@ make the wheel self-contained. Although repair writes a manylinux tag,
 is external. This is a diagnostic repair, not a release-qualified PyPI wheel.
 The host symbols also require the manylinux 2.35 baseline; older Linux support
 needs a rebuild against older system libraries. The original wheel passed all
-four runtime ports on H200 (`sm_90a` plus compute-90 PTX). The repaired wheel
-passed clean installation plus AF3 and BioEmu2 GPU checks with pip-provided
-cuBLAS on H200. Neither artifact has been qualified on A100. This repository
-does not automatically publish wheels or download weights.
+four runtime ports on H200 (`sm_90a` plus compute-90 PTX). The final review pair
+also passed all four ports in the repaired wheel and standalone Apptainer image,
+with identical raw CIFs on the installation smoke cases. These checks cover
+packaging and execution, not all-model accuracy. Neither wheel has been qualified
+on A100. This repository does not automatically publish wheels or download weights.
 
 ## Speed
 
