@@ -19,7 +19,7 @@ with tempfile.TemporaryDirectory(prefix="colabfold-wheel-rebuild-") as tmp:
     native = root / "build/lib/colabfold_cuda/_native"
     native.mkdir(parents=True)
     (native / "cf-af3").write_bytes(b"stale ELF placeholder")
-    subprocess.run([sys.executable, "-m", "build", "--wheel", "--no-isolation"], cwd=root, env=environment, check=True)
+    subprocess.run([sys.executable, "-m", "build", "--wheel"], cwd=root, env=environment, check=True)
     wheel, = (root / "dist").glob("*.whl")
     assert wheel.name.endswith("-py3-none-any.whl"), wheel
     with zipfile.ZipFile(wheel) as archive:
