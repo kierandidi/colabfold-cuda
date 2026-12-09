@@ -14,6 +14,9 @@ discussions with [Milot Mirdita](https://github.com/milot-mirdita) and
 [Christian Dallago](https://github.com/sacdallago), and we all converged on it. Their own Pallas and CUDA
 implementations then set the daily targets this one was pushed against.
 
+How it was built, and how it compares with the original implementations (AlphaFold2, OpenFold3 and the AlphaFold 3
+lineage, on an A100 and a GH200): **[the case studies](https://sokrypton.github.io/colabfold-cuda/)**.
+
 ## What is here
 
 | Command | What it runs | Source and reference |
@@ -120,6 +123,16 @@ Use a separate Python 3.12 environment for this wheel pair. Do not also install
 `alphafold3-open` there: both distributions supply the `alphafold3` import
 namespace. The native wheel declares the shared adapter's `annotated-cif` extra
 and pip cuBLAS dependency; an additional host CUDA toolkit is unnecessary.
+
+For a reproducible review installation, retain the qualified AtomWorks wheel
+and dependency lock alongside this pair. Development and public AtomWorks
+wheels may have the same version label; identify the intended artifact by
+its hash. A public CUDA release must follow a shared JAX release containing
+this adapter API and its `annotated-cif` extra, then declare that tested
+minimum JAX version. An unconstrained dependency on an older published JAX
+wheel does not supply unreleased APIs. Keep using the matching review
+wheels until that release prerequisite is satisfied.
+
 Run `build_data` before importing the inference runner. It downloads the full
 CCD and builds the lookup files that inference imports require.
 
@@ -204,12 +217,6 @@ qualified wheel or source revision. Check installed paths with
 `colabfold-cuda-runtime`, and retain wheel/source hashes alongside qualification
 results.
 
-After changing the C++ featurization sources, run the four-port build above
-before packaging. Each predictor links its own copy of the featurization code
-through `standalone.o`. Replacing only the external exporter leaves direct
-`--job` predictions on the older code. Package the four predictors and exporter
-from the same build, retaining their source hashes and build stamps together.
-
 The CUDA source distribution contains the Python bridge and needs that explicit
 compiled runtime to produce a native wheel. Building the shared JAX adapter from
 its source distribution compiles its C++ extension and fetches pinned CMake
@@ -242,6 +249,19 @@ MSAs and bond types produce explicit errors. Polymer labels must increase within
 per job. Internal precision follows each native model family; exact mode does
 not imply that every intermediate operation uses FP32.
 
+`runner.predict(fold_input, output_dir, save_full_outputs=False)` and
+`runner.fold(cif, output_dir, save_full_outputs=False)` omit the full confidence
+JSON while retaining the structure, summary and any physicality report. Full
+outputs remain the default. The shared JAX output boundary supplies authored
+metadata for matching emitted bonds, embedded custom CCD references and the
+same confidence aggregates (pLDDT 0–1, PAE Angstroms; unavailable values are null).
+It does not add missing atoms or bonds.
+
+Rebuild all four ports after changing C++ featurization sources. Each predictor
+links that code through `standalone.o`; replacing only the external exporter
+leaves direct `--job` execution on older features. Package the predictors and
+exporter from the same build.
+
 To build a native wheel on Linux x86_64 after compiling all four ports:
 
 ```sh
@@ -273,19 +293,16 @@ The exclusions retain the dependency on pip's `nvidia-cublas-cu12`; they do not
 make the wheel self-contained. Although repair writes a manylinux tag,
 `auditwheel show` still classifies this payload as `linux_x86_64` because cuBLAS
 is external. This is a diagnostic repair, not a release-qualified PyPI wheel.
-The host symbols also require the manylinux 2.35 baseline; older Linux support
-needs a rebuild against older system libraries. The original wheel passed all
-four runtime ports on H200 (`sm_90a` plus compute-90 PTX). The final review pair
-also passed all four ports in the repaired wheel and standalone Apptainer image,
-with identical raw CIFs on the installation smoke cases. These checks cover
-packaging and execution, not all-model accuracy. Inspection of all four packaged
-executables confirms `sm_90a` cubins and PTX 8.7 targeting `sm_90`; these artifacts
-contain no compatible code for A100 (`sm_80`). A100 requires a separate compatible
-build and execution qualification. PTX presence also does not establish that a
-newer GPU or driver works with the complete runtime. Inspect a wheel's actual
-payload with `cuobjdump --list-elf` and `cuobjdump --dump-ptx`; architecture stamps
-alone are build metadata. This repository does not automatically publish wheels
-or download weights.
+The inspected host symbols require the manylinux 2.35 baseline; older Linux
+support needs a rebuild against older system libraries. Reviewed H200 wheel
+payloads contain `sm_90a` cubins and PTX 8.7 targeting `sm_90`, with no code
+compatible with A100 (`sm_80`). A100 requires a separate compatible build and
+execution qualification; PTX presence does not qualify newer GPUs or drivers.
+
+H200 execution and Apptainer checks apply to their recorded artifact hashes,
+not to subsequent rebuilds or all-model accuracy. Docker execution has not been
+qualified. This repository does not automatically publish wheels or download
+weights.
 
 ## Speed
 

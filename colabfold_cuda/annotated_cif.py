@@ -12,7 +12,9 @@ from types import SimpleNamespace
 import numpy as np
 from alphafold3.common.annotated_cif import annotated_cif_to_input
 from alphafold3.common.folding_input import Input
+from alphafold3.common.output_cif import finalize_prediction_cif
 from alphafold3.model import model_registry
+from alphafold3.model.confidence_types import aggregate_confidences
 from biotite.structure.io.pdbx import CIFFile
 from colabfold_cuda import runtime
 
@@ -132,12 +134,12 @@ class ModelRunner:
                 raise RuntimeError(f"CUDA worker stopped or timed out:\n{self.log_path.read_text()[-4000:]}")
             time.sleep(0.01)
 
-    def predict(self, fold_input: Input, output_dir: str | Path) -> None:
-        """Fold one shared input and write a CIF plus AF3-style confidence JSON."""
+    def predict(self, fold_input: Input, output_dir: str | Path, *, save_full_outputs: bool = True) -> None:
+        """Fold one shared input; compact output retains the CIF and summary JSON."""
         with self._lock:
-            self._predict(fold_input, output_dir)
+            self._predict(fold_input, output_dir, save_full_outputs=save_full_outputs)
 
-    def _predict(self, fold_input: Input, output_dir: str | Path) -> None:
+    def _predict(self, fold_input: Input, output_dir: str | Path, *, save_full_outputs: bool = True) -> None:
         if any(kind != "covale" for kind in fold_input.bonded_atom_types or ()):
             raise ValueError("CUDA does not yet distinguish coordination from covalent bonds")
         if len(fold_input.rng_seeds) != 1:
@@ -211,7 +213,7 @@ class ModelRunner:
             for field, column in list(category.items()):
                 if field.endswith("asym_id") or (category_name == "struct_asym" and field == "id"):
                     category[field] = [chain_ids[value] for value in column.as_array(str)]
-        cif.write(destination)
+        destination.write_text(finalize_prediction_cif(cif.serialize(), fold_input))
         coordinates = np.column_stack([sites[f"Cartn_{axis}"].as_array(float) for axis in "xyz"])
         if not len(coordinates) or not np.isfinite(coordinates).all():
             raise ValueError("CUDA returned missing or nonfinite coordinates")
@@ -242,15 +244,23 @@ class ModelRunner:
                 summary = json.loads(src.read_text())
                 if "chain_ids" in summary:
                     summary["chain_ids"] = [chain_ids[c] for c in summary["chain_ids"]]
+                has_confidence = model_registry.get(self.model).has_confidence
+                summary.update(aggregate_confidences(confidence, has_confidence=has_confidence))
+                if not has_confidence:
+                    for key in ("chain_pair_pae_min", "chain_pair_iptm", "chain_ptm", "chain_iptm"):
+                        summary[key] = None
                 src.write_text(json.dumps(summary))
             src.rename(dst)
+        if not save_full_outputs:
+            (output / f"{fold_input.name}_confidences.json").unlink()
 
-    def fold(self, cif: str | Path, output_dir: str | Path, *, seed: int = 1) -> None:
+    def fold(self, cif: str | Path, output_dir: str | Path, *, seed: int = 1,
+             save_full_outputs: bool = True) -> None:
         """Translate an annotated CIF once, then predict through the native backend."""
         output = Path(output_dir).resolve()
         output.mkdir(parents=True, exist_ok=True)
         self.predict(annotated_cif_to_input(cif, model=self.model, rng_seeds=(seed,),
-                     prepared_path=output / "prepared_input.cif"), output)
+                     prepared_path=output / "prepared_input.cif"), output, save_full_outputs=save_full_outputs)
 
     def close(self) -> None:
         """Release the resident GPU process and its private request directory."""

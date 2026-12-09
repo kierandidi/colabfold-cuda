@@ -7,6 +7,7 @@
 #include "../../cpp/featurise/standalone_api.h"
 #include "shim.cuh"         // (ESM-C's tower is plm/esmc.cuh)
 #include "walks.inc"        // (af3-any-model's ESMFold2 blobs, as published: ef2/make_walk.py)
+#include "small_walk.cuh"
 #include "atoms.cuh"
 #include "trunk.cuh"
 #include "msa.cuh"
@@ -566,11 +567,14 @@ static int foldMain(int argc, char** argv) {
       // (ESMFold2.1's blobs are 2.0's records with a retrained confidence head, so they read through 2.0's walks)
       const std::vector<std::string>* walk = base == "esmfold2" || base == "esmfold2_1" ? &walk_esmfold2()
                                            : base == "esmfold2_fast" || base == "esmfold2_1_fast" ? &walk_esmfold2_fast() : nullptr;
-      if (!walk) {
-        fprintf(stderr, "%s: no weight walk for %s (esmfold2, esmfold2_fast, esmfold2_1, esmfold2_1_fast)\n", foldBundle.c_str(), base.c_str());
+      const bool small = base == "esmfold2_lm600m" || base == "esmfold2_lm300m";
+      if (!walk && !small) {
+        fprintf(stderr, "%s: no weight walk for %s (esmfold2, esmfold2_fast, esmfold2_1, esmfold2_1_fast, esmfold2_lm600m, esmfold2_lm300m)\n", foldBundle.c_str(), base.c_str());
         return 1;
       }
-      M.loadBundle(foldBundle, "", [walk](const std::map<std::string, std::vector<long long>>&) { return *walk; });
+      M.loadBundle(foldBundle, "", [walk, small, base](const std::map<std::string, std::vector<long long>>& shapes) {
+        return small ? walk_esmfold2_small(shapes, base == "esmfold2_lm600m") : *walk;
+      });
     }
     M.loadBundle(esmcBundle, "c", nullptr, "", findBlob(esmcBundle).empty() ? "blocks/" : "esmc/blocks/");
   }
