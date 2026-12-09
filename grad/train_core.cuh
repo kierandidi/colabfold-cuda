@@ -1323,8 +1323,14 @@ template <class Recipe> int trainMain(int argc, char** argv) {
     std::vector<Example> kept;
     for (auto& e : examples) {
       if (!rec.prepare(e)) continue;
-      if (rec.paddingOnly && std::any_of(e.slots.begin(), e.slots.end(), [](const auto& s) { return s.geo; }))
-        fprintf(stderr, "warning: %s has templates, which leave %s's template term wrong: rebuild it without them\n", e.input.c_str(), PROG);
+      // (a recipe that draws no template trains on the padding of an input built without them: real templates in the
+      // input drop the padding's weight below N_TEMPLATES, so the template term would be wrong - refused, not warned)
+      if (rec.paddingOnly && std::any_of(e.slots.begin(), e.slots.end(), [](const auto& s) { return s.geo; })) {
+        fprintf(stderr, "%s: %s has templates, and this recipe trains without them on the padding of an input that has none, so its "
+                "template term would be wrong: rebuild the example without --rcsb-templates (make_of3_example.py skips them for "
+                "mol1 and rosettafold3 now)\n", PROG, e.input.c_str());
+        return 1;
+      }
       if (rec.mirrorProb(e) > 0) {
         if (e.mirrorPath.empty()) {
           fprintf(stderr, "%s: %s: the recipe mirrors %.0f%% of its draws and the line has no mirror= (make_of3_example.py --mirror)\n",
