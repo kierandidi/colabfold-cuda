@@ -143,9 +143,9 @@ inline void alignChirality(const float* chir, const int* frames, const int* owne
   const int S = MAX_CHIRAL_SLOTS;
   double* rot = scratch<double>("rfd4p.chir.rot", (size_t)n * S * 9);
   int* live = scratch<int>("rfd4p.chir.live", (size_t)n * S);
-  chiralFramesK<<<blocks((size_t)n * S), 128, 0, STREAM>>>(chir, frames, xtBbCa, mask, rot, live, n,
+  chiralFramesK<<<blocks((size_t)n * S, 128), 128, 0, STREAM>>>(chir, frames, xtBbCa, mask, rot, live, n,
                                                            S, F);
-  chiralApplyK<<<blocks((size_t)n * S), 128, 0, STREAM>>>(chir, owners, rot, live, mask, seqF, n, S,
+  chiralApplyK<<<blocks((size_t)n * S, 128), 128, 0, STREAM>>>(chir, owners, rot, live, mask, seqF, n, S,
                                                           fdim, chirOff);
 }
 

@@ -696,8 +696,9 @@ indeterminate on both sides.
 **The coordinate-group rules upstream enforces, both ports now.** A C_CRDGRP group may not cover
 a C_CRD atom ("Coordinate group 0 must match absolute coordinate conditioning; modify C_CRD
 first"), a group needs live coordinates to take its shape from, and a C_CRD edit that breaks a
-saved group CLEARS its targets (`on_internal_coord_mismatch="clear"`) where a C_CRDGRP edit
-refuses. Three of the gate's own cases were jobs upstream refuses - `gate-crdgroups.json` and two
+saved group CLEARS its targets (`on_internal_coord_mismatch="clear"`), as a C_CRDGRP edit
+does (natively; spec.js still refuses that one).
+Three of the gate's own cases were jobs upstream refuses - `gate-crdgroups.json` and two
 synthetic CIFs in `check-cif.mjs` - held only to each other; each is rewritten into one upstream
 accepts, and the two refusals are in the gate's list.
 
