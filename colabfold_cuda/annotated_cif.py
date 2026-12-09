@@ -7,6 +7,7 @@ import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 from alphafold3.common.annotated_cif import annotated_cif_to_input
@@ -214,6 +215,17 @@ class ModelRunner:
         coordinates = np.column_stack([sites[f"Cartn_{axis}"].as_array(float) for axis in "xyz"])
         if not len(coordinates) or not np.isfinite(coordinates).all():
             raise ValueError("CUDA returned missing or nonfinite coordinates")
+        if self.port == "bioemu2":
+            from alphafold3.model.pipeline import bioemu2_physicality
+            structure = SimpleNamespace(
+                chain_id=sites["label_asym_id"].as_array(str),
+                res_id=sites["auth_seq_id"].as_array(int),
+                atom_name=sites["label_atom_id"].as_array(str),
+                atom_x=coordinates[:, 0], atom_y=coordinates[:, 1], atom_z=coordinates[:, 2])
+            result = SimpleNamespace(predicted_structure=structure, metadata={})
+            bioemu2_physicality.annotate([result], fold_input)
+            report = result.metadata["physicality"]
+            (output / f"{fold_input.name}_physicality.json").write_text(json.dumps(report, indent=2))
         for suffix in ("confidences", "summary_confidences"):
             src = destination.with_name(f"{destination.stem}_{suffix}.json")
             dst = output / f"{fold_input.name}_{suffix}.json"
