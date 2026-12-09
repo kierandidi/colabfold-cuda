@@ -119,15 +119,79 @@ build_data
 colabfold-cuda-runtime
 ```
 
-Use a separate environment without `alphafold3-open`, which supplies the same
-`alphafold3` import namespace. For offline CCD bootstrap, put a previously
-obtained full `components.cif` in `site-packages/share/libcifpp` in that environment
-before running `build_data`; a small per-input dictionary is insufficient.
+Use a separate Python 3.12 environment for this wheel pair. Do not also install
+`alphafold3-open` there: both distributions supply the `alphafold3` import
+namespace. The native wheel declares the shared adapter's `annotated-cif` extra
+and pip cuBLAS dependency; an additional host CUDA toolkit is unnecessary.
 
-Review builds can share package versions. To replace such a pair, add
-`--force-reinstall --no-deps` to the installation command above only when its
-dependency requirements are already installed, then check
-`colabfold-cuda-runtime`. Use a fresh environment if the requirements changed.
+For a reproducible review installation, retain the qualified AtomWorks wheel
+and dependency lock alongside this pair. Development and public AtomWorks
+wheels may have the same version label; identify the intended artifact by
+its hash. A public CUDA release must follow a shared JAX release containing
+this adapter API and its `annotated-cif` extra, then declare that tested
+minimum JAX version. An unconstrained dependency on an older published JAX
+wheel does not supply unreleased APIs. Keep using the matching review
+wheels until that release prerequisite is satisfied.
+
+Run `build_data` before importing the inference runner. It downloads the full
+CCD and builds the lookup files that inference imports require.
+
+The full CCD bootstrap needs CPU memory independently of GPU inference. An
+installation check with 52,351 components exceeded an 8 GB allocation while
+writing its CCD pickle; the same dictionary completed with 16 GB. Budget at
+least that tested allocation for bootstrap, and keep the installed data for
+later offline runs. A failed conversion does not require redownloading an
+already complete `components.cif`.
+
+For an offline installation, copy a previously downloaded **full** CCD into the
+new environment, then build its lookup files locally:
+
+```sh
+site_dir=$(python -c 'import site; print(site.getsitepackages()[0])')
+mkdir -p "$site_dir/share/libcifpp"
+cp /path/to/full/components.cif "$site_dir/share/libcifpp/components.cif"
+build_data
+```
+
+`LIBCIFPP_DATA_DIR=/path/to/full/ccd build_data` also accepts an external full
+dictionary. Keep that directory configured for native inference, or copy the
+dictionary into the environment as above. Do not substitute a small per-input
+CCD: `build_data` explicitly refuses partial dictionaries.
+
+For offline package installation, retain both qualified wheels, their complete
+dependency wheelhouse and a requirements file with exact artifact hashes:
+
+```sh
+python -m pip install --no-index --find-links /path/to/wheelhouse \
+  --require-hashes -r requirements.lock
+```
+
+Python, the full CCD and model weights must be supplied separately; package
+version numbers alone do not identify a review build.
+
+Successive review wheels can have the same package versions. A normal pip install,
+including `--upgrade`, can then leave the older build installed. Prefer a fresh
+environment for each qualified pair. To replace only the pair in an environment
+whose dependencies already match the qualified requirements, use:
+
+```sh
+python -m pip install --force-reinstall --no-deps \
+  /path/to/alphafold3_colabfold-3.1.5-cp312-cp312-linux_x86_64.whl \
+  /path/to/colabfold_cuda-0.1.0-py3-none-linux_x86_64.whl
+```
+
+`--no-deps` does not update dependencies. If requirements changed, create a fresh
+environment from the qualified wheelhouse and lock instead. Check the installed
+runtime manifest with `colabfold-cuda-runtime` after replacement.
+
+Native compressed weights expand once into a sibling `<weights-file>.raw`
+directory. Allow write access and disk space for that first extraction before
+mounting weights read-only. A complete cache can then be reused without writes.
+Keep weights and their cache together at an immutable, versioned path.
+Concurrent extraction is locked; a process killed during extraction leaves an
+unpublished `.raw.part.*` directory, and retry builds a separate complete cache.
+These abandoned directories consume disk space. Preserve them for diagnosis,
+and remove them only after confirming that no extraction is using them.
 
 The platform wheel contains the four native folding executables, CPU featurizers
 and libzstd. pip supplies cuBLAS. It needs an NVIDIA driver and a GPU supported by
@@ -139,6 +203,24 @@ requires a separately built checkout:
 bash build.sh af3 ef2 af2 bioemu2
 python -m pip install -e .
 ```
+
+For a source installation that remains usable after leaving the checkout,
+install non-editably with the compiled runtime included:
+
+```sh
+COLABFOLD_CUDA_RUNTIME="$PWD" python -m pip install .
+```
+
+This packages the already built executables; it does not compile CUDA during
+installation. The matching shared adapter must still be installed from its
+qualified wheel or source revision. Check installed paths with
+`colabfold-cuda-runtime`, and retain wheel/source hashes alongside qualification
+results.
+
+The CUDA source distribution contains the Python bridge and needs that explicit
+compiled runtime to produce a native wheel. Building the shared JAX adapter from
+its source distribution compiles its C++ extension and fetches pinned CMake
+dependencies. Use the prepared wheelhouse for offline installation.
 
 ```python
 from colabfold_cuda.annotated_cif import ModelRunner, supported_models
