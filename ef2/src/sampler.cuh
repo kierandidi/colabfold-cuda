@@ -153,3 +153,37 @@ inline void writePdb(const std::string& templatePath, const std::string& out, co
   }
   fclose(f);
 }
+
+
+#include "../../cpp/structure.h"
+
+// Use full chain and component identities for mmCIF; PDB keeps its legacy layout.
+inline void writeStructure(const std::string& dir, const std::string& out, const std::vector<float>& x,
+                           const std::vector<float>& bfactor, int tokens) {
+  if (!cifPath(out)) { writePdb(dir + "/pdb.template", out, x, &bfactor); return; }
+  std::ifstream in(dir + "/pdb.template");
+  if (!in) throw std::runtime_error("Missing " + dir + "/pdb.template");
+  std::vector<float> slots;
+  auto atoms = pdbAtoms(in, &slots);
+  std::vector<int> a2t(x.size() / 3), asym(tokens), molecule(tokens);
+  CK(cudaMemcpy(a2t.data(), Idev("atom_to_token"), a2t.size() * sizeof(int), cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(asym.data(), Idev("asym_id"), tokens * sizeof(int), cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(molecule.data(), Idev("mol_type"), tokens * sizeof(int), cudaMemcpyDeviceToHost));
+  std::ifstream cf(dir + "/components.txt");
+  std::map<int, std::string> components;
+  for (int from, count; cf >> from >> count;) {
+    std::string code; cf >> code;
+    for (int k = 0; k < count; ++k) components[from + k] = code;
+  }
+  for (size_t i = 0; i < atoms.size(); ++i) {
+    auto& a = atoms[i];
+    a.slot = (size_t)std::lround(slots[i * 3]) * 1000 + (size_t)std::lround(slots[i * 3 + 1]);
+    int token = a2t.at(a.slot);
+    a.chain = chainLabel(asym.at(token) + 1);
+    // pdb.template already carries authored residue IDs. Positional features
+    // may use a separate topology-derived map and must not rename output atoms.
+    a.molecule = molecule.at(token) + 1;
+    if (components.count(token)) a.comp = components.at(token);
+  }
+  writeCif(out, x, bfactor.data(), atoms, pdbLinks(dir + "/pdb.template"));
+}
