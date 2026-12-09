@@ -204,6 +204,12 @@ qualified wheel or source revision. Check installed paths with
 `colabfold-cuda-runtime`, and retain wheel/source hashes alongside qualification
 results.
 
+After changing the C++ featurization sources, run the four-port build above
+before packaging. Each predictor links its own copy of the featurization code
+through `standalone.o`. Replacing only the external exporter leaves direct
+`--job` predictions on the older code. Package the four predictors and exporter
+from the same build, retaining their source hashes and build stamps together.
+
 The CUDA source distribution contains the Python bridge and needs that explicit
 compiled runtime to produce a native wheel. Building the shared JAX adapter from
 its source distribution compiles its C++ extension and fetches pinned CMake
