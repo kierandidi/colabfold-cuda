@@ -399,8 +399,8 @@ static Example loadExample(const std::string& line, bool padded, bool qblock, bo
   }
   // chirals=: RF3's chirality centres (atomworks' AddAF3ChiralFeatures), each component's by atom name, onto this input's
   // residues - a residue's (chain, residue) its atoms however the input tokenises them (atomised or not), a centre where
-  // the residue has its four atoms - in place of the featuriser's. A standard residue's must be among them; a ligand's or
-  // modified residue's that is not (RDKit and the CCD can disagree, as on SAM's sulfur) is a warning
+  // the residue has its four atoms - in place of the featuriser's, every one of which must be among them (a standard
+  // residue's, a ligand's or a modified residue's alike: a centre the two disagree on is a featuriser bug, not a warning)
   if (!e.chiralsPath.empty()) {
     if (!e.conformers) { fprintf(stderr, "%s: chirals= names centres by component, and the line has no conformers= to say which\n", e.input.c_str()); exit(1); }
     std::ifstream f(e.chiralsPath);
@@ -431,11 +431,15 @@ static Example loadExample(const std::string& line, bool padded, bool qblock, bo
     for (size_t k = 0; k < c.size(); ++k) mine.insert({c[k], ang[k]});
     for (size_t k = 0; k < e.chiral.size(); ++k)
       if (!mine.count({e.chiral[k], e.chiralAngle[k]})) {
-        const int t = e.chiral[k][0] / e.dense; const bool standard = !e.isLigand[t] && !e.isMod[t];
-        if (standard || !quiet)
-          fprintf(stderr, "%s%s: the featuriser's chirality centre at atoms %d %d %d %d (%.4f) is not among %s's\n", standard ? "" : "warning: ",
-                  e.input.c_str(), e.chiral[k][0], e.chiral[k][1], e.chiral[k][2], e.chiral[k][3], e.chiralAngle[k], e.chiralsPath.c_str());
-        if (standard) exit(1);
+        const int t = e.chiral[k][0] / e.dense;
+        auto code = e.componentOf.find({e.keyAsym[t], e.ri[t]});
+        fprintf(stderr, "%s: the featuriser's chirality centre at atoms %d %d %d %d (%.4f), on %s %s, is not among %s's (RF3's, from atomworks):"
+                " the featuriser and atomworks disagree on this centre - fix the featuriser (cpp/featurise) rather than train on"
+                " either; rebuilding chirals.txt with rf3_chirals.py does not change atomworks' answer\n",
+                e.input.c_str(), e.chiral[k][0], e.chiral[k][1], e.chiral[k][2], e.chiral[k][3], e.chiralAngle[k],
+                e.isLigand[t] ? "ligand" : e.isMod[t] ? "modified residue" : "residue",
+                code == e.componentOf.end() ? "?" : code->second.c_str(), e.chiralsPath.c_str());
+        exit(1);
       }
     e.chiral = std::move(c); e.chiralAngle = std::move(ang); e.chiralIn = true;
   }
