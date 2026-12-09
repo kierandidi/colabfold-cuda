@@ -10,7 +10,6 @@
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
-#include <sys/file.h>
 #include <unistd.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -563,87 +562,13 @@ struct ZstdOut { void* dst; size_t size, pos; };
 // decompressed into `<blob>.raw/NNN` shards of at most BLOB_SHARD bytes, split at record boundaries, so the upload
 // reads it as it reads a bundle's shards: two pinned buffers of one shard each, not two of a 2.8 GB stream
 inline constexpr size_t BLOB_SHARD = 256ull << 20;
-// Separate processes (or --multi workers) may initialize the same language
-// tower concurrently. Publish one complete extraction, then reuse it.
-struct WeightCacheLock {
-  int fd;
-  explicit WeightCacheLock(const std::string& path) {
-    fd = open(path.c_str(), O_CREAT | O_RDWR, 0644);
-    if (fd < 0 || flock(fd, LOCK_EX)) {
-      fprintf(stderr, "cannot lock weight cache %s: %s\n", path.c_str(), strerror(errno)); lfExit(1);
-    }
-  }
-  ~WeightCacheLock() { flock(fd, LOCK_UN); close(fd); }
-  WeightCacheLock(const WeightCacheLock&) = delete;
-  WeightCacheLock& operator=(const WeightCacheLock&) = delete;
-};
-
-// Keep the filename-only done marker compatible with existing native binaries.
-// New caches record byte sizes in a separate manifest.
-// Check every record boundary in either format before trusting a published cache.
-inline std::vector<std::string> weightCacheShards(const std::string& dir) {
-  std::vector<std::string> files; std::ifstream done(dir + "/done"); std::string line;
-  std::ifstream sizes(dir + "/sizes"); const bool hasSizes = bool(sizes);
-  std::map<std::string, uint64_t> sizeOf; std::string file; uint64_t size;
-  while (sizes >> file >> size) sizeOf[file] = size;
-  while (std::getline(done, line)) {
-    std::istringstream row(line); std::string name; row >> name;
-    if (name.empty() || name.find_first_not_of("0123456789") != std::string::npos) return {};
-    if (hasSizes && (!sizeOf.count(name) || !sizeOf[name])) return {};
-    uint64_t expected = hasSizes ? sizeOf[name] : 0;
-    const std::string path = dir + "/" + name;
-    int fd = open(path.c_str(), O_RDONLY); struct stat st;
-    if (fd < 0) return {};
-    bool valid = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0 &&
-                 (!expected || (uint64_t)st.st_size == expected);
-    uint64_t at = 0, bytes = valid ? (uint64_t)st.st_size : 0;
-    while (valid && at < bytes) {
-      int32_t h[5];
-      valid = bytes - at >= sizeof h && pread(fd, h, sizeof h, at) == sizeof h;
-      if (!valid) break;
-      valid = h[0] >= 0 && h[1] >= 0 && h[2] >= 0 && h[3] >= 0 &&
-              h[0] <= 65536 && h[1] <= 65536 && h[2] <= 256 && h[3] <= 128;
-      if (!valid) break;
-      uint64_t length = 20ull + h[0] + h[1] + h[2] + 4ull * h[3] + (uint32_t)h[4];
-      valid = length <= bytes - at; at += length;
-    }
-    close(fd);
-    if (!valid || at != bytes) return {};
-    files.push_back(path);
-  }
-  return files;
-}
-inline std::string weightCacheTemporary(const std::string& dir) {
-  struct stat st;
-  if (lstat(dir.c_str(), &st) == 0) {
-    // Preserve a damaged published cache for diagnosis; never overwrite it.
-    std::string quarantine = dir + ".invalid." + std::to_string(getpid()) + "." +
-      std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
-    if (rename(dir.c_str(), quarantine.c_str())) { fprintf(stderr, "cannot quarantine %s\n", dir.c_str()); lfExit(1); }
-  }
-  std::string tmp = dir + ".part.XXXXXX";
-  if (!mkdtemp(tmp.data())) { fprintf(stderr, "cannot create cache beside %s\n", dir.c_str()); lfExit(1); }
-  return tmp;
-}
-inline void weightCacheComplete(const std::string& tmp, const std::vector<std::string>& names) {
-  std::ofstream done(tmp + "/done"), sizes(tmp + "/sizes");
-  for (auto& name : names) {
-    struct stat st;
-    if (stat((tmp + "/" + name).c_str(), &st)) { fprintf(stderr, "cannot stat cache %s\n", tmp.c_str()); lfExit(1); }
-    done << name << "\n";
-    sizes << name << " " << st.st_size << "\n";
-  }
-  done.close(); sizes.close();
-  if (!done || !sizes || weightCacheShards(tmp).size() != names.size() || names.empty()) {
-    fprintf(stderr, "incomplete weight cache %s\n", tmp.c_str()); lfExit(1);
-  }
-}
-
 inline std::vector<std::string> blobShards(const std::string& blob) {
   std::string dir = blob + ".raw";
-  auto listed = [&]() { return weightCacheShards(dir); };
-  if (auto have = listed(); !have.empty()) return have;
-  WeightCacheLock cacheLock(dir + ".lock");
+  auto listed = [&]() {
+    std::vector<std::string> out; std::ifstream done(dir + "/done"); std::string f;
+    while (done >> f) out.push_back(dir + "/" + f);
+    return out;
+  };
   if (auto have = listed(); !have.empty()) return have;
   void* lib = dlopen("libzstd.so.1", RTLD_NOW);
   if (!lib) lib = dlopen("libzstd.so", RTLD_NOW);
@@ -657,7 +582,8 @@ inline std::vector<std::string> blobShards(const std::string& blob) {
   auto release = (size_t (*)(void*))sym("ZSTD_freeDStream");
   FILE* in = fopen(blob.c_str(), "rb");
   if (!in) { fprintf(stderr, "cannot read %s\n", blob.c_str()); lfExit(1); }
-  std::string tmp = weightCacheTemporary(dir);
+  std::string tmp = dir + ".part." + std::to_string(getpid());
+  mkdir(tmp.c_str(), 0755);
   // the decompressed stream in order; whole records cut into shards as they complete
   std::vector<char> pending; std::vector<std::string> names; FILE* out = nullptr; size_t inShard = 0;
   auto emit = [&](bool flushAll) {
@@ -698,7 +624,7 @@ inline std::vector<std::string> blobShards(const std::string& blob) {
   if (last != 0) { fprintf(stderr, "%s: a truncated stream\n", blob.c_str()); lfExit(1); }
   emit(true);
   if (out && fclose(out)) { fprintf(stderr, "cannot write %s\n", tmp.c_str()); lfExit(1); }
-  weightCacheComplete(tmp, names);
+  { std::ofstream done(tmp + "/done"); for (auto& n : names) done << n << "\n"; }
   if (rename(tmp.c_str(), dir.c_str())) { fprintf(stderr, "cannot write %s\n", dir.c_str()); lfExit(1); }
   return listed();
 }
@@ -708,9 +634,7 @@ inline std::vector<std::string> blobShards(const std::string& blob) {
 // members (method 0), little-endian float32, C order; anything else is refused by name.
 inline std::vector<std::string> npzShards(const std::string& npz) {
   std::string dir = npz + ".raw", shard = dir + "/000";
-  if (auto have = weightCacheShards(dir); !have.empty()) return have;
-  WeightCacheLock cacheLock(dir + ".lock");
-  if (auto have = weightCacheShards(dir); !have.empty()) return have;
+  { std::ifstream done(dir + "/done"); if (done) return {shard}; }
   std::ifstream in(npz, std::ios::binary);
   std::string z((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
   auto u16 = [&](size_t at) { return (uint32_t)(uint8_t)z[at] | (uint32_t)(uint8_t)z[at + 1] << 8; };
@@ -726,7 +650,8 @@ inline std::vector<std::string> npzShards(const std::string& npz) {
     size_t e64 = (size_t)u64(loc + 8);
     entries = u64(e64 + 32); cd = u64(e64 + 48);
   }
-  std::string tmp = weightCacheTemporary(dir);
+  std::string tmp = dir + ".part." + std::to_string(getpid());
+  mkdir(tmp.c_str(), 0755);
   FILE* out = fopen((tmp + "/000").c_str(), "wb");
   if (!out) fail("cannot write " + tmp);
   size_t at = (size_t)cd;
@@ -778,7 +703,7 @@ inline std::vector<std::string> npzShards(const std::string& npz) {
     fwrite(c.data(), 4, n, out);
   }
   if (fclose(out)) fail("cannot write " + tmp);
-  weightCacheComplete(tmp, {"000"});
+  { std::ofstream done(tmp + "/done"); done << "000\n"; }
   if (rename(tmp.c_str(), dir.c_str())) fail("cannot write " + dir);
   return {shard};
 }
@@ -799,6 +724,15 @@ inline std::string findBlob(const std::string& dir) {
   if (DIR* d = opendir(dir.c_str())) {
     while (dirent* e = readdir(d)) { std::string n = e->d_name; if (n.size() > 8 && n.compare(n.size() - 8, 8, ".bin.zst") == 0) found.push_back(n); }
     closedir(d);
+  }
+  // 🔴 TWO BLOBS: TAKE THE ONE THE FETCHER LAST RECORDED (<dir>/.source names it), not a refusal. Two releases sharing one
+  // cache can each fetch their own form - ESMFold2.1 is <name>.int8.bin.zst from colabfold-cpp a37e069 and
+  // <name>.bin.zst before it - so the directory holds both and the older fetcher does not clear the newer's file.
+  if (found.size() > 1) {
+    std::ifstream src(dir + "/.source");
+    std::string url((std::istreambuf_iterator<char>(src)), std::istreambuf_iterator<char>());
+    std::string named = url.substr(url.rfind('/') + 1);
+    for (const std::string& n : found) if (n == named) { found = {n}; break; }
   }
   if (found.size() != 1) { fprintf(stderr, "%s holds %s and no manifest.json\n", dir.c_str(), found.empty() ? "no *.bin.zst" : "more than one *.bin.zst"); lfExit(1); }
   char* real = realpath((dir + "/" + found[0]).c_str(), nullptr);      // (absolute: its shards' paths are)
@@ -839,7 +773,7 @@ inline std::vector<std::tuple<std::string, BRec, std::vector<double>>> blobRecor
     b.elements = n;
     if (r.dtype == "float32") b.kind = 0;
     else if (r.dtype == "float16") b.kind = 1;
-    else if (r.dtype == "uint16" || r.dtype == "bfloat16") b.kind = 7;
+    else if (r.dtype == "uint16") b.kind = 7;
     else if (r.dtype == "int8") {
       auto sc = recs.find(name + "__q_scale");
       if (sc == recs.end() || sc->second.dtype != "float32" || r.shape.empty() || sc->second.file != r.file) {
