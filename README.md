@@ -97,34 +97,72 @@ bash build.sh bioemu2 && ./cf-bioemu2 --sequence=$SEQ --samples=10 --out=6mrr-en
 
 ## Annotated CIF inputs (optional Python bridge)
 
-The optional bridge imports the annotated-CIF adapter from
-[colabfold-jax](https://github.com/sokrypton/colabfold-jax/pull/26), so both engines
-read the same chemistry, coordinate targets and MSA references. Build this checkout
-and install it into an environment containing that adapter:
+The bridge shares chemistry, coordinate targets, MSA references and model names
+with [colabfold-jax](https://github.com/sokrypton/colabfold-jax/pull/26).
+`supported_models()` lists the 19 native folding models: ten AF3-family models,
+six ESMFold2 variants, BioEmu2, AF2 PTM and AF2 Multimer. AF2's `model_name` selects
+any of its five checkpoints per family. JAX-only models fail before starting a
+CUDA process and can be run with the shared JAX runner instead.
+
+Install a native platform wheel and the shared adapter into Python 3.12 or newer,
+then run `build_data` once for the full chemical component dictionary:
 
 ```sh
-bash build.sh af3 ef2
-uv pip install --python /path/to/venv/bin/python --no-deps -e .
+python -m pip install /path/to/colabfold_cuda-0.1.0-py3-none-linux_x86_64.whl
+build_data
+colabfold-cuda-runtime
+```
+
+The platform wheel contains the four native folding executables, CPU featurizers
+and libzstd. pip supplies cuBLAS. It needs an NVIDIA driver and a GPU supported by
+the wheel's architecture manifest; no CUDA compiler is required at runtime.
+An installation from source without a native runtime remains a Python bridge and
+requires a separately built checkout:
+
+```sh
+bash build.sh af3 ef2 af2 bioemu2
+python -m pip install -e .
 ```
 
 ```python
-from colabfold_cuda.annotated_cif import ModelRunner
+from colabfold_cuda.annotated_cif import ModelRunner, supported_models
 
-with ModelRunner("protenix2", "/weights/protenix2", cuda_dir="/path/to/colabfold-cuda",
-                 ccd="/path/to/components.cif", num_recycles=9) as runner:
+with ModelRunner("protenix2", "/weights/protenix2", num_recycles=9) as runner:
     for name in ("design1", "design2"):
         runner.fold(f"{name}.cif.zst", f"results/{name}", seed=1)
 ```
 
-One process retains the model weights and handles successive, possibly differently
-sized jobs. This is a sequential batch queue, not a tensor batch. Results are native
-CIFs and confidence JSON; original chain IDs are restored. Coordinate annotations
-are soft protein templates, unavailable in ESMFold2; ESMFold2-Fast cannot consume
-MSAs. Metal-coordination links, paired ESMFold2 MSAs, multiple ESMFold2 diffusion
-samples and atom names longer than four characters currently raise an error. Polymer
-residue numbers must increase within 1–9999. The bridge uses exact
-FP32 compute, Euler/Karras sampling and one seed per job; it does not substitute
-quantized folding weights. ESMFold2 requires `esmc_dir` for its language model.
+Pass `cuda_dir` or `COLABFOLD_CUDA_DIR` to use a checkout. `ccd` or
+`COLABFOLD_CUDA_CCD` overrides the dictionary installed by `build_data`.
+For Chai-1, place `esm2` beside the model's weight directory or pass `esm_dir`.
+ESMFold2 similarly discovers `esmc`, `esmc_600m` or `esmc_300m` using the model
+registry, with `esmc_dir` as an explicit override. AF2 accepts a converted
+`model.bin`/`model.idx` directory or a parent containing `af2_<model_name>`;
+`dev/tools/af2/export_weights.py` converts the original parameter NPZ files.
+
+One process retains weights and handles successive, possibly differently sized
+jobs. Calls on one runner are serialized; independent runners can execute
+concurrently. Outputs contain native CIF and confidence JSON with authored chain
+and residue identities. BioEmu2 has no confidence head: its pLDDT, PAE and pTM
+remain null. Coordinate targets are soft protein templates and are rejected by
+models whose registry declares templates unsupported. Unsupported chemistry,
+MSAs and bond types produce explicit errors. Polymer labels must increase within
+1–9999. The bridge uses exact FP32 computation and one seed per job.
+
+To build a native wheel on Linux x86_64 after compiling all four ports:
+
+```sh
+python -m pip install build
+COLABFOLD_CUDA_RUNTIME="$PWD" python -m build --wheel
+```
+
+Build isolation installs `patchelf` to replace build-machine RUNPATHs with relative
+paths. The build records source SHA256 hashes and GPU architecture stamps in
+`colabfold_cuda/_native/runtime.json`. For non-Debian build hosts, set
+`COLABFOLD_CUDA_ZSTD` and `COLABFOLD_CUDA_ZSTD_LICENSE` to the library and its
+redistribution notice. The wheel is tagged `linux_x86_64`; inspect it with
+`auditwheel show` and qualify the target Linux/GPU platform before distributing
+it. This repository does not automatically publish wheels or download weights.
 
 ## Speed
 
