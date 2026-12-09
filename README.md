@@ -104,11 +104,14 @@ six ESMFold2 variants, BioEmu2, AF2 PTM and AF2 Multimer. AF2's `model_name` sel
 any of its five checkpoints per family. JAX-only models fail before starting a
 CUDA process and can be run with the shared JAX runner instead.
 
-Install a native platform wheel and the shared adapter into Python 3.12 or newer,
-then run `build_data` once for the full chemical component dictionary:
+Install a native platform wheel together with the matching shared adapter wheel,
+then run `build_data` once for the full chemical component dictionary. The
+qualified Linux artifacts below use Python 3.12:
 
 ```sh
-python -m pip install /path/to/colabfold_cuda-0.1.0-py3-none-linux_x86_64.whl
+python -m pip install \
+  /path/to/alphafold3_colabfold-3.1.5-cp312-cp312-linux_x86_64.whl \
+  /path/to/colabfold_cuda-0.1.0-py3-none-linux_x86_64.whl
 build_data
 colabfold-cuda-runtime
 ```
