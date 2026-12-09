@@ -10,6 +10,7 @@
 #pragma once
 #include "trunk.cuh"
 #include "../../cpp/featurise/ptm.h"   // (the pTM family's one definition: AF3's chain-level scores, every port's)
+#include "../../cpp/structure.h"       // (cifPath)
 
 __global__ void confZK(float* z, RelIdx rel, Bonds bonds, const float* wBond, const float* rows,
                        const float* cols, int T, int C) {
@@ -651,7 +652,7 @@ inline void writeConfidences(const std::string& pdb, int T, const Confidence& co
     std::vector<double> mn((size_t)nc * nc, INFINITY);
     for (int i = 0; i < T; ++i) for (int j = 0; j < T; ++j) {
       double& m = mn[(size_t)chainOf[i] * nc + chainOf[j]];
-      m = std::min(m, (double)conf.pae[(size_t)i * T + j]);
+      if (frame[i]) m = std::min(m, (double)conf.pae[(size_t)i * T + j]);
     }
     fprintf(f, "\"chain_pair_pae_min\": [");
     for (int a = 0; a < nc; ++a) {

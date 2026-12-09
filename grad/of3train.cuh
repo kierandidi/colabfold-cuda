@@ -133,7 +133,7 @@ struct Of3Optimizer {
     GK(cudaMemcpy(decayD, decay.data(), decay.size() * sizeof(real), cudaMemcpyHostToDevice));
   }
   double lr(long s) const {
-    if (s <= warmup) return baseLr + (double)s / warmup * maxLr;
+    if (warmup > 0 && s <= warmup) return baseLr + (double)s / warmup * maxLr;
     if (s > decayAfter) return maxLr * std::pow(decayFactor, (double)((s - decayAfter) / decayEvery + 1));
     return maxLr;
   }

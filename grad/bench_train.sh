@@ -50,7 +50,7 @@ for n in "${crops[@]}"; do
   ms=""
   for off in "" "--offload-pairs"; do
     (while true; do nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits; sleep 0.2; done) > "$work/mem.txt" & W=$!
-    timeout 3600 "$work/train-of3" --bundle="$bundle" --family=openbind0 --examples="$work/big1.txt" --steps=3 --samples=48 \
+    timeout 3600 "$work/train-of3" --bundle="$bundle" --family=openbind0 --examples="$work/big1.txt" --steps=1 --batch=4 --samples=48 \
       --sample-batch=auto --max-recycles=0 --crop=$n --warmup=1 --tf32 --bf16 --bf16-confidence $off > "$work/t$n.txt" 2>&1
     kill $W; wait $W 2>/dev/null
     ms=$(grep -E "^step +2 " "$work/t$n.txt" | grep -oE "[0-9]+ ms$" | grep -oE "^[0-9]+")

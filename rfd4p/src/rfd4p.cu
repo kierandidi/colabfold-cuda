@@ -27,6 +27,7 @@
 #include "../../cpp/featurise/fetch.h"
 #include "bundle.cuh"
 #include <fstream>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <chrono>
 
@@ -277,6 +278,20 @@ static rfd4p::SamplerCfg samplerFromMeta() {
   return sampler;
 }
 
+// Design 2 of `dir/design.pdb` is `dir/design_2.pdb`. A dot in a directory's name is not an extension.
+std::string numbered(std::string path, int design) {
+  const size_t dot = path.rfind('.');
+  const size_t at = dot == std::string::npos || dot < path.rfind('/') + 1 ? path.size() : dot;
+  return design ? path.insert(at, "_" + std::to_string(design + 1)) : path;
+}
+
+// An ofstream fails without a word, as it does in a directory that does not exist.
+bool writeText(const std::string& path, const std::string& text) {
+  if (std::ofstream(path) << text << std::flush) return true;
+  fprintf(stderr, "cannot write %s\n", path.c_str());
+  return false;
+}
+
 int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t) {
   const int n = d.n;
   const rfd4p::SamplerCfg sampler = samplerFromMeta();
@@ -298,7 +313,10 @@ int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t) {
   size_t at = 0;
   std::vector<float> bb, ll, targetBb;
 
-  if (partial) {
+  // The starting state, off the head of `noise`. Every design takes its own: a partial run's is its input, corrupted.
+  auto startState = [&](bool fromInput) -> int {
+  at = 0;
+  if (fromInput) {
     // 🔴 A PARTIAL RUN STARTS FROM A STRUCTURE, NOT FROM NOISE. The encoder turns the input's
     // all-atom coordinates into the latent half of a CLEAN sample; its CA is the other half.
     // `corrupt_batch` then puts both part-way back along the flow.
@@ -334,7 +352,7 @@ int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t) {
                   Fdev("in/mask"), Fdev("in/attnMask"), Fdev("g/emitLl"), encEps, mean, logScale,
                   zLat, offsets);
     CK(cudaStreamSynchronize(STREAM));
-    const std::vector<float> z = download(zLat, (size_t)n * latent);
+    std::vector<float> z = download(zLat, (size_t)n * latent);
 
     // x1's backbone is the input's own CA, in nanometres. A slot that is not there is zero, as the
     // reference's `Number.isFinite(v) ? v : 0` makes it.
@@ -345,6 +363,17 @@ int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t) {
         const float v = coorsNm[((size_t)i * 37 + 1) * 3 + k];
         x1Bb[i * 3 + k] = std::isfinite(v) ? v : 0.f;
       }
+    }
+    // One unresolved atom makes every latent NaN. Inverse folding starts its latents at t = 0 and needs only the CAs.
+    if (!std::all_of(z.begin(), z.end(), [](float v) { return std::isfinite(v); })) {
+      bool usable = inverseFolding;
+      for (int i = 0; i < n; ++i) usable = usable && (!emitBb[i] || std::isfinite(coorsNm[((size_t)i * 37 + 1) * 3]));
+      if (!usable) {
+        fprintf(stderr, "the input has unresolved atoms, which this run cannot start from: complete them, "
+                        "or leave those residues out of the contig\n");
+        return 1;
+      }
+      std::fill(z.begin(), z.end(), 0.f);
     }
     rfd4p::PartialT pt;
     pt.set = true;
@@ -381,6 +410,9 @@ int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t) {
       if (!emitLl[i]) for (int k = 0; k < latent; ++k) ll[(size_t)i * latent + k] = 0.f;
     }
   }
+  return 0;
+  };
+  if (int rc = startState(partial)) return rc;
 
   float* xBb = upload(bb.data(), bb.size());
   float* xLl = upload(ll.data(), ll.size());
@@ -526,13 +558,7 @@ int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t) {
     const bool wantCif = o.out.size() > 4 && o.out.compare(o.out.size() - 4, 4, ".cif") == 0;
     // One file a design: `design.pdb`, then `design_2.pdb`, `design_3.pdb`. The first keeps the
     // name it was asked for, so a single-design run is unchanged.
-    std::string path = o.out;
-    if (design > 0) {
-      const size_t dot = path.rfind('.');
-      const std::string stem = dot == std::string::npos ? path : path.substr(0, dot);
-      const std::string ext = dot == std::string::npos ? "" : path.substr(dot);
-      path = stem + "_" + std::to_string(design + 1) + ext;
-    }
+    const std::string path = numbered(o.out, design);
     // The input's own numbering and chain letters where a job named a structure; absent for a
     // contig, where the token index IS the residue number. And what the page's writer reads off
     // the input atoms (`outputTables` in the featuriser), which the grafting needs too.
@@ -631,7 +657,7 @@ int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t) {
         g, n, chainOf, naming, M.has("g/condCoord") ? M.f("g/condCoord") : nullptr,
         M.has("g/condIntCrd") ? M.f("g/condIntCrd") : nullptr, isInsertion, crdSource, srcAt,
         M.has("g/coordGroup") ? M.i("g/coordGroup") : nullptr);
-    std::ofstream(path) << (wantCif ? rfd4p::toCif(records) : rfd4p::toPdb(records));
+    if (!writeText(path, wantCif ? rfd4p::toCif(records) : rfd4p::toPdb(records))) return 1;
     // 🔴 AND WHAT UPSTREAM'S EVALUATION WOULD SAY ABOUT IT (src/metrics.h): its design metrics
     // under the job's `metrics_tags`, and the pre-oracle verdict - over the records just written.
     if (!o.metrics.empty()) {
@@ -653,7 +679,11 @@ int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t) {
       in.tokMol = ints("g/mTokMol", (size_t)n * 2);
       in.inAtom = ints("g/mInAtom", M.len("g/mInAtom"));
       if (M.len("g/mInBonds") > 0) in.inBonds = ints("g/mInBonds", M.len("g/mInBonds"));
-      in.condCoord = M.has("g/condCoord") ? M.f("g/condCoord") : nullptr;
+      // C_CRD in the records' frame: the featuriser centred it, and `alignToInputFrame` moved the design back out.
+      std::vector<float> condCoordIn;
+      if (M.has("g/condCoord")) condCoordIn.assign(M.f("g/condCoord"), M.f("g/condCoord") + (size_t)n * 111);
+      for (size_t k = 0; k < condCoordIn.size(); ++k) condCoordIn[k] = (float)(condCoordIn[k] + centerShift[k % 3]);
+      in.condCoord = condCoordIn.empty() ? nullptr : condCoordIn.data();
       in.condIntCrd = M.has("g/condIntCrd") ? M.f("g/condIntCrd") : nullptr;
       in.coordGroup = M.has("g/coordGroup") ? M.i("g/coordGroup") : nullptr;
       in.resName = naming.in.resName;
@@ -671,13 +701,8 @@ int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t) {
         fprintf(stderr, "--metrics: %s\n", e.what());
         return 1;
       }
-      std::string mpath = o.metrics;
-      if (design > 0) {
-        const size_t dot = mpath.rfind('.');
-        mpath = (dot == std::string::npos ? mpath : mpath.substr(0, dot)) + "_" +
-                std::to_string(design + 1) + (dot == std::string::npos ? "" : mpath.substr(dot));
-      }
-      std::ofstream(mpath) << rfd4p::metrics::toJson(r) << "\n";
+      const std::string mpath = numbered(o.metrics, design);
+      if (!writeText(mpath, rfd4p::metrics::toJson(r) + "\n")) return 1;
       printf("  metrics -> %s (%s the pre-oracle filters)\n", mpath.c_str(), r.pass ? "passes" : "fails");
       // The oracle runs on what survives the pre-oracle filters, as upstream's does.
       if (!o.refold.empty() && r.pass) {
@@ -700,7 +725,7 @@ int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t) {
           if (!rfd4p::metrics::coordsWithInsertion(full, in, proposed, cwi)) cwi.clear();
           const rfd4p::oracle::Scores v = rfd4p::oracle::refoldDesign(full, cwi, run, tags, r.metrics);
           if (!v.values.empty()) {
-            std::ofstream(base + ".refold.json") << rfd4p::oracle::toJson(v) << "\n";
+            if (!writeText(base + ".refold.json", rfd4p::oracle::toJson(v) + "\n")) return 1;
             printf("  refolded -> %s.refold.json\n", base.c_str());
           }
         } catch (const std::exception& e) {
@@ -724,6 +749,20 @@ int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t) {
     return 0;
   };
 
+  // With two or more coordinate groups, `g/crdPerm` gives the groups new labels at every step.
+  const int crdOff = (int)M.meta("meta/crdOff", -1);
+  auto relabelGroups = [&](int step) {
+    const int count = (int)M.len("g/crdUniq");
+    const int *group = M.i("g/coordGroup"), *ids = M.i("g/crdUniq"), *perm = M.i("g/crdPerm") + step * count;
+    std::vector<float> labels((size_t)n * 37, -1.f);
+    for (size_t k = 0; k < labels.size(); ++k) {
+      if (group[k] != -1) labels[k] = (float)perm[std::find(ids, ids + count, group[k]) - ids];
+    }
+    CK(cudaMemcpy2DAsync(seqF + crdOff, d.seqF * sizeof(float), labels.data(), 37 * sizeof(float),
+                         37 * sizeof(float), n, cudaMemcpyHostToDevice, STREAM));
+    CK(cudaStreamSynchronize(STREAM));
+  };
+
   for (int design = 0; design < std::max(1, o.designs); ++design) {
   at = noiseStart;
   passes = 0;
@@ -736,18 +775,9 @@ int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t) {
     noise.resize(noiseFloats);
     rfd4p::Rng g2((uint64_t)(o.seed + design));
     g2.randn(noise.data(), noise.size());
-    const std::vector<float> nbb = rfd4p::zeroComBbNoise(noise.data(), n, emitBb.data());
-    std::vector<float> nb = nbb;
-    size_t a2 = (size_t)n * 3;
-    rfd4p::applyPerGroupOffset(nb, n, emitBb.data(), coordCond, moleculeIid, groups, noise.data(),
-                               a2, scale);
-    std::vector<float> nl(noise.begin() + a2, noise.begin() + a2 + (size_t)n * latent);
-    for (int i = 0; i < n; ++i) {
-      if (!emitLl[i]) for (int k = 0; k < latent; ++k) nl[(size_t)i * latent + k] = 0.f;
-    }
-    at = a2 + (size_t)n * latent;
-    CK(cudaMemcpyAsync(xBb, nb.data(), nb.size() * sizeof(float), cudaMemcpyHostToDevice, STREAM));
-    CK(cudaMemcpyAsync(xLl, nl.data(), nl.size() * sizeof(float), cudaMemcpyHostToDevice, STREAM));
+    if (int rc = startState(partial && !inverseFolding)) return rc;   // (inverse folding starts at t = 0)
+    CK(cudaMemcpyAsync(xBb, bb.data(), bb.size() * sizeof(float), cudaMemcpyHostToDevice, STREAM));
+    CK(cudaMemcpyAsync(xLl, ll.data(), ll.size() * sizeof(float), cudaMemcpyHostToDevice, STREAM));
     CK(cudaMemcpyAsync(seqF, Fdev("in/seq"), (size_t)n * d.seqF * sizeof(float),
                        cudaMemcpyDeviceToDevice, STREAM));
   }
@@ -771,6 +801,7 @@ int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t) {
 
   for (int s = 0; s < steps; ++s) {
     rfd4p::writeStateK<<<(unsigned)n, 256, 0, STREAM>>>(seqF, xBb, xLl, n, d.seqF, d.latent);
+    if (crdOff >= 0) relabelGroups(s);
     // 🔴 THE CHIRALITY IS THE OTHER FEATURE THAT MOVES. Its packed vectors are written in the
     // CLEAN structure's frame; each step refits a rotation against the noisy CA and rotates them,
     // so freezing them at step zero tells the model a handedness measured against coordinates the
@@ -933,7 +964,17 @@ int jobMain(int argc, char** argv) {
     }
     keep.push_back("--int8=" + int8);
   }
-  if (outDir.empty()) outDir = job + ".featurised";
+  if (outDir.empty()) {
+    if (access(job.c_str(), R_OK)) { fprintf(stderr, "no %s\n", job.c_str()); return 1; }
+    // The fold reads this directory until it exits, so another run of the same job file takes the next free one.
+    for (int k = 1;; ++k) {
+      outDir = job + (k > 1 ? "." + std::to_string(k) : "") + ".featurised";
+      mkdir(outDir.c_str(), 0777);
+      const int fd = open((outDir + "/lock").c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0666);   // (held until exit)
+      if (fd < 0 || flock(fd, LOCK_EX | LOCK_NB) == 0 || errno != EWOULDBLOCK) break;
+      close(fd);
+    }
+  }
   // 🔴 THE FEATURISER READS THE PUBLISHED BUNDLE TOO, so `--int8=` alone is a whole design with no
   // float checkpoint - which is the difference between a run anybody can make and one that needs
   // NVIDIA's whole float release downloaded. Every table it wants is float32 in that bundle by the

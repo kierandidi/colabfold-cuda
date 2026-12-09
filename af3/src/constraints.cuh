@@ -39,20 +39,20 @@ __global__ void addConstraintRowsK(float* out, const float* __restrict__ index, 
   out[row * stride + offset + c] += __ldg(table + (size_t)__ldg(index + p0 + row) * C + c);
 }
 
-// the table for one site, rebuilt when the batch changes (a new job: its host array moves, as denseRank's does)
+// the table for one site, rebuilt for each job (known by its segment: the next job's file is mapped at the same address)
 inline ConstraintTable constraintTableFor(const std::string& site, const std::string& batchKey,
                                           const std::function<lf::ContactTable()>& build) {
-  static LF_TLS std::map<std::string, std::pair<const float*, std::pair<ConstraintTable, std::vector<float*>>>> cache;
+  static LF_TLS std::map<std::string, std::pair<int, std::pair<ConstraintTable, std::vector<float*>>>> cache;
   if (!M.has(batchKey)) return {};
-  const float* host = M.f(batchKey);
+  const int seg = M.at(batchKey).seg;
   auto it = cache.find(site);
-  if (it != cache.end() && it->second.first == host) return it->second.second.first;
+  if (it != cache.end() && it->second.first == seg) return it->second.second.first;
   if (it != cache.end()) for (float* d : it->second.second.second) CK(cudaFree(d));
   lf::ContactTable t = build();
   float* index = upload(t.index.data(), t.index.size());
   float* table = upload(t.table.data(), t.table.size());
   ConstraintTable out{index, table, t.entries};
-  cache[site] = {host, {out, {index, table}}};
+  cache[site] = {seg, {out, {index, table}}};
   return out;
 }
 inline std::vector<float> hostCopy(const std::string& k) { const float* p = M.f(k); return std::vector<float>(p, p + M.len(k)); }

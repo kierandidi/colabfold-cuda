@@ -81,7 +81,8 @@ and mean deletion as input. ESMFold2 also has 48 trunk blocks (against 24) and a
 - or `--sequence=<A>:<B>:...` with
   - `--kinds=protein,dna,rna` - each chain's kind, in order (protein when absent),
   - `--ligands=GOL,ATP` - ligands by CCD code; `--smiles='CCO|c1ccccc1'` - ligands by SMILES, `|`-separated,
-  - `--modify=SEP@3[@<chain>]` - modified residues and bases, `CODE@position` (1-based), comma-separated.
+  - `--modify=SEP@3[@<chain>]` - modified residues and bases, `CODE@position` (1-based), comma-separated; the chain
+    is a number from 0.
 
 **No templates**, and **no alignment for the two fast models**: `ef2-fast-600m` and `-300m` read none, so a
 `--template` or `--a3m` is refused by name rather than ignored.
@@ -111,7 +112,7 @@ never fetched from the network behind it. Folds are the same either way.
 | `--defaults` | | biohub's own `ESMFold2Processor.fold` settings where unset: 21 passes (its `num_loops` 20). Its 200 steps, its language-model dropout of 0.3 (over the checkpoints' 0.25, a fresh mask each pass) and its MSA handling (a fresh 1,024-row draw every pass, one 10% column mask for the fold) are already the defaults. On the CASP17 12er (5 seeds) 21 passes did not help, mean lDDT 0.82 against 0.84 at 4 - measured before the per-pass draw and the 0.3 |
 | `--msa-draw=slot\|native` | slot | how the encoder's 1,024 drawn alignment rows are filled. The alignment is each chain's a3m stacked row for row, so a chain shallower than the deepest is all gap past its own depth, and the draw keeps that ratio (CASP17's 12ER: an 886-row chain present in ~70 of the 1,024). `slot` fills each drawn row's all-gap chain segment from that chain's own undrawn rows, shuffled from the seed (the AF3 ports' slot draw); `native` is biohub's stack as drawn. On CASP17's six cases with a shallow chain (25 seeds): top-ranked lDDT 0.678 -> 0.739, TM 0.450 -> 0.510, DockQ 0.380 -> 0.405; a case with none folds byte-identical. A served job may set its own |
 | `--frames=<dir>` | | write intermediate results as they land (see "Watching a fold") |
-| `--gpus=N\|all` | 1 | the trunk across several GPUs, one process a GPU - not with `--frames` |
+| `--gpus=N\|all` | 1 | the trunk across several GPUs, one process a GPU - not with `--batch` or `--frames` |
 | `--weights-dir=<dir>` | `~/.cache/localfold` | where the weights are kept, and downloaded to when absent |
 | `--batch=<file>` | | every line of `<file>` (`<out> <input flags>`, quoted as a shell would) in one process: the weights load once, every fold after the first is warm, and each line is featurised while the ones before it fold. A line may set its own `--seed`, `--steps`, `--passes` and sampler flags (`fold_s1.cif --job=x.json --seed=1`); the command's input flags apply to every line, its `--seed`/`--steps` to every line that does not set its own. Each output is byte-identical to folding that line alone. A line that cannot be featurised is reported and skipped, and the batch exits 1 |
 

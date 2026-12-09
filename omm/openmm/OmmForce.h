@@ -38,7 +38,8 @@ public:
     // context it is in, as NonbondedForce::updateParametersInContext
     void updateParametersInContext(OpenMM::Context& context);
     // the same from the NonbondedForce this one stands in for, changed (Python: omm_openmm.updateParametersInContext)
-    static void updateFromNonbondedForce(const OpenMM::NonbondedForce& changed, OpenMM::Context& context);
+    static void updateFromNonbondedForce(const OpenMM::NonbondedForce& changed, OpenMM::Context& context, int source = 0);
+    int source = 0;   // (omm_openmm's number for that NonbondedForce - not its address, which a later force may be given; 0: none)
 private:
     void updateContextsForce(OpenMM::Context& context) const;   // (this force's values into the context's omm force)
 public:

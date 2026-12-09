@@ -838,7 +838,7 @@ inline bool pairFitsTimes(size_t pairs, int C, double times) {
 // those kernels: the trunk 9.54 -> 8.24 s at 2,500, 14.43 -> 12.48 s at 3,000, pLDDT 24.75 / 24.74, 25.54 / 25.52 (2026-12-06)
 inline bool ef2Pair16(int L, int C) {
   if (!(FAST && C == 256 && L >= fused256MinTokens() && fused256Big() && bf16Mma())) return false;
-  static const bool hopper = ccOf() == 90;
+  static const bool hopper = hopperKernels();
   return hopper ? pairFitsTimes((size_t)L * L, C, 6) : !shortPair((size_t)L * L, C);
 }
 inline void trunkBlocks(float* pair, const float* mask, int L, int C, const std::string& prefix, int from, int to,

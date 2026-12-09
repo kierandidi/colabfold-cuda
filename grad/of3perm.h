@@ -14,8 +14,10 @@
 //                 automorphism (grad/make_of3_example.py's perms.txt) nearest over the resolved atoms
 //                 (get_final_atom_permutation_index)
 //
-// The prediction is the crop and the truth the whole entry, as there: a cropped copy of chain A may be matched to
-// chain B's same residues though B is not in the crop.
+// The prediction is the crop, and the truth what of the entry is symmetry-related to it (separate_cropped_and_gt): a
+// cropped copy of chain A may be matched to chain B's same residues - after a spatial crop, only if B is in the crop
+// (mol_labels.py:794-814). The anchor is chosen as there (permutation_alignment.py:195-346), by the resolved centres of
+// that truth: a spatial crop's anchor copy counts its centres outside the crop too.
 #pragma once
 #include <algorithm>
 #include <array>
@@ -55,18 +57,37 @@ inline std::array<double, 3> applyRigid(const Rigid& r, const std::array<double,
   return o;
 }
 
+// each token's entity, an entity split where its copies are tokenised differently (a residue atomised for its bond to a
+// ligand in some copies alone): only copies that match token for token can be swapped
+inline std::vector<int> swappableEntities(const PermInput& P) {
+  using Tokens = std::vector<std::pair<int, int>>;   // a copy's (position, residue index)s
+  std::map<std::pair<int, int>, Tokens> copies;
+  for (int t = 0; t < P.n; ++t) copies[{P.ent[t], P.sym[t]}].push_back({P.molTok[t], P.ri[t]});
+  std::map<std::pair<int, Tokens>, int> kinds; std::map<std::pair<int, int>, int> kindOf;
+  for (auto& [copy, toks] : copies) kindOf[copy] = kinds.insert({{copy.first, toks}, (int)kinds.size() + 1}).first->second;
+  std::vector<int> ent(P.n);
+  for (int t = 0; t < P.n; ++t) ent[t] = kindOf[{P.ent[t], P.sym[t]}];
+  return ent;
+}
+
 // The permuted truth for a prediction over tokens `keep` (indices into the whole entry, ascending) with positions
-// `xp` in the crop's dense layout: xtOut/gmOut in that layout. `report` (optional) gets the chain matching.
+// `xp` in the crop's dense layout: xtOut/gmOut in that layout. `report` (optional) gets the chain matching;
+// `spatial`: the crop was a spatial one.
 inline void permuteTruth(const PermInput& P, const std::vector<int>& keep, const std::vector<double>& xp,
-                         std::vector<double>& xtOut, std::vector<double>& gmOut, std::string* report = nullptr) {
+                         std::vector<double>& xtOut, std::vector<double>& gmOut, std::string* report = nullptr, bool spatial = false) {
   const int m = (int)keep.size(), D = P.dense;
+  const std::vector<int> ent = swappableEntities(P);
+  std::set<std::pair<int, int>> cropPos, cropMol;   // (entity, position) and (entity, sym) of the crop's tokens
+  std::vector<char> inTruth(P.n);
+  for (int t : keep) { cropPos.insert({ent[t], P.molTok[t]}); cropMol.insert({ent[t], P.sym[t]}); }
+  for (int t = 0; t < P.n; ++t) inTruth[t] = cropPos.count({ent[t], P.molTok[t]}) && (!spatial || cropMol.count({ent[t], P.sym[t]}));
   auto gtCentre = [&](int t) { const int a = P.centre[t]; return std::array<double, 3>{P.xt[a * 3], P.xt[a * 3 + 1], P.xt[a * 3 + 2]}; };
-  auto gtRes = [&](int t) { return P.centre[t] >= 0 && P.gm[P.centre[t]] > 0; };
+  auto gtRes = [&](int t) { return inTruth[t] && P.centre[t] >= 0 && P.gm[P.centre[t]] > 0; };
   auto pdCentre = [&](int k) { const int a = P.centre[keep[k]] - keep[k] * D + k * D; return std::array<double, 3>{xp[a * 3], xp[a * 3 + 1], xp[a * 3 + 2]}; };
   // ---- the anchor
   std::set<std::pair<int, int>> combos;
-  for (int t = 0; t < P.n; ++t) if (gtRes(t)) combos.insert({P.ent[t], P.sym[t]});
-  auto isLigandEntity = [&](int e) { for (int t = 0; t < P.n; ++t) if (P.ent[t] == e && !P.ligand[t]) return false; return true; };
+  for (int t = 0; t < P.n; ++t) if (gtRes(t)) combos.insert({ent[t], P.sym[t]});
+  auto isLigandEntity = [&](int e) { for (int t = 0; t < P.n; ++t) if (ent[t] == e && !P.ligand[t]) return false; return true; };
   struct Cand { int ent = -1, sym = -1, resolved = -1; };
   auto leastAmbiguous = [&](bool ligands) {
     std::map<int, int> copies;   // entity -> copies with a resolved centre
@@ -76,7 +97,7 @@ inline void permuteTruth(const PermInput& P, const std::vector<int>& keep, const
     for (auto& [count, ents] : byCount) {
       Cand c;
       for (int e : ents) {
-        std::map<int, int> res; for (int t = 0; t < P.n; ++t) if (P.ent[t] == e && gtRes(t)) ++res[P.sym[t]];
+        std::map<int, int> res; for (int t = 0; t < P.n; ++t) if (ent[t] == e && gtRes(t)) ++res[P.sym[t]];   // (get_sym_id_with_most_resolved_atoms)
         Cand ce; for (auto& [s, r] : res) if (r > ce.resolved) ce = {e, s, r};   // (the first sym with the most)
         if (ce.resolved > c.resolved) c = ce;
       }
@@ -94,13 +115,13 @@ inline void permuteTruth(const PermInput& P, const std::vector<int>& keep, const
   }
   // ---- the candidate alignments: the anchor's centres onto each predicted copy of its entity
   std::map<int, std::vector<int>> pdChains;   // sym -> crop tokens, of the anchor entity
-  for (int k = 0; k < m; ++k) if (P.ent[keep[k]] == anchor.ent) pdChains[P.sym[keep[k]]].push_back(k);
+  for (int k = 0; k < m; ++k) if (ent[keep[k]] == anchor.ent) pdChains[P.sym[keep[k]]].push_back(k);
   std::vector<Rigid> cands;
   for (auto& [s, toks] : pdChains) {
     std::set<int> idx; for (int k : toks) idx.insert(P.molTok[keep[k]]);
     std::vector<std::array<double, 3>> a, b; std::vector<double> w;
     // (the anchor's tokens at the copy's positions, in order: both sides ascend by position)
-    std::map<int, int> gtAt; for (int t = 0; t < P.n; ++t) if (P.ent[t] == anchor.ent && P.sym[t] == anchor.sym && idx.count(P.molTok[t])) gtAt[P.molTok[t]] = t;
+    std::map<int, int> gtAt; for (int t = 0; t < P.n; ++t) if (ent[t] == anchor.ent && P.sym[t] == anchor.sym && idx.count(P.molTok[t])) gtAt[P.molTok[t]] = t;
     for (int k : toks) {
       auto it = gtAt.find(P.molTok[keep[k]]);
       if (it == gtAt.end()) continue;
@@ -110,15 +131,15 @@ inline void permuteTruth(const PermInput& P, const std::vector<int>& keep, const
   }
   if (cands.empty()) cands.push_back(Rigid{});
   // ---- the greedy matching under each candidate
-  std::set<int> pdEnts; for (int k = 0; k < m; ++k) pdEnts.insert(P.ent[keep[k]]);
+  std::set<int> pdEnts; for (int k = 0; k < m; ++k) pdEnts.insert(ent[keep[k]]);
   const double BIG = std::numeric_limits<double>::max();
   double bestRmsd = BIG; std::map<std::pair<int, int>, int> best;   // (entity, predicted sym) -> truth sym
   for (const Rigid& T : cands) {
     std::vector<double> dists; std::map<std::pair<int, int>, int> perm;
     for (int e : pdEnts) {
       std::map<int, std::vector<int>> gtSyms, pdSyms;
-      for (int t = 0; t < P.n; ++t) if (P.ent[t] == e) gtSyms[P.sym[t]].push_back(t);
-      for (int k = 0; k < m; ++k) if (P.ent[keep[k]] == e) pdSyms[P.sym[keep[k]]].push_back(k);
+      for (int t = 0; t < P.n; ++t) if (ent[t] == e && inTruth[t]) gtSyms[P.sym[t]].push_back(t);
+      for (int k = 0; k < m; ++k) if (ent[keep[k]] == e) pdSyms[P.sym[keep[k]]].push_back(k);
       // the predicted copies with the most resolved truth (over every truth copy, at their positions) first
       std::vector<std::pair<int, int>> order;
       for (auto& [s, ks] : pdSyms) {
@@ -158,11 +179,11 @@ inline void permuteTruth(const PermInput& P, const std::vector<int>& keep, const
   }
   // ---- the crop's tokens in the matched truth copies, and the prediction aligned onto them
   std::map<std::tuple<int, int, int>, int> gtTok;   // (entity, sym, position) -> token
-  for (int t = 0; t < P.n; ++t) gtTok[{P.ent[t], P.sym[t], P.molTok[t]}] = t;
+  for (int t = 0; t < P.n; ++t) gtTok[{ent[t], P.sym[t], P.molTok[t]}] = t;
   std::vector<int> toGt(m);
   for (int k = 0; k < m; ++k) {
     const int t = keep[k];
-    toGt[k] = gtTok.at({P.ent[t], best.at({P.ent[t], P.sym[t]}), P.molTok[t]});
+    toGt[k] = gtTok.at({ent[t], best.at({ent[t], P.sym[t]}), P.molTok[t]});
   }
   Rigid A;
   {

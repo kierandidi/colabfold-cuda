@@ -31,6 +31,7 @@ ENV=$CONDA_PREFIX omm/openmm/build.sh      # writes omm/openmm/lib/libOmmPlugin.
 import openmm, sys
 sys.path.insert(0, 'omm/openmm'); import omm_openmm
 i, nb = next((i, f) for i, f in enumerate(system.getForces()) if isinstance(f, openmm.NonbondedForce))
+# to change nb later (updateParametersInContext), first: nb = openmm.XmlSerializer.clone(nb) - removeForce frees the System's
 system.addForce(omm_openmm.NonbondedForce(nb)); system.removeForce(i)
 # ... make the Context on the CUDA platform as usual; MonteCarloBarostat, LangevinMiddleIntegrator etc. work unchanged
 integrator = omm_openmm.LangevinMiddleIntegrator(300, 1, 0.002)   # optional: omm's integrator, for the most speed
@@ -83,7 +84,7 @@ CUDA graph, with constraints solved inside its step kernel.
 
 They take OpenMM's constraints (HBonds, AllBonds, HAngles), virtual sites (TIP4P, OPC, TIP5P), a CMMotionRemover, the
 bonded and custom forces, and OpenMM's four Monte Carlo barostats (isotropic, anisotropic, membrane, flexible), whose
-moves they make on the GPU. Positions, velocities, the box and parameters set between `step()` calls are seen, as with
+moves they make on the GPU. Positions, velocities, the box, the step size, the constraint tolerance and parameters set between `step()` calls are seen, as with
 OpenMM's integrators. What their step kernel does not take - single precision, a context over several GPUs, a platform
 other than CUDA - is stepped by OpenMM's own LangevinMiddleIntegrator kernel instead, with the reason printed once. A
 force that needs the host every step (for example another plugin's force) makes them step one step at a time.
@@ -105,7 +106,7 @@ Functions that take a `Context`:
 
 | Function | Does |
 |---|---|
-| `omm_openmm.updateParametersInContext(force, context)` | after changing the `NonbondedForce` the omm force was made from, puts the new values in the context. Exceptions may also be added, removed or moved |
+| `omm_openmm.updateParametersInContext(force, context)` | after changing the `NonbondedForce` the omm force was made from, puts the new values in the context and in its System's omm force, so `reinitialize` keeps them. Exceptions may also be added, removed or moved; for other changes, such as the cutoff, convert the force again. With several omm forces, `force` must be the very object that one was made from, and the System not a later copy |
 | `omm_openmm.tune_list(context)` | times the list's settings again, for example after an equilibration |
 | `omm_openmm.native_loop(context)` | whether omm-md's loop runs the graphs, or why not |
 | `omm_openmm.barostat_state(context)` | the device barostat's moves tried and accepted, and its last move |

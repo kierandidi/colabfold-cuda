@@ -8,10 +8,15 @@
 // 64-column block of the gate followed by the same block of the value - and gated [rows][I] f16 (I a multiple of 64)
 #pragma once
 
-constexpr int SG_BM = 128, SG_BN = 64, SG_KT = 32, SG_STAGES = 5, SG_NTH = 128;
+constexpr int SG_BM = 128, SG_BN = 64, SG_KT = 32, SG_NTH = 128;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+constexpr int SG_STAGES = 4;      // (a T4 allows a block only 64 KB)
+#else
+constexpr int SG_STAGES = 5;
+#endif
 constexpr int SG_ACH = SG_KT / 8, SG_BCH = 2 * SG_BN / 8;          // 16-byte chunks a row: A 4, B 16
 constexpr size_t SG_STAGE = (size_t)(SG_BM * SG_KT + SG_KT * 2 * SG_BN) * 2;
-constexpr size_t SG_SMEM = SG_STAGES * SG_STAGE;
+inline size_t sgSmem() { return (ccOf() < 80 ? 4 : 5) * SG_STAGE; }
 // A tile [128][32]: 4 chunks a row, chunk ^ ((row >> 1) & 3) - eight ldmatrix rows at one chunk land in 8 banks groups
 __device__ __forceinline__ int sgA(int r, int c) { return r * SG_KT + ((((c >> 3) ^ (r >> 1)) & 3) << 3) + (c & 7); }
 // B tile [32][128]: 16 chunks a row, chunk ^ (row & 7)
@@ -144,6 +149,6 @@ __global__ void swigluInterleaveK(const half* W1, half* out, int C, int I) {
 }
 inline void swigluUp(const half* xn, const half* W1i, half* g, size_t rows, int C, int I) {
   static bool attr = false;
-  if (!attr) { smemAttr(swigluUpK, (int)SG_SMEM); attr = true; }
-  swigluUpK<<<dim3(I / SG_BN, (unsigned)((rows + SG_BM - 1) / SG_BM)), SG_NTH, SG_SMEM, STREAM>>>(xn, W1i, g, (int)rows, C, I);
+  if (!attr) { smemAttr(swigluUpK, (int)sgSmem()); attr = true; }
+  swigluUpK<<<dim3(I / SG_BN, (unsigned)((rows + SG_BM - 1) / SG_BM)), SG_NTH, sgSmem(), STREAM>>>(xn, W1i, g, (int)rows, C, I);
 }

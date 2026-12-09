@@ -56,6 +56,8 @@ struct Layout {
   std::vector<std::array<int, 3>> frame;            // [n]: a polymer token's (a, b, c) slots; atomised: chosen per structure
   std::vector<int> start;                           // [n]: an atomised token's atom (its first existing slot)
   std::vector<double> bondTok;                      // [n * n]: the token bonds (token_bonds), 0/1; empty without any
+  std::vector<int> headRows;                        // [n * dense]: a slot's row of the pLDDT and resolved logits; empty: its own
+  size_t headRow(size_t i) const { return headRows.empty() ? i : headRows[i]; }
   size_t atoms() const { return (size_t)n * dense; }
   bool nucleotide(int t) const { return dna[t] || rna[t]; }
 };
@@ -294,7 +296,7 @@ template <class R> inline double distogramLoss(const Layout& L, const std::vecto
   return sum / den32(cnt);
 }
 
-// pLDDT: logits [atoms * K] (dense slots, K 50)
+// pLDDT: logits [atoms * K] (a slot's at its headRow, K 50)
 template <class R> inline double plddtLoss(const Layout& L, const std::vector<double>& x, const std::vector<double>& xt,
                                             const std::vector<double>& gm, const R* logits, int K, double scale, double* g) {
   const size_t A = L.atoms();
@@ -315,7 +317,7 @@ template <class R> inline double plddtLoss(const Layout& L, const std::vector<do
       acc += 0.25 * ((d < 0.5) + (d < 1) + (d < 2) + (d < 4)); cnt += 1;
     }
     const double lddt = acc / den32(cnt);
-    part += crossEntropy(logits + l * K, K, nearestBin(lddt, 0, 1, K), scale / den32((double)live.size()), g ? g + l * K : nullptr);
+    part += crossEntropy(logits + L.headRow(l) * K, K, nearestBin(lddt, 0, 1, K), scale / den32((double)live.size()), g ? g + L.headRow(l) * K : nullptr);
   }
   return part;
   });
@@ -422,7 +424,7 @@ template <class R> inline double resolvedLoss(const Layout& L, const std::vector
   double sum = 0, cnt = 0;
   for (size_t i = 0; i < L.atoms(); ++i) cnt += L.exists[i];
   for (size_t i = 0; i < L.atoms(); ++i)
-    if (L.exists[i]) sum += crossEntropy(logits + i * 2, 2, gm[i] > 0, scale / den32(cnt), g ? g + i * 2 : nullptr);
+    if (L.exists[i]) sum += crossEntropy(logits + L.headRow(i) * 2, 2, gm[i] > 0, scale / den32(cnt), g ? g + L.headRow(i) * 2 : nullptr);
   return sum / den32(cnt);
 }
 

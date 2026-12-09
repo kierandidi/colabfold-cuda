@@ -75,7 +75,7 @@ def ccd_blocks(path, codes):
     return out
 
 
-def symmetry_permutations(block, max_permutations=1000):
+def symmetry_permutations(block, max_permutations=1000, elements_only=False):
     """OpenFold3's conformer permutations (core/data/primitives/structure/conformer.py get_cropped_permutations): RDKit's
     GetSubstructMatches of the component against itself, uniquify off, chirality ignored, at most 1000 - over its heavy
     atoms as the CCD gives them (elements, charges, bond orders, aromaticity). Each permutation as atom names: perm[i]
@@ -99,6 +99,10 @@ def symmetry_permutations(block, max_permutations=1000):
         bt = Chem.BondType.AROMATIC if row[3] == "Y" else order.get(row[2].upper(), Chem.BondType.SINGLE)
         mol.AddBond(idx[a], idx[b], bt)
         if bt == Chem.BondType.AROMATIC: mol.GetBondBetweenAtoms(idx[a], idx[b]).SetIsAromatic(True)
+    if elements_only:   # (RF3's rule: no charges or bond orders, so a carboxylate's two oxygens swap)
+        for a in mol.GetAtoms(): a.SetFormalCharge(0); a.SetIsAromatic(False)
+        for b in mol.GetBonds(): b.SetBondType(Chem.BondType.SINGLE); b.SetIsAromatic(False)
+    for a in mol.GetAtoms(): a.SetIsotope(a.GetDegree())   # (only prunes the search, which a tungstate cluster would stall)
     m = mol.GetMol()
     try: m.UpdatePropertyCache(strict=False)
     except Exception: pass
@@ -220,8 +224,17 @@ def etkdg_conformers(block, k=8, seed=0):
     m = mol.GetMol()
     try: Chem.SanitizeMol(m)
     except Exception: return []
+    # (the component's stereochemistry, from its CCD coordinates: a bare graph embeds as a random stereoisomer a run)
+    for tag in ("pdbx_model_Cartn_{}_ideal", "model_Cartn_{}"):
+        xyz = [[gemmi.cif.as_number(v) for v in row] for row in block.find("_chem_comp_atom.", [tag.format(c) for c in "xyz"])]
+        if xyz and all(v == v for p in xyz for v in p): break
+    else: return []
+    conf = Chem.Conformer(m.GetNumAtoms())
+    for i, p in enumerate(xyz): conf.SetAtomPosition(i, p)
+    m.AddConformer(conf); Chem.AssignStereochemistryFrom3D(m)
     params = AllChem.ETKDGv3(); params.randomSeed = seed
-    ids = AllChem.EmbedMultipleConfs(m, numConfs=k, params=params)
+    if hasattr(params, "timeout"): params.timeout = 30   # (seconds, OpenFold3's: a chlorophyll can take minutes to fail)
+    ids = [cid for cid in AllChem.EmbedMultipleConfs(m, numConfs=k, params=params) if cid >= 0]
     out = []
     for cid in ids:
         conf = m.GetConformer(cid)
@@ -308,7 +321,7 @@ def mirrored_block(doc, block, name):
     for tag in ("_chem_comp_atom.comp_id", "_chem_comp_bond.comp_id"):
         col = b.find_values(tag)
         for i in range(len(col)): col[i] = name
-    for tag in ("_chem_comp_atom.model_Cartesian_Ndb_z", "_chem_comp_atom.pdbx_model_Cartesian_Ndb_ideal_z"):
+    for tag in ("_chem_comp_atom.model_Cartn_z", "_chem_comp_atom.pdbx_model_Cartn_z_ideal"):
         col = b.find_values(tag)
         for i in range(len(col)):
             if col[i] not in ("?", "."): col[i] = f"{-float(col[i]):.3f}"
@@ -413,6 +426,10 @@ def main():
     if a.distillation:
         a.set, a.whole = a.distillation, True
         if a.af3_filters or a.rcsb_templates: sys.exit("--distillation: a predicted model takes no AF3 filters and no RCSB templates")
+    # (these recipes draw no template, and train on the padding that only an input without templates carries)
+    if a.rcsb_templates and a.family in ("mol1", "rosettafold3"):
+        print(f"--rcsb-templates: none fetched, as {a.family}'s recipe trains without templates")
+        a.rcsb_templates = False
 
     st = gemmi.read_structure(a.cif)
     # (--rcsb-templates: the cutoff, the entry's first release less 60 days)
@@ -444,6 +461,11 @@ def main():
                 ent.full_sequence = [res.name for res in sub]
             seq_of[ent.name] = {i + 1: gemmi.Entity.first_mon(m) for i, m in enumerate(ent.full_sequence)}
     st.assign_label_seq_id(force=False)
+    # (a polymer's selenomethionine as methionine, its SE the SD - AF3 SI 2.1)
+    for mons in seq_of.values(): mons.update({num: "MET" for num, mon in mons.items() if mon == "MSE"})
+    for res in (res for ch in model for res in ch if res.name == "MSE" and res.entity_type == gemmi.EntityType.Polymer):
+        for atom in res:
+            if atom.name == "SE": atom.name = "SD"
     if a.distillation:
         polymers = [e for e in st.entities if e.entity_type == gemmi.EntityType.Polymer]
         want = gemmi.PolymerType.Rna if a.distillation == "rna" else gemmi.PolymerType.PeptideL
@@ -592,7 +614,8 @@ def main():
     # the symmetric-atom permutations of every component that has any (AF3 SI 4.2: the truth's atoms renamed to the
     # prediction's best match), `chain residue identity-names | permuted-names | ...`
     blocks = ccd_blocks(a.ccd, sorted({c for _, _, c in components})) if os.path.exists(a.ccd) else {}
-    perm_of = {code: symmetry_permutations(b) for code, b in blocks.items()}
+    rf3 = a.family == "rosettafold3"
+    perm_of = {code: symmetry_permutations(b, elements_only=rf3) for code, b in blocks.items()}
     # the conformer pool (OpenFold3 embeds a fresh ETKDGv3 conformer per featurisation; train-of3 draws one of these)
     import random
     with open(os.path.join(a.out, "conformers.txt"), "w") as f:
@@ -604,7 +627,9 @@ def main():
     with open(os.path.join(a.out, "perms.txt"), "w") as f:
         for chain, res, code in components:
             p = perm_of.get(code)
-            if p: f.write(f"{chain} {res} " + " | ".join(",".join(x) for x in p) + "\n")
+            if p and rf3 and polymer(chain) and "OXT" in p[0]:   # (RF3's residues have no OXT for their O to swap with)
+                p = [x for x in p if x.index("OXT") == p[0].index("OXT")]
+            if p and len(p) > 1: f.write(f"{chain} {res} " + " | ".join(",".join(x) for x in p) + "\n")
     # the experimental method (Boltz-2's method feature, const.method_types_ids: lower case, spaces as underscores)
     methods = block.find_values("_exptl.method") if block else []
     method = str(methods[0]).strip("'\"").lower().replace(" ", "_") if methods and not a.distillation else ""

@@ -217,7 +217,6 @@ struct Rf3Recipe : Of3Recipe {
     return true;
   }
   void msaStep(Example&, std::mt19937_64&) const {}
-  static constexpr bool pairedFlags = true;
   int msaRows(const Example& e) const { return std::min(1024, e.P); }
   std::vector<int> cycleRows(const Example& e, std::mt19937_64& gen, int S) const {
     std::vector<int> p(e.P); for (int i = 0; i < e.P; ++i) p[i] = i;
@@ -225,6 +224,7 @@ struct Rf3Recipe : Of3Recipe {
     p.resize(std::min(S, e.P)); return p;
   }
   std::vector<int> templateDraw(int, int, std::mt19937_64&) const { return {}; }
+  static constexpr bool paddingOnly = true;
   Ex begin(const Example& full, const Example& e, const of3::Layout& Lay, std::mt19937_64& gen, bool draw) const {
     Ex x = Of3Recipe::begin(full, e, Lay, gen, draw); x.confOn = confidence; x.lossAtom.clear(); return x;
   }

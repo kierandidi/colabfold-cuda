@@ -1529,9 +1529,14 @@ void flashGrid2RRun(const half* qkvg, const half* bias, int stride, OT* out, int
   const int bytes = std::max((ONE ? 1 : 2) * (int)fa2Stage<D, WARPS, BK, MT, RR>(), WARPS * RR * 16 * MT * (D + 8) * 2);
   static LF_TLS bool attr = false;
   if (!attr) { smemAttr((flashGrid2R<D, WARPS, BK, MT, RR, NB, ONE, OT, SPEC>), bytes); attr = true; }
-  dim3 grid((n + BQ - 1) / BQ, (unsigned)((rows + RR - 1) / RR * heads));
-  flashGrid2R<D, WARPS, BK, MT, RR, NB, ONE, OT, SPEC><<<grid, 32 * WARPS * RR, bytes, STREAM>>>(qkvg, bias, stride, out, n, heads, scale, qBias, rows,
-                                                                              rowStride, posStride, outRowStride, outPosStride, n >= 3500 ? 4 : FA2_HEAD_FAST ? -1 : 0);
+  const size_t per = 65535 / heads * RR;     // (rows a launch: grid.y stops at 65,535, which a deep AF2 alignment reaches)
+  for (size_t at = 0; at < rows; at += per) {
+    const size_t r = std::min(per, rows - at);
+    dim3 grid((n + BQ - 1) / BQ, (unsigned)((r + RR - 1) / RR * heads));
+    flashGrid2R<D, WARPS, BK, MT, RR, NB, ONE, OT, SPEC><<<grid, 32 * WARPS * RR, bytes, STREAM>>>(
+      qkvg + at * rowStride, bias, stride, out + at * outRowStride, n, heads, scale, qBias, r,
+      rowStride, posStride, outRowStride, outPosStride, n >= 3500 ? 4 : FA2_HEAD_FAST ? -1 : 0);
+  }
 }
 // 64-key tiles for the dense 32-wide grid attention where an SM holds two of its blocks (an A100, a Hopper part): on
 // the A100 4-7% faster than 48 at every length measured - 256 to 8,192 tokens, 0.145 against 0.156 ms at 256, 4.59 against
@@ -1910,6 +1915,12 @@ template <int D, int WARPS, int BK = FA_BK, bool REG = false,
           int MINB = (D == 48 && WARPS == 4 && BK == 48 && !REG) ? 4 : 1>
 void flashGridHalfRun(const half* qkvg, const half* bias, int stride, const float* mask, half* out,
                       int n, int heads, size_t r0, size_t rows, bool tr, float scale, const float* qBias) {
+  if (const size_t per = 65535 / heads; rows > per) {     // (grid.y stops at 65,535, as in flashGrid2RRun)
+    for (size_t at = 0; at < rows; at += per)
+      flashGridHalfRun<D, WARPS, BK, REG, MINB>(qkvg + at * n * 4 * heads * D, bias, stride, mask, out + at * n * heads * D, n, heads,
+                                                r0 + at, std::min(per, rows - at), tr, scale, qBias);
+    return;
+  }
   const int qn = FLASH_QHI ? FLASH_QHI - FLASH_QLO : n;
   dim3 grid((qn + 16 * WARPS - 1) / (16 * WARPS), (unsigned)(rows * heads));
   if (FLASH_QHI && (mask || (D == 32 && WARPS == 4 && BK == 48))) {

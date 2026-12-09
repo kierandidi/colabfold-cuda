@@ -2249,7 +2249,8 @@ largest change adapted an axis to accept a quarter to three quarters, each baros
 stands (rebuilt just before, and a trial whose change the list's skins do not cover is not taken): the bonded terms
 are inside molecules, which do not change. An accepted move's step integrates from the trial's forces; a rejected
 one's from the forces it had. The System's barostat object is read for its pressure, temperature (the context's
-parameters, as they are at each `step()` call), frequency and seed, and its own moves are never called;
+parameters, as they are at each `step()` call), frequency and seed, and its own moves are called only where a
+call ends before any graph (a parameter or positions set every step or two), and once after its frequency changes;
 `omm_openmm.barostat_state(context)` gives the moves tried and accepted and the last move. Taken when the System
 has one omm force (whole in the integration's force groups), a CustomExternalForce only in omm-md's loop, and every angle,
 torsion and compound bond inside one of OpenMM's molecules (a move keeps a molecule rigid and evaluates no bonded term

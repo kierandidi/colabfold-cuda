@@ -382,7 +382,9 @@ inline std::vector<std::vector<float>> sample(const Denoiser& d, const SamplerSe
   const size_t condTStride = (size_t)rowsT1 * (6 * Dt);
   const size_t cqcStride   = (size_t)(d.T + 1) * (2 * Dc + Ca);
   const size_t cscStride   = (size_t)rowsT1 * (2 * Dc + Dt);
-  const size_t perStepCondBytes = (size_t)d.layers * (condAStride + condTStride + cqcStride + cscStride) * 4;
+  // (and computeStepCondBatch's four normalised inputs a layer, be2.dn.cnhAll / cnAll: they grow with the batch too)
+  const size_t normBytes = (size_t)4 * (d.T + 1) * Dt * (GEMM_HALF ? 2 : 4);
+  const size_t perStepCondBytes = (size_t)d.layers * ((condAStride + condTStride + cqcStride + cscStride) * 4 + normBytes);
   while (condBatch > 1 && !roomFor((size_t)condBatch * perStepCondBytes + (1ull << 30))) condBatch >>= 1;
   float* condAAll = scratch<float>("be2.dn.condA", (size_t)d.layers * condBatch * condAStride);
   float* condTAll = scratch<float>("be2.dn.condT", (size_t)d.layers * condBatch * condTStride);

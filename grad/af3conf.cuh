@@ -133,8 +133,7 @@ __global__ void reembedTermsK(real* pair, const real* bonds, const real* orders,
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= pairs * C) return;
   int c = t % C; size_t ij = t / C;
-  int o = orders ? (int)orders[ij] : 0;
-  if (o < 0 || o >= 7) o = 0;
+  int o = orders ? bondTypeRow((int)orders[ij]) : 0;
   pair[t] += (bonds ? bonds[ij] * wb[c] : 0) + wbt[(size_t)o * C + c] + un[c];
 }
 // (a block a slab of pairs and of 128 channels, the 7 bond types' sums in shared memory: one thread a channel over all
@@ -149,8 +148,7 @@ __global__ void reembedTermsBwdK(const real* d, const real* bonds, const real* o
   real sb = 0, su = 0;
   for (size_t ij = i0; ij < i1; ++ij) {
     real g = d[ij * C + c];
-    int o = orders ? (int)orders[ij] : 0;
-    if (o < 0 || o >= 7) o = 0;
+    int o = orders ? bondTypeRow((int)orders[ij]) : 0;
     acc[o][tc] += g;
     if (bonds) sb += bonds[ij] * g;
     su += g;

@@ -65,8 +65,8 @@ carries any of them is refused by name rather than folded without it, and so are
   another MMseqs2 server instead (your own).
 - `--a3m=<a.a3m>[,<b.a3m>]` - one alignment per chain (one file for a single chain); `--paired-a3m=` gives a
   complex's paired rows.
-- `--max-msa=512`, `--max-extra=1024` - the number of cluster centres and extra rows; `--seed=N` (default 0) seeds
-  which rows are sampled.
+- `--max-msa=512`, `--max-extra=1024` - the number of cluster centres and extra rows; `--seed=N` seeds which rows
+  are sampled (default: the first of the job's `modelSeeds`, else 0).
 
 **Templates.** AlphaFold 2 takes one template slot:
 - `--template=<file>:<chain>[@<query chain>][+<file>:<chain>@<query chain>...]` - a PDB or mmCIF chain aligned to

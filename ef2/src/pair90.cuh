@@ -573,7 +573,7 @@ inline half* transposed(const half* in, int R, int C) {
 inline int smCount() { static const int s = [] { int d, n; CK(cudaGetDevice(&d)); CK(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, d)); return n; }(); return s; }
 
 // ---------------------------------------------------------------- host: the pair transition, from 256 x 256 rows on Hopper
-inline bool useTrans(size_t P, int I) { static const bool hopper = ccOf() == 90; return hopper && I == TI && P >= (size_t)256 * 256; }
+inline bool useTrans(size_t P, int I) { static const bool hopper = hopperKernels(); return hopper && I == TI && P >= (size_t)256 * 256; }
 inline void transition(float* pair, size_t P, const std::string& Tn) {
   static std::map<std::string, std::pair<half*, half*>> packed;
   static const bool hook = (FORGET_HOOKS.push_back([] { packed.clear(); }), true);

@@ -383,7 +383,7 @@ __device__ __forceinline__ void stepUnitsBody(StepArgs& A) {
             if (a >= C.na) { w[a] = 0; x0[a] = v0[a] = make_double3(0, 0, 0); continue; }
             if (PH == 2) continue;
             double3 vv = v0[a];
-            vv.x -= cx; vv.y -= cy; vv.z -= cz;
+            if (w[a] != 0) { vv.x -= cx; vv.y -= cy; vv.z -= cz; }
             if (DBL) { vv.x += IC.dt * fd[a][0] * w[a]; vv.y += IC.dt * fd[a][1] * w[a]; vv.z += IC.dt * fd[a][2] * w[a]; }
             else { vv.x += IC.dt * fg[a].x * w[a]; vv.y += IC.dt * fg[a].y * w[a]; vv.z += IC.dt * fg[a].z * w[a]; }   // (w 0: no force)
             v0[a] = vv;

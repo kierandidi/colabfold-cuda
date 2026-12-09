@@ -16,7 +16,7 @@ residue, then a structure section of `<contact> <pX> <pY>` statements.
 ```
 bash build.sh mfold                              # builds ./cf-mfold
 pip install torch numpy safetensors huggingface_hub   # once, for the export below
-python3 dev/tools/export_mfold.py                # once: download and export the weights to ./weights
+python3 dev/tools/export_mfold.py                # once: download and export the weights to ./weights/mfold
 ./cf-mfold --seq=MKFLVLLFNILCLFPVLAADNHGVGPQGAS
 ./cf-mfold --fasta=my.fasta --out=contacts/ --ensemble=8
 ```
@@ -63,7 +63,7 @@ ring, is refused.
 | `--ensemble=<K>` | 1 | average over K document realisations |
 | `--seed=<N>` | 0 | the realisations' seed |
 | `--top=<N>` | all | keep only the N highest-scoring pairs in `contacts.json` |
-| `--weights=<dir>` | `weights/` beside the binary | the exported weights |
+| `--weights=<dir>` | `weights/mfold/` beside the binary | the exported weights |
 | `--fast` / `--exact` | `--fast` | tensor cores in the projections, or float32 throughout |
 | `--probe=<file>` | | an explicit prompt (`ids …` and `pos …` lines): writes `<out>-lp1.npy` and `<out>-lp2.npy` |
 | `--ids=<a,b,c>` | | one causal pass over explicit tokens, the last row's top logits printed |
@@ -157,8 +157,8 @@ at 800, with every score unchanged to the digit.
 
 ## Weights
 
-`dev/tools/export_mfold.py` downloads the checkpoint (about 5.9 GB) and writes `weights/model.idx` and
-`weights/model.bin` in the format the ports read. Every linear is written input-major; q, k and v are concatenated
+`dev/tools/export_mfold.py` downloads the checkpoint (about 5.9 GB) and writes `weights/mfold/model.idx` and
+`weights/mfold/model.bin` in the format the ports read. Every linear is written input-major; q, k and v are concatenated
 into one matrix and gate and up into another, so each is a single GEMM; the token ids the port needs come out of the
 checkpoint's own `tokenizer.json`, never assumed.
 

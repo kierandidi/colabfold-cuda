@@ -102,7 +102,7 @@ int main(int argc, char** argv) {
     g::af3::StackRun r;
     g::af3::stackForward(st, c, pair, act, out, r);
     g::af3::stackBackward(st, c, pair, r, ct, dact, dqc, dkc, dpair);
-    g::af3::scatter(c.toKeys, dkc, dqc, C);              // kCond is the gathered qCond
+    g::af3::scatter(c.toKeys, dkc, dqc, C, Rq);          // kCond is the gathered qCond
     g::GradCheck gc;
     gc.add("in/act", act, dact, Rq * C);
     gc.add("in/qCond", qc, dqc, Rq * C);

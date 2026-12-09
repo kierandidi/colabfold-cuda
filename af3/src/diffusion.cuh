@@ -184,17 +184,17 @@ __global__ void chaiStructurePairK(const float* __restrict__ trunkPair, int Czt,
 }
 // a dense rank of a per-token id (torch.unique(..., return_inverse=True)), uploaded once per input
 inline const int* denseRank(const std::string& key) {
-  static LF_TLS std::map<std::string, std::pair<const int*, int*>> cache;
-  const int* host = M.i(key); size_t n = M.len(key);
+  static LF_TLS std::map<std::string, std::pair<int, int*>> cache;
+  const int* host = M.i(key); size_t n = M.len(key); const int seg = M.at(key).seg;
   auto it = cache.find(key);
-  if (it != cache.end() && it->second.first == host) return it->second.second;
+  if (it != cache.end() && it->second.first == seg) return it->second.second;
   std::vector<int> sorted(host, host + n); std::sort(sorted.begin(), sorted.end());
   sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
   std::vector<int> rank(n);
   for (size_t k = 0; k < n; ++k) rank[k] = (int)(std::lower_bound(sorted.begin(), sorted.end(), host[k]) - sorted.begin());
   int* d = (int*)upload((const float*)rank.data(), n);
   if (it != cache.end()) CK(cudaFree(it->second.second));
-  cache[key] = { host, d };
+  cache[key] = { seg, d };
   return d;
 }
 // chai-1 closes both conditioning tracks with an affine LayerNorm (af3-any-model diffusion_head.py), and has no

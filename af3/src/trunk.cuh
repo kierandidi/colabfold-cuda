@@ -525,7 +525,9 @@ inline bool foldFits(int n, int C, bool stays16 = false, bool quiet = false) {
   const double fam = familyFitTimes();
   double perPair = fam * C * 4 * std::max(stays16 ? (fusedTri ? PAIR16_FUSED_FIT_TIMES : PAIR16_FIT_TIMES) : 1.8,
                                           M.has("confidence.pairChannels") ? CONF_FIT_TIMES : 0.0);
-  const double perToken = fam * MSA_FIT_BYTES * (M.has("batch.numMsa") ? M.meta("batch.numMsa") : 1);
+  // (batch.numMsa is a cap, boltz2's 16,384: past the 1,024 rows the factors were measured at, only the rows there are)
+  const double msaRows = M.has("batch.numMsa") ? std::min<double>(M.meta("batch.numMsa"), std::max<double>(1024, M.meta("batch.sequences"))) : 1;
+  const double perToken = fam * MSA_FIT_BYTES * msaRows;
   const size_t keep = spareKept(t, 20) + FOLD_CACHE_BYTES;
   size_t need = (size_t)((double)n * n * perPair + n * perToken) + keep;
   if (need <= f) return true;
@@ -536,6 +538,34 @@ inline bool foldFits(int n, int C, bool stays16 = false, bool quiet = false) {
   fprintf(stderr, "%d tokens do not fit this card: the fold needs ~%.1f GB of it and %.1f GB is free - it folds up to "
           "~%d tokens\n", n, need / 1e9, f / 1e9, most);
   return false;
+}
+// Chai-1, Protenix-2 and Mol-1 read their whole alignment (makeTrunk), where foldFits counts 1,024 rows and shortPair
+// none: Mol-1's 16,384 rows at 762 tokens hold 9.7 GB to the fold's end, nine times its f32 pair. Beside the rows and the
+// outer product's two operands, the ordinary paths need this many times the f32 pair - more for Mol-1, whose
+// width has no fused triangle (measured on an H100)
+constexpr double DEEP_MSA_TIMES = 6, MOL1_DEEP_MSA_TIMES = 11;
+inline LF_TLS size_t DEEP_MSA_FLOOR = 0;     // (what the MSA's whole forms, asked for first, leave for that: msaBlock)
+inline bool deepMsaFits(int n, int C, bool fast) {
+  DEEP_MSA_FLOOR = 0;
+  const bool chai = M.flag("trunk.dialect.chaiMsaFeatures");
+  const int rows = (int)M.meta("batch.sequences");
+  if (!(chai || M.flag("trunk.dialect.msaNativeSample")) || M.meta("batch.numMsa", 0) < 1024 || rows <= 1024) return true;
+  const double pair = (double)n * n * C * 4, msa = (double)rows * n * (M.meta("trunk.embedder.msaChannels") + 3) * 4;
+  const double operands = 2.0 * rows * n * M.meta("trunk.msaBlocks.0.outerProductMean.outerChannels") * (fast && !chai ? 2 : 4);
+  size_t f, t; deviceMemInfo(&f, &t);
+  for (auto& [name, slot] : SCRATCH) f += slot.second;
+  // (refused only on what every path must still allocate: a drawn count's operands may be small, so are a short input's
+  // chunks, and a server already holds the weight caches)
+  const double need = msa + (chai ? operands : 0) + pair + std::min<double>(4 * pair, spareKept(t, 20));
+  if (need > f) {
+    fprintf(stderr, "%d tokens with %d MSA rows do not fit this card: the fold needs over %.1f GB of it and %.1f GB is free - "
+            "give it a shallower alignment, or a --max-msa below 1024\n", n, rows, need / 1e9, f / 1e9);
+    return false;
+  }
+  const double left = shortPairRoomHere() - msa - operands - (chai ? msa / 2 : 0);     // (chai-1's msaatt.ln is always whole)
+  const double ordinary = (M.flag("trunk.dialect.pairMixer") ? MOL1_DEEP_MSA_TIMES : DEEP_MSA_TIMES) * pair;
+  if (left >= ordinary) DEEP_MSA_FLOOR = (size_t)(operands + ordinary) + FOLD_CACHE_BYTES;
+  return true;
 }
 // ---------------------------------------------------------------- the fold's pair in bf16
 // Whether every stack this trunk runs can hold its pair in bf16: the pairformer's and the MSA stack's updates
@@ -614,9 +644,9 @@ inline Trunk makeTrunk(const float* targetFeatHost, int msaCap, bool wantPair16 
   // (chai-1 never: chai-lab reads its joined rows as they are, and batch.msaSource / msaPaired are per POOL cell)
   t.drawn = t.P > t.S && M.has("batch.numMsa") && !chaiRows && t.drawMode != "prefix";
   // ...and protenix's own: a random COUNT of the whole pool every pass, with no num_msa cap (shared/af3/msa-draw.js) -
-  // drawn however shallow the alignment, so its buffers are sized for every row
+  // drawn however shallow the alignment, so its buffers are sized for every row. A --max-msa below 1,024 caps the count
   t.native = M.flag("trunk.dialect.msaNativeSample") && M.has("batch.numMsa") && t.drawMode != "prefix";
-  if (t.native) { t.S = t.P; t.drawn = t.P > 1; }
+  if (t.native) { if (M.meta("batch.numMsa") >= 1024) t.S = t.P; t.drawn = t.P > 1; }
   t.slot = t.slot && t.drawn && !t.native;
   t.Smax = t.S;
   if (t.slot) {
@@ -731,7 +761,7 @@ inline void drawMsa(Trunk& t) {
     fillMsaRows(t, chosen, &src);
     return;
   }
-  fillMsaRows(t, t.native ? lf::msaNativeRows(t.drawSeed, t.pass, t.P)
+  fillMsaRows(t, t.native ? lf::msaNativeRows(t.drawSeed, t.pass, t.P, t.Smax)
                           : lf::msaDrawRows(t.drawMode, t.drawSeed, t.pass, t.P, t.S));
 }
 
@@ -1435,10 +1465,9 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr) {
   auto algo = std::is_same_v<T, float> ? CUBLAS_GEMM_DEFAULT : CUBLAS_GEMM_DEFAULT_TENSOR_OP;
   // 🔴 THE SUM OVER ROWS IS HELD IN T BEFORE THE NORMALISER DIVIDES IT, and in f16 past ~4,700 rows of protenix2's
   // 128-channel MSA it passed 65504: one token's sums went inf, its pair row NaN, and every row's attention to it NaN in
-  // the next block (8S83, 5,000 rows). Unreachable while every trunk read 1024 rows; protenix's native draw reads up to
-  // all of them (msa-draw.js). So past 1024 rows the contraction is scaled down by the power of two that holds it at
-  // 1024 rows' magnitude, and its f32 projection back up - exact, and nothing at or under 1024 rows moves.
-  const int shift = (std::is_same_v<T, half> && S > 1024) ? (int)std::ceil(std::log2((double)S / 1024)) : 0;
+  // the next block (8S83, 5,000 rows). openbind0's last MSA block gets there at 1024 rows. So the contraction is
+  // scaled down by the power of two that holds it at 32 rows' magnitude, and its f32 projection back up.
+  const int shift = (std::is_same_v<T, half> && S > 32) ? (int)std::ceil(std::log2((double)S / 32)) : 0;
   const float down = std::ldexp(1.f, -shift), up = std::ldexp(1.f, shift);
   for (int i0 = qlo; i0 < qhi; i0 += Bi) {
     int bi = std::min(Bi, qhi - i0);
@@ -1931,7 +1960,8 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
   // under chai-1's parallel transition, which reads the normalised MSA whole
   const size_t ldwPlan = std::is_same_v<T, float> ? (size_t)n : (size_t)(n + 7) / 8 * 8;
   const size_t wholeBytes = (size_t)t.Smax * ((size_t)4 * n + ldwPlan) * Wd * sizeof(T);
-  const bool blocked = shortPair(pairs, C) || !roomFor(wholeBytes, {"msaatt.vg"});
+  // (held to the trunk's end, so the weight caches that the later blocks make must fit beside it)
+  const bool blocked = shortPair(pairs, C) || !roomFor(wholeBytes + FOLD_CACHE_BYTES, {"msaatt.vg"});
   const bool lnBlocked = blocked && !lnGiven && parallelTransition.empty()
                          && !roomFor((size_t)t.Smax * n * Cm * sizeof(T), {"msaatt.ln"});
   T* ln = lnGiven;
@@ -2017,9 +2047,12 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
 template <class T>
 void msaBlock(Trunk& t, int k) {
   std::string B = "trunk.msaBlocks." + std::to_string(k);
+  const size_t pairRoom = shortPair((size_t)t.n * t.n, t.C) ? 0 : DEEP_MSA_FLOOR;
+  LEVER_FLOOR += pairRoom;     // (until the pair's updates)
   if (M.flag("trunk.dialect.groupedOuterProduct")) {
     // chai-1 (modules.py): z += grouped OPM(m); m += attention(m, z) + transition(m), both off the same m; then the pair track in two
     // parallel stages - z += triOut(z) + triIn(z) + transition(z), then z += attnStart(z) + attnEnd(z)
+    if (shortPair((size_t)t.n * t.n, t.C)) releaseScratch({ "tri.", "grid.", "tr." });     // (the last block's: its levers took this room)
     groupedOuterProduct(t, B + ".outerProductMean"); stage("msa.opm");
     // (short of room, each module's scratch given back once it is done, as the other stacks' are: held, the grouped
     // outer product's five 0.42 GB rows sat beside the pair updates' and chai-1 ran out in its triangle at 1,600 tokens
@@ -2028,6 +2061,7 @@ void msaBlock(Trunk& t, int k) {
     if (shortHere) releaseScratch({ "gopm." });
     msaAttention<T>(t, B + ".msaAttention1", B + ".msaTransition"); stage("msa.attention+transition");
     if (shortHere) releaseScratch({ "msaatt." });
+    LEVER_FLOOR -= pairRoom;
     PAIR16 = t.p16;
     parallelPairUpdates<T>(t.pair, t.pairMask, t.n, t.C, B, t.swap, t.divide, 4,
                            { PairUpdate::TriOut, PairUpdate::TriIn, PairUpdate::Transition });
@@ -2053,6 +2087,7 @@ void msaBlock(Trunk& t, int k) {
   transition<T>(t.msa, (size_t)t.S * t.n, t.Cm, 4, B + ".msaTransition", nullptr,
                 t.Smax > 1024 ? NEVER_WHOLE : (size_t)t.Smax * t.n); stage("msa.transition");   // (deep: chunks, msaAttention)
   if (updateFirst) { outerProductMean<T>(t, B + ".outerProductMean"); stage("msa.opm"); }
+  LEVER_FLOOR -= pairRoom;
   PAIR16 = t.p16;
   // (a sharded rank short of room: the MSA side's scratch given back before the pair's updates - held into the triangle
   // it was 3.7 GB of a simulated rank of 4's out-of-memory at 12,350 tokens; the pool keeps its pages for them)
@@ -2615,8 +2650,11 @@ __global__ void contactBinsK(const int* classes, const int* table, int* out, int
 }
 inline const int* contactBinsDevice(int n, int bins) {
   // AF3's distogram breaks (shared/af3/trunk/distogram-bins.js binEdges), as float32, for `bins` bins
+  // (OpenDDE's run from 2.25 to 25.75 A: opendde/config/model_base.py)
+  const bool dde = M.flag("trunk.dialect.structuralTokens");
+  const double first = dde ? 2.25 : 2.3125, last = dde ? 25.75 : 21.6875;
   std::vector<float> breaks(bins - 1);
-  for (int i = 0; i < bins - 1; ++i) breaks[i] = (float)(2.3125 + (21.6875 - 2.3125) * i / (double)(bins - 2));
+  for (int i = 0; i < bins - 1; ++i) breaks[i] = (float)(first + (last - first) * i / (double)(bins - 2));
   double spacing = (double)breaks[bins - 2] - (double)breaks[bins - 3];
   auto top = [&](int bin) { return bin < bins - 1 ? (double)breaks[bin] : (double)breaks[bins - 2] + spacing; };
   int table[CONTACT_CLASSES * CONTACT_CLASSES];

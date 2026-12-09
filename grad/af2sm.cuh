@@ -346,7 +346,7 @@ __global__ void sidechainK(const real* un, const real* rig, real scale, ResidueT
                            real* pos14, real* pos37, real* frames, int L) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= L) return;
-  int aa = min(max(T.aatype[i], 0), 19);
+  int aa = min(max(T.aatype[i], 0), 20);
   real bb[12];
   for (int k = 0; k < 12; ++k) bb[k] = rig[i * 12 + k] * (k >= 9 ? scale : (real)1);
   real sinA[8], cosA[8], cur[8][12];
@@ -375,7 +375,7 @@ __global__ void sidechainBwdK(const real* un, const real* rig, real scale, Resid
                               real* drig, int L) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= L) return;
-  int aa = min(max(T.aatype[i], 0), 19);
+  int aa = min(max(T.aatype[i], 0), 20);
   real bb[12];
   for (int k = 0; k < 12; ++k) bb[k] = rig[i * 12 + k] * (k >= 9 ? scale : (real)1);
   real sinA[8], cosA[8], cur[8][12];

@@ -369,14 +369,22 @@ __global__ void __launch_bounds__(128, 4) swaWindowK(const float* __restrict__ q
     if (rq + u <= r1) ctx[(size_t)valid[rq + u] * C + head * 32 + lane] = acc[u] / l[u];
 }
 __device__ __forceinline__ void swaLdsm4(uint32_t r[4], const void* smem) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 750
+  ldsm4(r, smem);      // (Volta: flash.cuh's emulations)
+#else
   uint32_t a = (uint32_t)__cvta_generic_to_shared(smem);
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
                : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a) : "memory");
+#endif
 }
 __device__ __forceinline__ void swaLdsm4t(uint32_t r[4], const void* smem) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 750
+  ldsm4t(r, smem);
+#else
   uint32_t a = (uint32_t)__cvta_generic_to_shared(smem);
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];\n"
                : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a) : "memory");
+#endif
 }
 template <bool BF16 = true>
 __device__ __forceinline__ void swaMma16816(float d[4], const uint32_t a[4], uint32_t b0, uint32_t b1) {
@@ -395,6 +403,8 @@ __device__ __forceinline__ void swaMma16816(float d[4], const uint32_t a[4], uin
       "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
       : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
       : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#elif __CUDA_ARCH__ < 750
+    mma16816(d, a, b0, b1);
 #else
     asm volatile(
       "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
@@ -647,7 +657,7 @@ inline void swaBlock(const AtomCtx& a, float* x, const float* cond, const std::s
     int hw = std::min(halfWindow, (int)A);
     if ((ATOM_BF16 || FAST) && hw <= 64 && a.heads == 4 && C == 128) {
       uint16_t* qkv16 = scratch<uint16_t>("atom.qkv16", A * 3 * C);
-      if (ccMajor() >= 8) {
+      if (bf16Kernels()) {
         qkvPrepare128K<true><<<(unsigned)((A + 7) / 8), 256, 0, STREAM>>>(qkvg, a.cosT, a.sinT, (int)A, 4 * C, qkv16);
         if (zeroCtx && a.nValid < (int)A) CK(cudaMemsetAsync(ctxh, 0, A * C * 2, STREAM));
         if (a.nValid)

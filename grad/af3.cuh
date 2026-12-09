@@ -19,6 +19,8 @@ namespace af3 {
 struct Dialect {
   bool swapTransposedBias = false, divideByLength = false;
 };
+// Boltz-2's bond-type embedding row from the featuriser's bond code (af3/src/trunk.cuh's boltzBondType)
+__device__ inline int bondTypeRow(int code) { return code > 0 && code < 6 ? code + 1 : 0; }
 
 // AF3's gated transition: LN, transition1 [C, 2F] -> swish(first half) * second half, transition2 [F, C]; no biases
 struct GatedTransition {

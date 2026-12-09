@@ -251,6 +251,7 @@ static int foldMain(int argc, char** argv) {
   // more: a thread pays that with a few small GEMMs of the kinds a fold runs, while this one puts
   // the weights on the device
   std::thread cublasWarm([] {
+    if (mg::WORLD > 1) CK(cudaSetDevice(mg::RANK));     // (a new thread starts on GPU 0: every rank left a context there)
     cublasHandle_t h; cudaStream_t s;
     if (cublasCreate(&h) != CUBLAS_STATUS_SUCCESS || cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking) != cudaSuccess) return;
     cublasSetStream(h, s);
@@ -422,6 +423,7 @@ static int foldMain(int argc, char** argv) {
   if (mg::WORLD == 1 && !openddeFits(tokens, fast)) return 1;
   if (mg::WORLD == 1 && !foldFits(tokens, (int)M.meta("trunk.embedder.pairChannels"),
                                   pairStays16(tokens, (int)M.meta("trunk.embedder.pairChannels"), fast, keep16))) return 1;
+  if (mg::WORLD == 1 && !deepMsaFits(tokens, (int)M.meta("trunk.embedder.pairChannels"), fast)) return 1;
   bool tf32 = F32_TF32; F32_TF32 = false;          // target_feat once, in full f32: it feeds everything
   float* tfDev = buildTargetFeat();
   int tfWidth = (int)M.meta("trunk.embedder.targetFeatWidth");
@@ -453,7 +455,7 @@ static int foldMain(int argc, char** argv) {
                 pairStays16(tokens, (int)M.meta("trunk.embedder.pairChannels"), fast, keep16))) return 1;
   if (!openddeFits(tokens, fast)) return 1;
   // several GPUs on a sharded pair: the diffusion runs whole on every rank (oneCardPast) where the fold would fit one
-  // of them (asked before anything is allocated, so every rank answers alike) AND it is short or batches several
+  // of them (the one with least room, so that every rank answers alike) AND it is short or batches several
   // samples; else sharded - its tokens split over the ranks with one sample (diffusionTransformer), which on fences
   // that stay on the device costs a block one exchange of k and v: a simulated rank of 8 runs 2,964 tokens' 25 steps
   // in 207 ms against 525 whole, and 988 tokens' 200 steps in 555 against 1,116 (on a box the fences add a few us
@@ -464,11 +466,12 @@ static int foldMain(int argc, char** argv) {
   // 10,344-token fold fit an 80 GB A100 and its whole diffusion wanted ~85 GB; sharded, several samples batch as well
   const auto wholeDiffusionFits = [](int n, int C) {
     size_t f, t; deviceMemInfo(&f, &t);
-    return (double)n * n * C * 4 * 1.5 + (double)spareKept(t, 20) <= (double)f;
+    const double shared = (double)n * n * C * 2 / mg::WORLD + 2.0 * mg::SEGMENT;     // (the rank's own rows and shared segments stay)
+    return (double)n * n * C * 4 * 1.5 + shared + (double)spareKept(t, 20) <= (double)f;
   };
   const bool oneCardPast = mg::WORLD > 1 && sh::ON && (tokens < 512 || !oneSample) &&
-    foldFits(tokens, (int)M.meta("trunk.embedder.pairChannels"), pairStays16(tokens, (int)M.meta("trunk.embedder.pairChannels"), fast, keep16), true) &&
-    wholeDiffusionFits(tokens, (int)M.meta("trunk.embedder.pairChannels"));
+    mg::minOverRanks(foldFits(tokens, (int)M.meta("trunk.embedder.pairChannels"), pairStays16(tokens, (int)M.meta("trunk.embedder.pairChannels"), fast, keep16), true) &&
+                     wholeDiffusionFits(tokens, (int)M.meta("trunk.embedder.pairChannels")));
   // (a confidence head with no sharded form - boltz2's, rf3's - runs on rank 0 with the pair gathered: refused up front
   // where that pair would not fit one GPU)
   const bool confOnRank0 = mg::WORLD > 1 && sh::ON && !confidenceShardable();
@@ -511,7 +514,7 @@ static int foldMain(int argc, char** argv) {
   MEM_PHASE = "trunk";
   printf("trunk: %d tokens, %d MSA rows, pair %d, single %d, msa %d; %s path\n", t.n, t.S, t.C, t.Cs, t.Cm,
          fast ? "f16" : "f32");
-  if (t.native && t.drawn) printf("trunk: protenix's MSA draw - a count of 1 to %d rows afresh each pass\n", t.P);
+  if (t.native && t.drawn) printf("trunk: protenix's MSA draw - a count of 1 to %d rows afresh each pass\n", t.Smax);
   else if (t.drawn) printf("trunk: the %d MSA rows drawn from %d afresh each pass\n", t.S, t.P);
   // (protenix's MC dropout on the recycled pair: decided once a seed - mcDropoutApplies - so its trunk is the seed's own)
   const double mcOdds = M.meta("trunk.dialect.recycleMcDropoutOdds", 0);
@@ -541,7 +544,7 @@ static int foldMain(int argc, char** argv) {
   FrameStreamer frames;
   for (int gi = 0; gi < G; ++gi) {
     const bool lastGroup = gi + 1 == G;
-    t.drawSeed = seedGroups[gi][0];
+    t.drawSeed = (uint32_t)seedGroups[gi][0];     // (the high word is the sample's index, sampleSeed: not the trunk's)
     t.mcOn = mcPossible && lf::mcDropoutApplies(t.drawSeed, mcOdds);
     if (t.mcOn) printf("trunk: protenix's MC dropout on the recycled pair (seed %llu)\n", (unsigned long long)t.drawSeed);
     if (gi == 0) {
@@ -653,8 +656,14 @@ static int foldMain(int argc, char** argv) {
         CK(cudaStreamBeginCapture(STREAM, cudaStreamCaptureModeThreadLocal));
         recyclePass();
         CK(cudaStreamEndCapture(STREAM, &g));
-        CK(cudaGraphInstantiate(&trunkGraph, g, 0));
+        const cudaError_t made = cudaGraphInstantiate(&trunkGraph, g, 0);
         CK(cudaGraphDestroy(g));
+        if (made == cudaErrorMemoryAllocation && !shardGraph) {     // (room for the pass's buffers, but not for its graph too)
+          cudaGetLastError(); trunkGraph = nullptr; graphRefused = true;
+          t.pass = pass;     // (the capture advanced it, and ran nothing)
+          recyclePass(); afterPass(pass); if (converged(pass)) break; continue;
+        }
+        CK(made);
       }
       CK(cudaGraphLaunch(trunkGraph, STREAM));
       afterPass(pass); if (converged(pass)) break;
@@ -727,13 +736,15 @@ static int foldMain(int argc, char** argv) {
     // --save-embeddings / --save-distogram: what AF3's --save_embeddings and --save_distogram write -
     // the trunk's final single (tokens x 384) and pair (tokens x tokens x 128) representations, and
     // the distogram head's probabilities (tokens x tokens x bins) - as .npy files beside the structure
+    std::vector<std::string> pending;      // (a later seed's go to <name>.part, and replace the files only if it ranks best)
+    auto npyPath = [&](const std::string& name) { if (gi == 0) return name; pending.push_back(name); return name + ".part"; };
     if ((saveEmbeddings || saveDistogram) && out != "/dev/null") {
       std::string base = out.size() > 4 && (out.substr(out.size() - 4) == ".pdb" || out.substr(out.size() - 4) == ".cif")
         ? out.substr(0, out.size() - 4) : out;
       size_t n = t.n;
       if (saveEmbeddings) {
-        writeNpy(base + "_single_embeddings.npy", download(t.single, n * t.Cs), { n, (size_t)t.Cs });
-        writeNpy(base + "_pair_embeddings.npy", download(t.pair, n * n * t.C), { n, n, (size_t)t.C });
+        writeNpy(npyPath(base + "_single_embeddings.npy"), download(t.single, n * t.Cs), { n, (size_t)t.Cs });
+        writeNpy(npyPath(base + "_pair_embeddings.npy"), download(t.pair, n * n * t.C), { n, n, (size_t)t.C });
       }
       if (saveDistogram) {
         int bins = (int)M.meta("trunk.distogram.bins");
@@ -746,7 +757,7 @@ static int foldMain(int argc, char** argv) {
           double sum = 0; for (int b = 0; b < bins; ++b) { r[b] = std::exp(r[b] - mx); sum += r[b]; }
           for (int b = 0; b < bins; ++b) r[b] = (float)(r[b] / sum);
         }
-        writeNpy(base + "_distogram.npy", p, { n, n, (size_t)bins });
+        writeNpy(npyPath(base + "_distogram.npy"), p, { n, n, (size_t)bins });
       }
     }
     // OpenDDE: the expander and refiner, then everything after runs on the structural tokens
@@ -887,8 +898,10 @@ static int foldMain(int argc, char** argv) {
       std::ifstream mf(dopt.motifFile);
       if (!mf) { fprintf(stderr, "--motif=%s: cannot read it\n", dopt.motifFile.c_str()); return 1; }
       const int tokens = (int)M.meta("batch.tokens"), dense = (int)M.meta("batch.dense");
-      const int* names = M.i("batch.refAtomNameChars"); const float* live = M.f("batch.predDenseAtomMask");
-      const int* asym = M.i("batch.asymId");
+      // (names and chains as they are written: rf3's features name an atom token by its element alone)
+      const int* names = M.i(M.has("batch.displayAtomNameChars") ? "batch.displayAtomNameChars" : "batch.refAtomNameChars");
+      const float* live = M.f("batch.predDenseAtomMask");
+      const int* asym = M.i(M.has("batch.outputAsymId") ? "batch.outputAsymId" : "batch.asymId");
       int token; std::string atom; float x, y, z;
       while (mf >> token >> atom >> x >> y >> z) {
         // (a negative token is a whole chain, asymId -token: a ligand's atoms are a token each, so they are found by
@@ -1059,6 +1072,7 @@ static int foldMain(int argc, char** argv) {
     diffMs += ms(s0, clock());
     MEM_PHASE = "confidence";
     releaseScratch();
+    CHIRALITY = Chirality{};     // (rf3's index was scratch: the next batch of samples builds it again)
     size_t atoms3 = mask.size() * 3;
     // the confidence head reads the pseudo-beta of the token space it runs in
     std::vector<int> pbIdx(M.i("batch.tokenAtomsToPseudoBeta.indices"), M.i("batch.tokenAtomsToPseudoBeta.indices") + nD);
@@ -1164,6 +1178,8 @@ static int foldMain(int argc, char** argv) {
         // beside the unparked trunk pair and its triangle's b: 7,936 tokens on a 40 GB A100 ran out there, "trib.bbf
         // wants 16.12 GB" with conf.pair's 16.12 still held from the sample before (2026-12-01)
         if (shortHere) releaseScratch({ "conf.pair" });
+        // (and its heads' row chunks, over 1 GB: the next sample's blocks take the whole forms that fitted without them)
+        if (shortHere) releaseScratch({ "conf.ln", "conf.ln2", "conf.own", "conf.sym", "conf.symT", "conf.logits", "conf.interLogits" });
         releaseConcatCopies(); memReport("confidence");
         }
       }
@@ -1202,6 +1218,10 @@ static int foldMain(int argc, char** argv) {
         bestContact = contact;           // (its own trunk's: one a seed)
       }
     }
+    }
+    for (auto& name : pending) {
+      if (bestSeed == seedGroups[gi][0]) rename((name + ".part").c_str(), name.c_str());
+      else unlink((name + ".part").c_str());
     }
     trunkMs += ms(f0, f1);
     if (lastGroup && !framesDir.empty()) {
@@ -1351,6 +1371,7 @@ int main(int argc, char** argv) {
         }
     mg::launch(world);
   }
+  lf::standalone::WIDE_TOKENS = true;
   if (argc < 2 || !strncmp(argv[1], "--", 2) || !strcmp(argv[1], "-h")) return lf::standalone::main("af3", argc, argv, foldMain);
   return foldMain(argc, argv);
 }

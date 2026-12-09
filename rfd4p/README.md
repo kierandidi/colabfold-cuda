@@ -22,7 +22,8 @@ generated 53 residues, 458 atoms over 60 steps (120 trunk passes) -> design.pdb
 ```
 
 Each run writes the featurised job beside the job file (`<job>.featurised/` and `<job>.featurised-gen/`);
-`--work-dir=<dir>` puts them elsewhere (`<dir>` and `<dir>-gen`).
+`--work-dir=<dir>` puts them elsewhere (`<dir>` and `<dir>-gen`). Without it, simultaneous runs of one job file take
+`<job>.2.featurised/` and so on.
 The first run downloads the published int8 bundle of the weights (331 MB of core shards, plus the 138 MB encoder
 that partial diffusion and inverse folding read) into `~/.cache/localfold`, or into `--weights-dir=<dir>`.
 
@@ -186,8 +187,9 @@ stage. Those are development arms, described in [`dev/rfd4p.md`](../dev/rfd4p.md
 
 ## Output
 
-- The design, PDB or mmCIF. Anything kept from the input keeps the input's own chain letters and residue numbering,
-  and the design is aligned onto the input's frame where the job conditions coordinates. A multi-chain design is
+- The design, PDB or mmCIF. Anything kept from the input keeps its chain letter. A contig numbers each chain from 1,
+  as upstream does (`A17-131` becomes 1-115); without one, the numbers are the input's, shifted after a new segment.
+  The design is aligned onto the input's frame where the job conditions coordinates. A multi-chain design is
   written as chains. Only generated and indexed residues are written; an unindexed motif's context tokens are not.
 - One line per design: residues, atoms, steps and trunk passes, and the sampling time.
 - With `--metrics=<file.json>`, upstream's design metrics for each design, keyed as upstream keys them
@@ -243,11 +245,14 @@ on a short job. The A100 row was measured on 2026-11-30; the RTX PRO 6000 and L4
   dropped.
 - A comma between selection terms (`sel(a),sel(b)`): write `sel(a) | sel(b)` or `or`.
 - A centroid of other than three numbers.
+- New DNA and RNA segments (`D`, `R`) run here, but upstream refuses them and says that the model supports only
+  protein ones.
 - Refolding: a covalently attached modifier, a non-standard polymer residue, two instances of one chain id, a ligand
   chain id that sorts before a polymer's, Rosetta's developability criterion, and a two-chain design under
   `motif_scaffold_refolding` with `--refold=af2`.
 - `motif_rmsd_filter` and `insertion_rmsd_filter` read keys no upstream metric produces, so they are indeterminate.
 - The terminus flags (`C_NTR`, `C_CTR`) are accepted and reach nothing this checkpoint reads.
+- Unlike upstream's, a design's mmCIF does not carry the job's conditions, so a job that refines it must state them again.
 
 ## Checking it
 

@@ -472,9 +472,9 @@ __global__ void __launch_bounds__(32 * tcWarps<R>(), 1) flashTc(const __grid_con
         for (int u = 0; u < TK; ++u) x[u] = __uint_as_float(xr[u]);
         float m8[8];       // (eight independent chains, then a tree)
 #pragma unroll
-        for (int c = 0; c < 8; ++c) m8[c] = fmaxf(x[c], fmaxf(x[8 + c], x[16 + c]));
+        for (int c = 0; c < 8; ++c) m8[c] = fmaxf(x[c], x[8 + c]);
 #pragma unroll
-        for (int u = 24; u < TK; u += 16)
+        for (int u = 16; u < TK; u += 16)
 #pragma unroll
           for (int c = 0; c < 8; ++c) m8[c] = fmaxf(m8[c], fmaxf(x[u + c], x[u + 8 + c]));
         const float rmax = fmaxf(fmaxf(fmaxf(m8[0], m8[1]), fmaxf(m8[2], m8[3])), fmaxf(fmaxf(m8[4], m8[5]), fmaxf(m8[6], m8[7])));
@@ -789,9 +789,9 @@ __global__ void __launch_bounds__(32 * th::WARPS, 1) flashTcH(const __grid_const
         for (int u = 0; u < TK; ++u) x[u] = __uint_as_float(xr[u]);
         float m8[8];
 #pragma unroll
-        for (int c = 0; c < 8; ++c) m8[c] = fmaxf(x[c], fmaxf(x[8 + c], x[16 + c]));
+        for (int c = 0; c < 8; ++c) m8[c] = fmaxf(x[c], x[8 + c]);
 #pragma unroll
-        for (int u = 24; u < TK; u += 16)
+        for (int u = 16; u < TK; u += 16)
 #pragma unroll
           for (int c = 0; c < 8; ++c) m8[c] = fmaxf(m8[c], fmaxf(x[u + c], x[u + 8 + c]));
         const float rmax = fmaxf(fmaxf(fmaxf(m8[0], m8[1]), fmaxf(m8[2], m8[3])), fmaxf(fmaxf(m8[4], m8[5]), fmaxf(m8[6], m8[7])));

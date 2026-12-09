@@ -696,8 +696,9 @@ indeterminate on both sides.
 **The coordinate-group rules upstream enforces, both ports now.** A C_CRDGRP group may not cover
 a C_CRD atom ("Coordinate group 0 must match absolute coordinate conditioning; modify C_CRD
 first"), a group needs live coordinates to take its shape from, and a C_CRD edit that breaks a
-saved group CLEARS its targets (`on_internal_coord_mismatch="clear"`) where a C_CRDGRP edit
-refuses. Three of the gate's own cases were jobs upstream refuses - `gate-crdgroups.json` and two
+saved group CLEARS its targets (`on_internal_coord_mismatch="clear"`), as a C_CRDGRP edit
+does (natively; spec.js still refuses that one).
+Three of the gate's own cases were jobs upstream refuses - `gate-crdgroups.json` and two
 synthetic CIFs in `check-cif.mjs` - held only to each other; each is rewritten into one upstream
 accepts, and the two refusals are in the gate's list.
 
@@ -898,7 +899,7 @@ o2`), exact. Two featuriser parameters it needed, both defaulting to what the pa
 
 - 🔴 **`--msa-mask=0`.** Our AF2 masks its alignment's centres as ColabFold does (BERT, 15%); the
   oracle's `pct_seq_mask` is 0, and a single sequence masked is a different query.
-- 🔴 **`--template-pad=zero`.** A complex's chain with no template: ColabFold - and the page - give
+- 🔴 **`--template-pad=zero`** (now the default). A complex's chain with no template: the page gives
   it a mock template of gaps, AlphaFold-Multimer's own pipeline (`_pad_templates`) zeros, so restype
   0, which the template stack reads unmasked. Upstream's worker is DeepMind's pipeline; the gate
   found the binder chain's 68 residues reading 21 here and 0 there.

@@ -61,7 +61,7 @@ Development notes are in [`dev/`](dev/README.md).
 ## Install
 
 ```
-git clone https://github.com/sokrypton/colabfold-cuda
+git clone --recursive https://github.com/sokrypton/colabfold-cuda
 cd colabfold-cuda
 bash build.sh                       # ./cf-af3, ./cf-af2 and ./cf-ef2 for the GPU in this machine
 bash build.sh bioemu2 rfd4p msap    # the others, by name, when you want them

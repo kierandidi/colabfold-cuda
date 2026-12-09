@@ -130,6 +130,20 @@ inline std::string variantOf(const Residue& r) {
     return r.name;
 }
 
+// Topology.createDisulfideBonds on n sulfurs at at(k): each in turn to the nearest earlier one still free, within 0.3 nm
+template <class At> std::vector<std::pair<int, int>> disulfidePairs(int n, At at) {
+    std::vector<std::pair<int, int>> out; std::vector<char> taken(n, 0);
+    for (int b = 0; b < n; b++) {
+        int best = -1; double least = 0.3 * 0.3;
+        for (int a = 0; a < b; a++) {
+            double d2 = 0; for (int m = 0; m < 3; m++) d2 += std::pow(at(a)[m] - at(b)[m], 2);
+            if (d2 < least && !taken[a]) { least = d2; best = a; }
+        }
+        if (best >= 0) { taken[best] = taken[b] = 1; out.push_back({best, b}); }
+    }
+    return out;
+}
+
 inline System buildSystem(const Structure& s) {
     const Tables& T = tables(); System S;
     std::vector<std::vector<int>> first;              // per chain, per residue: the residue's first atom index
@@ -187,15 +201,10 @@ inline System buildSystem(const Structure& s) {
     // disulfides: CYX pairs with SG within 0.3 nm (OpenMM's Topology.createDisulfideBonds)
     std::vector<int> cyx; for (int res = 0; res < (int)vdef.size(); res++) if (S.variant[res] == "CYX") cyx.push_back(res);
     std::vector<char> paired(vdef.size(), 0);
-    for (size_t a = 0; a < cyx.size(); a++)
-        for (size_t b = a + 1; b < cyx.size(); b++) {
-            const int sa = atomAt(cyx[a], nameId("SG")), sb = atomAt(cyx[b], nameId("SG"));
-            double d2 = 0; for (int m = 0; m < 3; m++) d2 += std::pow(S.x[3 * sa + m] - S.x[3 * sb + m], 2);
-            if (d2 < 0.3 * 0.3 && !paired[cyx[a]] && !paired[cyx[b]]) {
-                paired[cyx[a]] = paired[cyx[b]] = 1;
-                for (const TermDef& t : T.ssbond.at('M')) instantiate(t, [&](int side, int id) { return atomAt(side == 0 ? cyx[a] : cyx[b], id); });
-            }
-        }
+    for (const auto& p : disulfidePairs(cyx.size(), [&](int k) { return &S.x[3 * atomAt(cyx[k], nameId("SG"))]; })) {
+        paired[cyx[p.first]] = paired[cyx[p.second]] = 1;
+        for (const TermDef& t : T.ssbond.at('M')) instantiate(t, [&](int side, int id) { return atomAt(cyx[side == 0 ? p.first : p.second], id); });
+    }
     for (int res : cyx) if (!paired[res]) fail("a CYS without its hydrogen and no disulfide partner (residue " + std::to_string(res) + ")");
     // the exceptions, from the bond graph as NonbondedForce.createExceptionsFromBonds: 1-2 and 1-3 excluded, 1-4 scaled
     std::vector<std::vector<int>> nb(S.n);

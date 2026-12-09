@@ -18,4 +18,5 @@ struct Mol1Recipe : ProtenixRecipe {
   static constexpr const char* defaultFamily = "mol1";
   Mol1Recipe() { wants = "mol1"; who = prog; samples = 48; maxRecycles = 3; valCycles = 4; }
   std::vector<int> templateDraw(int, int, std::mt19937_64&) const { return {}; }
+  static constexpr bool paddingOnly = true;
 };

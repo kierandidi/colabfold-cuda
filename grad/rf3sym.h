@@ -193,14 +193,15 @@ inline std::vector<std::vector<std::vector<int>>> groups(const of3::PermInput& P
     std::map<std::string, int> slot;
     for (int a : ts) for (int k = 0; k < D; ++k) { const auto& nm = P.name[(size_t)keep[a] * D + k]; if (!nm.empty()) slot[nm] = a * D + k; }
     std::vector<std::vector<int>> g;
-    bool ok = true;
     for (const auto& naming : it->second) {
-      std::vector<int> row;
-      for (const auto& nm : naming) { auto s = slot.find(nm); if (s == slot.end()) { ok = false; break; } row.push_back(s->second); }
-      if (!ok) break;
-      g.push_back(row);
+      std::vector<int> row; bool ok = true;
+      for (size_t q = 0; q < naming.size() && ok; ++q) {
+        if (!slot.count(it->second[0][q])) continue;   // (an atom of the component that the residue lacks: an amino acid's OXT)
+        if ((ok = slot.count(naming[q]))) row.push_back(slot[naming[q]]);
+      }
+      if (ok) g.push_back(row);
     }
-    if (ok && g.size() > 1) out.push_back(g);
+    if (g.size() > 1) out.push_back(g);
   }
   return out;
 }
