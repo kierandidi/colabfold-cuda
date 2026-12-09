@@ -4,6 +4,7 @@ import json
 import subprocess
 import tempfile
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 import numpy as np
@@ -56,7 +57,7 @@ class ModelRunner:
             self.close()
             raise
 
-    def _wait(self, completed) -> None:
+    def _wait(self, completed: Callable[[], bool]) -> None:
         """Wait for the current request, surfacing crashes and bounded timeouts."""
         deadline = time.monotonic() + self.timeout
         while not completed():
@@ -76,6 +77,12 @@ class ModelRunner:
         data.mkdir()
         source = data / "job.json"
         payload = json.loads(fold_input.to_json())
+        payload["sequences"] = [chain.to_dict() for chain in fold_input.chains]
+        for entry in payload["sequences"]:
+            protein = entry.get("protein")
+            if protein and protein["id"] in fold_input.coordinate_template_chains:
+                for template in protein["templates"]:
+                    template["coordinateTarget"] = True
         if fold_input.residue_numbering:
             payload["residueNumbering"] = fold_input.residue_numbering
         source.write_text(json.dumps(payload))
@@ -83,7 +90,7 @@ class ModelRunner:
                    f"--job={source}", f"--ccd={self.ccd}", f"--seed={fold_input.rng_seeds[0]}"]
         command += ([f"--fold-bundle={self.weights}"] if self.esm else ["--no-weights", f"--family={self.family}"])
         with (data / "featurise.log").open("w") as log:
-            result = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, timeout=self.timeout)
+            result = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, timeout=self.timeout, check=False)
         if result.returncode:
             raise RuntimeError((data / "featurise.log").read_text()[-4000:])
         destination = output / f"{fold_input.name}_model.cif"
