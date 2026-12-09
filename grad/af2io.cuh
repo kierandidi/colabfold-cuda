@@ -9,7 +9,7 @@
 //             distogram (pair half_logits, symmetrised); masked MSA (msa, 22); experimentally resolved (single, 37)
 //
 // The recycled inputs (prev msa row, pair, positions) are stop_gradient in AlphaFold 2: their LayerNorms' parameters
-// train, the inputs take no gradient. The residue type clipped to 0..19 and the relative encoding's cross-chain rows as
+// train, the inputs take no gradient. The residue type clipped to 0..20 and the relative encoding's cross-chain rows as
 // the port has them (monomer: the 65 offset rows alone; multimer: + same-entity and symmetry rows).
 #pragma once
 #include "ops.cuh"
@@ -48,7 +48,7 @@ struct EmbedInputs {
   const real *prevRow, *prevPair, *prevPos;    // [L, C], [L, L, Cz], [L, 37, 3]
   int L, N, E;
 };
-__device__ inline int clipAa(int a) { return a < 0 ? 0 : a > 19 ? 19 : a; }
+__device__ inline int clipAa(int a) { return a < 0 ? 0 : a > 20 ? 20 : a; }
 // the pair's per-(i, j) row indices: the dgram bin (or -1) and the relative encoding's rows
 __device__ inline void pairRows(const EmbedInputs& in, int i, int j, bool multimer, int& bin, int& r0, int& r1, int& r2) {
   auto pb = [&](int r, int k) { int a = in.aatype[r] == 7 ? 1 : 3; return in.prevPos[((size_t)r * 37 + a) * 3 + k]; };

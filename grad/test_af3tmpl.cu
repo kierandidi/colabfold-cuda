@@ -111,7 +111,8 @@ int main(int argc, char** argv) {
         s.bb = devReal(Fdev(S + "backboneMask2d"), nn);
       }
     }
-    if (m.chaiMask && M.has(S + "pseudoBetaMask2d")) s.coverage = devReal(Fdev(S + "pseudoBetaMask2d"), nn);
+    const std::string coverage = S + (M.has(S + "coverageMask2d") ? "coverageMask2d" : "pseudoBetaMask2d");
+    if (m.chaiMask && M.has(coverage)) s.coverage = devReal(Fdev(coverage), nn);
   }
   printf("%s (%s), %d tokens: %d slots (%d weighed, divisor %d), %s, %d blocks (%d heads of %d)%s%s%s\n", family.c_str(),
          bundle.c_str(), n, passes, live, templates, m.fused ? "fused features" : "nine projections", nb, Hp, Dp,

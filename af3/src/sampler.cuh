@@ -345,7 +345,7 @@ inline int diffusionFlag(const char* f, DiffusionOptions& o) {
     return true;
   };
   if (!strcmp(f, "--update=multistep")) { o.exponential = o.multistep = true; o.given = true; return 1; }
-  if (value("--schedule=", "karras", "geometric", o.geometric)) { o.multistep = false; o.scheduleGiven = o.given = true; return bad ? -1 : 1; }
+  if (value("--schedule=", "karras", "geometric", o.geometric)) { o.scheduleGiven = o.given = true; return bad ? -1 : 1; }
   if (value("--update=", "euler", "exponential", o.exponential)) { o.multistep = false; o.given = true; return bad ? -1 : 1; }
   if (!strcmp(f, "--no-churn")) { o.churn = false; o.given = true; return 1; }
   if (!strncmp(f, "--step-scale=", 13)) {
@@ -411,8 +411,12 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
     if (opt.multistep || opt.splitAt > 0) {
       fprintf(stderr, "chai-1's sampler takes --schedule, --update, --no-churn and --step-scale, not --update=multistep or --schedule-split\n"); lfExit(1);
     }
+    auto inpainted = [&](const float* noisy, float tHat, const float* level) {
+      const float* d = denoiseFn(noisy, tHat, level);
+      return !opt.motifSlots.empty() && tHat > opt.motifUntil ? inpaintMotif(d, opt, atoms) : d;
+    };
     // (its own schedule unless --schedule said otherwise - DiffusionOptions' default schedule is the AF3 lineage's)
-    return sampleChai(steps, seeds, mask, denoiseFn, onLevels, opt.scheduleGiven && opt.geometric, opt.exponential, opt.churn,
+    return sampleChai(steps, seeds, mask, inpainted, onLevels, opt.scheduleGiven && opt.geometric, opt.exponential, opt.churn,
                       opt.stepScale);
   }
   if (opt.stepScale > 0) stepScale = opt.stepScale;
@@ -496,7 +500,8 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
     double w = 0;
     if (opt.multistep && step > 1 && tHat < opt.multistepBelow) {
       const double h = std::log(tHat / level), hPrev = std::log(tHats[step - 2] / tHat);
-      if (h > 0 && hPrev > 0) w = h / (2 * hPrev);
+      // (so is any whose w would reach 1: churn makes it 5 at 200 steps, which diverges, and a last step to 0 infinite)
+      if (h > 0 && h < 2 * hPrev) w = h / (2 * hPrev);
     }
     if (opt.multistep)
       multistepK<<<blocks(atoms * ns), 256, 0, STREAM>>>(dX, dNoisy, d, dPrev, dMask, dC,
@@ -763,12 +768,12 @@ inline void writeConfidences(const std::string& pdbPath, const std::vector<size_
         fprintf(f, "],\n");
       }
     }
-    // the minimum PAE over ordered pairs, row in one chain and column in the other
+    // the minimum PAE over ordered pairs, row in one chain and column in the other; only a token with a frame has a row
     std::vector<double> mn((size_t)nc * nc, INFINITY);
     for (int i = 0; i < n; ++i) for (int j = 0; j < n; ++j) {
       int a = (int)(std::find(chains.begin(), chains.end(), asym[i]) - chains.begin());
       int b = (int)(std::find(chains.begin(), chains.end(), asym[j]) - chains.begin());
-      if (a < nc && b < nc) mn[(size_t)a * nc + b] = std::min(mn[(size_t)a * nc + b], (double)pae[(size_t)i * n + j]);
+      if (frame[i] && a < nc && b < nc) mn[(size_t)a * nc + b] = std::min(mn[(size_t)a * nc + b], (double)pae[(size_t)i * n + j]);
     }
     fprintf(f, "  \"chain_pair_pae_min\": [");
     for (int a = 0; a < nc; ++a) {

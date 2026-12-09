@@ -229,7 +229,7 @@ void writeConfidences(const std::string& pdb, const float* pair, int L, const fl
   FILE* f = openOut(stem + "_confidences.json", "w");
   std::string chains, values;
   for (int i = 0; i < L; ++i) {
-    int aa = std::min(std::max(aatype[i], 0), 19);
+    int aa = std::min(std::max(aatype[i], 0), 20);
     for (int a = 0; a < 37; ++a) {
       if (mask37[aa * 37 + a] == 0) continue;
       char v[24]; snprintf(v, sizeof v, "%.2f", plddt[i]);
@@ -667,7 +667,7 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
       // the atoms, superposed onto the first pass's (the page aligns its passes to the first)
       std::vector<double> pts; std::vector<std::pair<int, int>> which;
       for (int i = 0; i < L; ++i) {
-        int aa = std::min(std::max(hAatype[i], 0), 19);
+        int aa = std::min(std::max(hAatype[i], 0), 20);
         for (int a = 0; a < 37; ++a) if (mask37[aa * 37 + a] != 0) {
           which.push_back({i, a}); for (int d = 0; d < 3; ++d) pts.push_back(pos[((size_t)i * 37 + a) * 3 + d]);
         }
@@ -679,7 +679,7 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
       double R[9]; bestRotation(pts, passReference, R);
       std::string out; char line[128];
       for (size_t k = 0; k < na; ++k) {
-        int i = which[k].first, a = which[k].second, aa = std::min(std::max(hAatype[i], 0), 19);
+        int i = which[k].first, a = which[k].second, aa = std::min(std::max(hAatype[i], 0), 20);
         const double* p = &pts[k * 3]; double q[3];
         for (int d = 0; d < 3; ++d) q[d] = R[d * 3] * p[0] + R[d * 3 + 1] * p[1] + R[d * 3 + 2] * p[2] + passCentre[d];
         snprintf(line, sizeof line, "ATOM  %5d %-4s %3s %c%4d    %8.3f%8.3f%8.3f%6.2f%6.2f           %c\n", (int)k + 1,
@@ -826,7 +826,7 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
     std::vector<float> bfactor((size_t)L * 37);
     std::vector<int> carbon(L, -1), nitrogen(L, -1);
     for (int i = 0; i < L; ++i) {
-      int aa = std::min(std::max(aatype[i], 0), 19);
+      int aa = std::min(std::max(aatype[i], 0), 20);
       for (int a = 0; a < 37; ++a) {
         if (mask37[aa * 37 + a] == 0) continue;
         ScoreAtom atom;
@@ -853,7 +853,7 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
   if (!f) { fprintf(stderr, "cannot write %s: %s\n", out.c_str(), strerror(errno)); return 1; }
   int serial = 1;
   for (int i = 0; i < L; ++i) {
-    int aa = std::min(std::max(aatype[i], 0), 19);
+    int aa = std::min(std::max(aatype[i], 0), 20);
     char chain = pdbChain(asym[i] - firstAsym);     // asym ids count from the first chain's
     for (int a = 0; a < 37; ++a) {
       if (mask37[aa * 37 + a] == 0) continue;
@@ -873,6 +873,7 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
   printf("  -> %s  (%d passes, %.1f ms)\n", out.c_str(), ran, foldMs);
   if (converged >= 0) printf("converged at %.2f A after %d passes\n", converged, ran);
   if (RELAX) {
+    if (*std::max_element(aatype.begin(), aatype.end()) > 19) { fprintf(stderr, "Error: --relax takes the 20 standard residues: an X has no atoms\n"); release(); return 1; }
     const auto r0 = std::chrono::steady_clock::now();
     std::string text; { FILE* rf = fopen(out.c_str(), "rb"); char buf[65536]; size_t k; while ((k = fread(buf, 1, sizeof buf, rf)) > 0) text.append(buf, k); fclose(rf); }
     // (under the capture lock: the relax allocates, frees and captures graphs of its own, which would break another

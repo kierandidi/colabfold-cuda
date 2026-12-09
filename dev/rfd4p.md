@@ -899,7 +899,7 @@ o2`), exact. Two featuriser parameters it needed, both defaulting to what the pa
 
 - 🔴 **`--msa-mask=0`.** Our AF2 masks its alignment's centres as ColabFold does (BERT, 15%); the
   oracle's `pct_seq_mask` is 0, and a single sequence masked is a different query.
-- 🔴 **`--template-pad=zero`.** A complex's chain with no template: ColabFold - and the page - give
+- 🔴 **`--template-pad=zero`** (now the default). A complex's chain with no template: the page gives
   it a mock template of gaps, AlphaFold-Multimer's own pipeline (`_pad_templates`) zeros, so restype
   0, which the template stack reads unmasked. Upstream's worker is DeepMind's pipeline; the gate
   found the binder chain's 68 residues reading 21 here and 0 there.

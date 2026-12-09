@@ -514,7 +514,7 @@ static int foldMain(int argc, char** argv) {
   MEM_PHASE = "trunk";
   printf("trunk: %d tokens, %d MSA rows, pair %d, single %d, msa %d; %s path\n", t.n, t.S, t.C, t.Cs, t.Cm,
          fast ? "f16" : "f32");
-  if (t.native && t.drawn) printf("trunk: protenix's MSA draw - a count of 1 to %d rows afresh each pass\n", t.P);
+  if (t.native && t.drawn) printf("trunk: protenix's MSA draw - a count of 1 to %d rows afresh each pass\n", t.Smax);
   else if (t.drawn) printf("trunk: the %d MSA rows drawn from %d afresh each pass\n", t.S, t.P);
   // (protenix's MC dropout on the recycled pair: decided once a seed - mcDropoutApplies - so its trunk is the seed's own)
   const double mcOdds = M.meta("trunk.dialect.recycleMcDropoutOdds", 0);
@@ -544,7 +544,7 @@ static int foldMain(int argc, char** argv) {
   FrameStreamer frames;
   for (int gi = 0; gi < G; ++gi) {
     const bool lastGroup = gi + 1 == G;
-    t.drawSeed = seedGroups[gi][0];
+    t.drawSeed = (uint32_t)seedGroups[gi][0];     // (the high word is the sample's index, sampleSeed: not the trunk's)
     t.mcOn = mcPossible && lf::mcDropoutApplies(t.drawSeed, mcOdds);
     if (t.mcOn) printf("trunk: protenix's MC dropout on the recycled pair (seed %llu)\n", (unsigned long long)t.drawSeed);
     if (gi == 0) {
@@ -736,13 +736,15 @@ static int foldMain(int argc, char** argv) {
     // --save-embeddings / --save-distogram: what AF3's --save_embeddings and --save_distogram write -
     // the trunk's final single (tokens x 384) and pair (tokens x tokens x 128) representations, and
     // the distogram head's probabilities (tokens x tokens x bins) - as .npy files beside the structure
+    std::vector<std::string> pending;      // (a later seed's go to <name>.part, and replace the files only if it ranks best)
+    auto npyPath = [&](const std::string& name) { if (gi == 0) return name; pending.push_back(name); return name + ".part"; };
     if ((saveEmbeddings || saveDistogram) && out != "/dev/null") {
       std::string base = out.size() > 4 && (out.substr(out.size() - 4) == ".pdb" || out.substr(out.size() - 4) == ".cif")
         ? out.substr(0, out.size() - 4) : out;
       size_t n = t.n;
       if (saveEmbeddings) {
-        writeNpy(base + "_single_embeddings.npy", download(t.single, n * t.Cs), { n, (size_t)t.Cs });
-        writeNpy(base + "_pair_embeddings.npy", download(t.pair, n * n * t.C), { n, n, (size_t)t.C });
+        writeNpy(npyPath(base + "_single_embeddings.npy"), download(t.single, n * t.Cs), { n, (size_t)t.Cs });
+        writeNpy(npyPath(base + "_pair_embeddings.npy"), download(t.pair, n * n * t.C), { n, n, (size_t)t.C });
       }
       if (saveDistogram) {
         int bins = (int)M.meta("trunk.distogram.bins");
@@ -755,7 +757,7 @@ static int foldMain(int argc, char** argv) {
           double sum = 0; for (int b = 0; b < bins; ++b) { r[b] = std::exp(r[b] - mx); sum += r[b]; }
           for (int b = 0; b < bins; ++b) r[b] = (float)(r[b] / sum);
         }
-        writeNpy(base + "_distogram.npy", p, { n, n, (size_t)bins });
+        writeNpy(npyPath(base + "_distogram.npy"), p, { n, n, (size_t)bins });
       }
     }
     // OpenDDE: the expander and refiner, then everything after runs on the structural tokens
@@ -896,8 +898,10 @@ static int foldMain(int argc, char** argv) {
       std::ifstream mf(dopt.motifFile);
       if (!mf) { fprintf(stderr, "--motif=%s: cannot read it\n", dopt.motifFile.c_str()); return 1; }
       const int tokens = (int)M.meta("batch.tokens"), dense = (int)M.meta("batch.dense");
-      const int* names = M.i("batch.refAtomNameChars"); const float* live = M.f("batch.predDenseAtomMask");
-      const int* asym = M.i("batch.asymId");
+      // (names and chains as they are written: rf3's features name an atom token by its element alone)
+      const int* names = M.i(M.has("batch.displayAtomNameChars") ? "batch.displayAtomNameChars" : "batch.refAtomNameChars");
+      const float* live = M.f("batch.predDenseAtomMask");
+      const int* asym = M.i(M.has("batch.outputAsymId") ? "batch.outputAsymId" : "batch.asymId");
       int token; std::string atom; float x, y, z;
       while (mf >> token >> atom >> x >> y >> z) {
         // (a negative token is a whole chain, asymId -token: a ligand's atoms are a token each, so they are found by
@@ -1215,6 +1219,10 @@ static int foldMain(int argc, char** argv) {
       }
     }
     }
+    for (auto& name : pending) {
+      if (bestSeed == seedGroups[gi][0]) rename((name + ".part").c_str(), name.c_str());
+      else unlink((name + ".part").c_str());
+    }
     trunkMs += ms(f0, f1);
     if (lastGroup && !framesDir.empty()) {
       frames.finish();
@@ -1363,6 +1371,7 @@ int main(int argc, char** argv) {
         }
     mg::launch(world);
   }
+  lf::standalone::WIDE_TOKENS = true;
   if (argc < 2 || !strncmp(argv[1], "--", 2) || !strcmp(argv[1], "-h")) return lf::standalone::main("af3", argc, argv, foldMain);
   return foldMain(argc, argv);
 }

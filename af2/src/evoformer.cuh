@@ -56,11 +56,11 @@ inline const float* pairAdvance(const float* p, size_t elems) {
 
 // ---------------------------------------------------------------- the embedder
 
-__global__ void targetFeatK(const int* aatype, float* tf, int L) {      // one-hot 20 (X as V), a zero 21st
+__global__ void targetFeatK(const int* aatype, float* tf, int L) {      // one-hot 21 (X the 21st)
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)L * 21) return;
   int i = (int)(t / 21), c = (int)(t % 21);
-  int a = min(max(aatype[i], 0), 19);
+  int a = min(max(aatype[i], 0), 20);
   tf[t] = c == a ? 1.f : 0.f;
 }
 constexpr size_t AF2_CHUNK = (size_t)64 << 20;     // elements a row-chunked tensor holds, on a card short of room
@@ -160,7 +160,7 @@ __global__ void msaEmbedAddK(float* __restrict__ msa, const float* __restrict__ 
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= rows * C) return;
   int c = (int)(t % C), i = (int)(t / C % L);
-  int a = min(max(aatype[i], 0), 19);
+  int a = min(max(aatype[i], 0), 20);
   float v = msa[t] + bias[c];
   v += wP1d[a * C + c] + bP1d[c];
   if (t < (size_t)L * C) v += prevRowLn[t];
@@ -179,7 +179,7 @@ __global__ void embedPairK(const float* __restrict__ wLeft, const float* __restr
   int lane = threadIdx.x & 31;
   if (ij >= (size_t)L * L) return;
   int i = (int)(ij / L), j = (int)(ij % L);
-  int ai = min(max(aatype[i], 0), 19), aj = min(max(aatype[j], 0), 19);
+  int ai = min(max(aatype[i], 0), 20), aj = min(max(aatype[j], 0), 20);
   auto pb = [&](int r, int k) { int a = aatype[r] == 7 ? 1 : 3; return pos37[((size_t)r * 37 + a) * 3 + k]; };
   float d2 = 0.f;
   for (int k = 0; k < 3; ++k) { float d = pb(i, k) - pb(j, k); d2 += d * d; }

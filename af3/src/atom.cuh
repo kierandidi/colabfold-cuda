@@ -1453,7 +1453,8 @@ __global__ void __launch_bounds__(128, 8) chiralGradK(const float* __restrict__ 
     double val = improperDihedralB(b0, b1, b2) - ideal;
     double mid = __shfl_sync(~0u, val, 3, 4);
     if (a < 3) {
-      double derivative = (val * val - mid * mid) * invStep;
+      // (the angle's change taken the short way round: atan2 jumps by 2 pi at 180 degrees)
+      double derivative = 2 * mid * remainder(val - mid, 6.283185307179586) * invStep;
       if (isfinite(derivative)) g += derivative;
     }
   }

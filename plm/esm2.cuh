@@ -73,7 +73,7 @@ __global__ void biasGeluK(float* __restrict__ y, const float* __restrict__ b, si
 }
 // rotary on q and k inside the packed [rows, 3C] buffer: channel d with d + 32 of each 64-wide head
 __device__ __constant__ float ESM2_INV_FREQ[32] = {
-  0x1.000000p+0f,  0x1.800000p-1f,  0x1.1fe000p-1f,  0x1.afc000p-2f,
+  0x1.000000p+0f,  0x1.800000p-1f,  0x1.200000p-1f,  0x1.afc000p-2f,
   0x1.43c000p-2f,  0x1.e5c000p-3f,  0x1.6c4000p-3f,  0x1.110000p-3f,
   0x1.998000p-4f,  0x1.334000p-4f,  0x1.ccc000p-5f,  0x1.598000p-5f,
   0x1.030000p-5f,  0x1.848000p-6f,  0x1.234000p-6f,  0x1.b50000p-7f,

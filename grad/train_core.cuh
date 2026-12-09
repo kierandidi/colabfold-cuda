@@ -572,7 +572,7 @@ static void sampleTemplates(Example& e, std::mt19937_64& rng, const TemplateDraw
   if (total == 0) return;
   std::vector<int> chains; for (int t = 0; t < n; ++t) if (std::find(chains.begin(), chains.end(), e.asym[t]) == chains.end()) chains.push_back(e.asym[t]);
   const int GAP = 21;
-  // per chain: the concrete slots that carry it (a pass with geometry and a residue of it not a gap)
+  // per chain: the concrete slots that carry it (a pass with geometry for a residue of it)
   std::map<int, std::vector<int>> drawn;
   bool any = false;
   for (int c : chains) {
@@ -580,7 +580,7 @@ static void sampleTemplates(Example& e, std::mt19937_64& rng, const TemplateDraw
     for (int j = 0; j < total; ++j) {
       const auto& sl = e.slots[concrete[j]];
       if (!sl.geo) continue;
-      bool has = false; for (int t = 0; t < n && !has; ++t) has = e.asym[t] == c && sl.aatype[t] != GAP;
+      bool has = false; for (int t = 0; t < n && !has; ++t) has = e.asym[t] == c && sl.pb[(size_t)t * n + t] + sl.bb[(size_t)t * n + t] > 0;
       if (has) avail.push_back(j);
     }
     const int l = (int)avail.size();

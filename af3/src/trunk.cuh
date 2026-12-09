@@ -525,7 +525,9 @@ inline bool foldFits(int n, int C, bool stays16 = false, bool quiet = false) {
   const double fam = familyFitTimes();
   double perPair = fam * C * 4 * std::max(stays16 ? (fusedTri ? PAIR16_FUSED_FIT_TIMES : PAIR16_FIT_TIMES) : 1.8,
                                           M.has("confidence.pairChannels") ? CONF_FIT_TIMES : 0.0);
-  const double perToken = fam * MSA_FIT_BYTES * (M.has("batch.numMsa") ? M.meta("batch.numMsa") : 1);
+  // (batch.numMsa is a cap, boltz2's 16,384: past the 1,024 rows the factors were measured at, only the rows there are)
+  const double msaRows = M.has("batch.numMsa") ? std::min<double>(M.meta("batch.numMsa"), std::max<double>(1024, M.meta("batch.sequences"))) : 1;
+  const double perToken = fam * MSA_FIT_BYTES * msaRows;
   const size_t keep = spareKept(t, 20) + FOLD_CACHE_BYTES;
   size_t need = (size_t)((double)n * n * perPair + n * perToken) + keep;
   if (need <= f) return true;
@@ -642,9 +644,9 @@ inline Trunk makeTrunk(const float* targetFeatHost, int msaCap, bool wantPair16 
   // (chai-1 never: chai-lab reads its joined rows as they are, and batch.msaSource / msaPaired are per POOL cell)
   t.drawn = t.P > t.S && M.has("batch.numMsa") && !chaiRows && t.drawMode != "prefix";
   // ...and protenix's own: a random COUNT of the whole pool every pass, with no num_msa cap (shared/af3/msa-draw.js) -
-  // drawn however shallow the alignment, so its buffers are sized for every row
+  // drawn however shallow the alignment, so its buffers are sized for every row. A --max-msa below 1,024 caps the count
   t.native = M.flag("trunk.dialect.msaNativeSample") && M.has("batch.numMsa") && t.drawMode != "prefix";
-  if (t.native) { t.S = t.P; t.drawn = t.P > 1; }
+  if (t.native) { if (M.meta("batch.numMsa") >= 1024) t.S = t.P; t.drawn = t.P > 1; }
   t.slot = t.slot && t.drawn && !t.native;
   t.Smax = t.S;
   if (t.slot) {
@@ -759,7 +761,7 @@ inline void drawMsa(Trunk& t) {
     fillMsaRows(t, chosen, &src);
     return;
   }
-  fillMsaRows(t, t.native ? lf::msaNativeRows(t.drawSeed, t.pass, t.P)
+  fillMsaRows(t, t.native ? lf::msaNativeRows(t.drawSeed, t.pass, t.P, t.Smax)
                           : lf::msaDrawRows(t.drawMode, t.drawSeed, t.pass, t.P, t.S));
 }
 
@@ -1444,10 +1446,9 @@ void outerProductMean(Trunk& t, const std::string& pre, T* lnGiven = nullptr) {
   auto algo = std::is_same_v<T, float> ? CUBLAS_GEMM_DEFAULT : CUBLAS_GEMM_DEFAULT_TENSOR_OP;
   // 🔴 THE SUM OVER ROWS IS HELD IN T BEFORE THE NORMALISER DIVIDES IT, and in f16 past ~4,700 rows of protenix2's
   // 128-channel MSA it passed 65504: one token's sums went inf, its pair row NaN, and every row's attention to it NaN in
-  // the next block (8S83, 5,000 rows). Unreachable while every trunk read 1024 rows; protenix's native draw reads up to
-  // all of them (msa-draw.js). So past 1024 rows the contraction is scaled down by the power of two that holds it at
-  // 1024 rows' magnitude, and its f32 projection back up - exact, and nothing at or under 1024 rows moves.
-  const int shift = (std::is_same_v<T, half> && S > 1024) ? (int)std::ceil(std::log2((double)S / 1024)) : 0;
+  // the next block (8S83, 5,000 rows). openbind0's last MSA block gets there at 1024 rows. So the contraction is
+  // scaled down by the power of two that holds it at 32 rows' magnitude, and its f32 projection back up.
+  const int shift = (std::is_same_v<T, half> && S > 32) ? (int)std::ceil(std::log2((double)S / 32)) : 0;
   const float down = std::ldexp(1.f, -shift), up = std::ldexp(1.f, shift);
   for (int i0 = qlo; i0 < qhi; i0 += Bi) {
     int bi = std::min(Bi, qhi - i0);
@@ -2630,8 +2631,11 @@ __global__ void contactBinsK(const int* classes, const int* table, int* out, int
 }
 inline const int* contactBinsDevice(int n, int bins) {
   // AF3's distogram breaks (shared/af3/trunk/distogram-bins.js binEdges), as float32, for `bins` bins
+  // (OpenDDE's run from 2.25 to 25.75 A: opendde/config/model_base.py)
+  const bool dde = M.flag("trunk.dialect.structuralTokens");
+  const double first = dde ? 2.25 : 2.3125, last = dde ? 25.75 : 21.6875;
   std::vector<float> breaks(bins - 1);
-  for (int i = 0; i < bins - 1; ++i) breaks[i] = (float)(2.3125 + (21.6875 - 2.3125) * i / (double)(bins - 2));
+  for (int i = 0; i < bins - 1; ++i) breaks[i] = (float)(first + (last - first) * i / (double)(bins - 2));
   double spacing = (double)breaks[bins - 2] - (double)breaks[bins - 3];
   auto top = [&](int bin) { return bin < bins - 1 ? (double)breaks[bin] : (double)breaks[bins - 2] + spacing; };
   int table[CONTACT_CLASSES * CONTACT_CLASSES];

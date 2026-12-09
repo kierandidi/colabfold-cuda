@@ -32,7 +32,7 @@ search). See the [top README](../README.md#what-you-need).
 |---|---|---:|---|
 | `af3` (default) | AlphaFold 3 | 350 MB | its weights need DeepMind's terms accepted (see [Weights and licence](#weights-and-licence)) |
 | `boltz2` | Boltz-2 | 487 MB | reads pocket and contact constraints; a contact may name a ligand atom |
-| `chai1` | Chai-1 | 312 MB | also downloads ESM2 3B (2.5 GB, about 5 GB on disk), whose embeddings it reads; reads pocket and contact constraints; its own sampler; no `--gpus` |
+| `chai1` | Chai-1 | 312 MB | also downloads ESM2 3B (2.5 GB, about 5 GB on disk), whose embeddings it reads; reads pocket and contact constraints; its own sampler; chai-lab's ipTM, which reads lower than AlphaFold 3's, most of all with an ion or only short chains; no `--gpus` |
 | `protenix2` | Protenix-2 | 292 MB | |
 | `intellifold2` | IntelliFold-2 | 800 MB | wider pair: fewer tokens fit on a card |
 | `rosettafold3` | RoseTTAFold3 | 352 MB | diffusion sampler only |
@@ -47,11 +47,12 @@ Every model other than Boltz-2 and Chai-1 refuses a job that carries pocket or c
 
 ### A job file
 
-`--job=<job.json>` reads an AlphaFold 3 job file in either dialect (AlphaFold Server's or the open one), with every
-field: glycans (a ligand chain of several components), covalent bonds (`bondedAtomPairs`), inline alignments
+`--job=<job.json>` reads an AlphaFold 3 job file in either dialect (AlphaFold Server's or the open one),
+including glycans (a ligand chain of several components), covalent bonds (`bondedAtomPairs`), inline alignments
 (`unpairedMsa`/`pairedMsa`) and templates, `userCCD`, and `modelSeeds` (every seed is folded). All fourteen of
 AlphaFold 3's own example jobs fold; they are in `fixtures/af3-jobs/`. A job that asks for a template search needs
-`--search-templates`.
+`--search-templates`. A job needs at least one polymer chain, and the fields that name another file (`unpairedMsaPath`,
+`pairedMsaPath`, `mmcifPath`, `userCCDPath`) are refused: give their contents inline, or an alignment with `--a3m`.
 
 **Pocket and contact constraints.** af3-any-model's `constraints` field, read by the two models trained on them,
 Boltz-2 and Chai-1. Examples are in `fixtures/constraints/`.
@@ -91,7 +92,7 @@ For the common cases, instead of a job file:
 | `--kinds=protein,dna,rna` | each chain's kind, in order (protein when absent) |
 | `--ligands=GOL,ATP` | ligands by CCD code, one copy each |
 | `--smiles='CCO\|c1ccccc1'` | ligands by SMILES, `\|`-separated; the conformer is built natively |
-| `--modify=SEP@3[@<chain>]` | modified residues or bases, `CODE@position` (1-based), comma-separated |
+| `--modify=SEP@3[@<chain>]` | modified residues or bases, `CODE@position` (1-based), comma-separated; the chain is a number from 0 |
 
 ### Alignments
 
@@ -99,11 +100,11 @@ The default is none (single sequence).
 
 | flag | |
 |---|---|
-| `--search` | fetch the protein chains' alignments (paired for a complex) from the ColabFold MMseqs2 server. **It sends your sequences to api.colabfold.com.** The alignment is saved as `<out>.a3m` for reuse with `--a3m=` |
+| `--search` | fetch the protein chains' alignments (paired for a complex) from the ColabFold MMseqs2 server. **It sends your sequences to api.colabfold.com.** The alignment is saved as `<out>.a3m` for reuse with `--a3m=`. A job's chain whose `unpairedMsa` is `""` gets no alignment, unless every protein chain's is |
 | `--msa-server=<url>` | another MMseqs2 server (your own) for `--search` and `--search-templates`, in place of https://api.colabfold.com |
 | `--a3m=<a.a3m>[,<b.a3m>]` | one alignment per protein chain |
 | `--paired-a3m=<...>` | a complex's paired rows |
-| `--max-msa=1024` | the rows a trunk pass reads, drawn afresh each pass; at most 1024 (AlphaFold 3's `num_msa`), a larger value is refused |
+| `--max-msa=1024` | the rows a trunk pass reads, drawn afresh each pass; the default and the limit are 1024 (AlphaFold 3's `num_msa`), 1280 for OpenDDE and 16384 for Boltz-2. Chai-1, Protenix-2 and Mol-1 can read their whole alignment unless this is below 1024 |
 
 ### Templates
 
@@ -111,7 +112,7 @@ Up to four slots.
 
 | flag | |
 |---|---|
-| `--template=<file>:<chain>[@<query chain>]` | a PDB or mmCIF chain aligned to a query chain (0-based, 0 when absent). `,` separates slots. `+` joins parts into one slot spanning several chains, interface included: `--template=fixtures/1brs-crystal.pdb:A@0+fixtures/1brs-crystal.pdb:D@1`. `&` packs each chain's own template into one slot as AlphaFold 3 does, the chains masked from each other: `--template=a.pdb:A@0&b.pdb:A@1` |
+| `--template=<file>:<chain>[@<query chain>]` | a PDB or mmCIF chain aligned to a query chain (0-based, 0 when absent). `,` separates slots. `+` joins parts into one slot spanning several chains, interface included: `--template=fixtures/1brs-crystal.pdb:A@0+fixtures/1brs-crystal.pdb:D@1`. `&` packs each chain's own template into one slot as AlphaFold 3 does, the chains masked from each other: `--template='a.pdb:A@0&b.pdb:A@1'` |
 | `--no-span-chains` | mask a `+`-joined slot's chains from each other, as `&` packs them |
 | `--search-templates` | each protein chain's best four hits from the same MMseqs2 search, fetched and aligned, every chain's k-th hit in slot k as AlphaFold 3 does. It sends the sequences to the server as `--search` does |
 | `--template-search-chains=0,1` | with `--search`: each listed chain's best hit, every chain's in one slot |
@@ -132,20 +133,20 @@ than fetched. Folds are byte-identical either way.
 | `--model=<model>` | `af3` | the checkpoint (see [Models](#models)) |
 | `--out=<path>` | `fold.pdb` | a `.cif` name writes mmCIF |
 | `--samples=N` | 1 | diffusion samples per seed, ranked by AlphaFold 3's ranking score |
-| `--seed=N`, `--seeds=a,b,c` | the job's `modelSeeds`, else 42 | every seed is folded; one trunk serves them all |
-| `--recycles=N` | 3 | trunk recycles (N+1 passes) |
+| `--seed=N`, `--seeds=a,b,c` | the job's `modelSeeds`, else 42 | every seed is folded, each with its own trunk where that depends on the seed (as with a deep alignment) |
+| `--recycles=N` | 3 | trunk recycles (N+1 passes; N for Chai-1) |
 | `--recycle-tolerance=<A>` | off | stop recycling once two consecutive passes move the predicted distances by less than this RMS |
 | `--steps=N` | 200 | diffusion steps |
 | `--update=`, `--schedule=`, `--no-churn` | `exponential`, `geometric` | the diffusion step and noise schedule. `--update=euler --schedule=karras` is AlphaFold 3's own sampler; `--no-churn` drops the noise injection. Chai-1's default is the exponential step on its own schedule |
 | `--af3-defaults` | | AlphaFold 3's own run settings where the command sets neither: 10 recycles, 5 samples |
 | `--msa-draw=slot\|pass` | `slot` | the alignment rows a trunk pass reads. `slot`: AlphaFold 3's fresh draw of 1,024 rows each pass (Chai-1: its first rows), then every chain whose part of a drawn row is all gaps takes that part from one of its own unused rows that has residues - paired rows stay whole. `pass`: AlphaFold 3's own draw, which leaves a chain with few homologs beside deep ones out of most passes (CASP17's 9oef/9oeg antigen: 13 rows beside 10-14k, antigen DockQ ~0.03 under every model's own draw, 0.5-0.7 slot-drawn). Protenix keeps its own draw either way |
 | `--defaults` | | the model's own package's run settings where the command sets none (`cpp/featurise/run_defaults.h`, each read from its source): AlphaFold 3 10 recycles (11 passes) / 5 samples, Boltz-2 3 (4 passes) / 1, Chai-1 3 passes / 5, Protenix-2 and OpenDDE 10 passes (`--recycles=9`) / 5, all 200 steps. Any other model is refused by name |
-| `--motif=<file>`, `--motif-until=<A>` | | motif inpainting: at each diffusion step the listed atoms are placed at their target coordinates, fitted rigidly so the motif keeps its shape and the fold chooses where it sits. Lines `<token> <atom> <x> <y> <z>` (a token 0-based, or `-<asym id>` for a whole chain), three at least. `--motif-until` stops it below that noise level |
+| `--motif=<file>`, `--motif-until=<A>` | | motif inpainting: at each diffusion step the listed atoms are placed at their target coordinates, fitted rigidly so the motif keeps its shape and the fold chooses where it sits. Lines `<token> <atom> <x> <y> <z>` (a token 0-based, or `-<asym id>` for a whole chain), three at least. An atomised residue is one token an atom: that includes a ligand-bonded one in OpenBind-0 and RF3, and an X in RF3. `--motif-until` stops it below that noise level |
 | `--frames=<dir>` | | write every intermediate result as it lands (see [Output](#output)) |
 | `--save-embeddings`, `--save-distogram` | | write what AlphaFold 3's flags of the same names write (see [Output](#output)) |
 | `--exact` | | float32 throughout; slower. The default fast path stores in f16/bf16 on the tensor cores and accumulates in float32 |
 | `--no-fp8` | | on a card with FP8 (compute capability 8.9 and up: L4, RTX, Blackwell; not Hopper, where the FP8 forms measured slower and are off), skip the FP8 matrix products, an approximation, and fold as an A100 does. Elsewhere it changes nothing |
-| `--gpus=N\|all` | 1 | one fold split across several GPUs. Not with `--serve`, `--frames`, `--save-*` or `--recycle-tolerance`, nor with `chai1` or `opendde` |
+| `--gpus=N\|all` | 1 | one fold split across several GPUs. Not with `--batch`, `--serve`, `--frames`, `--save-*` or `--recycle-tolerance`, nor with `chai1` or `opendde` |
 | `--memory=<GB>` | | hold the fold to this much device memory; the memory-saving paths for large inputs take over sooner |
 | `--weights-dir=<dir>` | `~/.cache/localfold` | where the weights are kept, and downloaded to when absent |
 | `--accept-model-terms=alphafold3` | | accept DeepMind's terms without the prompt |
@@ -189,15 +190,20 @@ For `--out=fold.pdb`:
 | `fold_sample<k>.pdb` + its two JSONs | each sample (`fold_seed<s>_sample<k>.pdb` with several seeds) |
 | `fold_ranking_scores.csv` | seed, sample, ranking score |
 | `fold.a3m` | the searched alignment (`--search`) |
-| `fold_single_embeddings.npy`, `fold_pair_embeddings.npy` | `--save-embeddings`: the trunk's last pass, tokens x single width and tokens x tokens x pair width (384 and 128 for AlphaFold 3) |
-| `fold_distogram.npy` | `--save-distogram`: tokens x tokens x bins, the head's probabilities |
+| `fold_single_embeddings.npy`, `fold_pair_embeddings.npy` | `--save-embeddings`: the trunk's last pass (the best sample's seed), tokens x single width and tokens x tokens x pair width (384 and 128 for AlphaFold 3) |
+| `fold_distogram.npy` | `--save-distogram`: tokens x tokens x bins, the head's probabilities (the best sample's seed) |
+
+Chains are named A, B, C, ... in the job's order, polymers before ligands, whatever ids the job gave them.
 
 The mmCIF is written as AlphaFold 3 writes it (entities, polymer sequences and chains declared, pLDDT in
 `B_iso_or_equiv`), so AlphaFold 3's own reader and gemmi both load it.
 
 Samples are ranked by AlphaFold 3's ranking score, `0.8 ipTM + 0.2 pTM + 0.5 fraction_disordered - 100 has_clash`
 (pTM alone for one chain); `has_clash` and `fraction_disordered` are exact against AlphaFold 3's own functions.
-Sample k of seed s draws exactly what a one-sample run seeded s + k 2^32 draws, so it can be reproduced alone.
+Protenix-2, Mol-1, OpenDDE and OpenDDE-v2 use Protenix's score and clash test instead: `0.8 ipTM + 0.2 pTM - 100 has_clash`,
+with ipTM 0 for one chain.
+Sample k of seed s draws exactly what a one-sample run seeded s + k 2^32 draws, so it can be reproduced alone. Give that
+seed with `--seed` if the first run used it, and with `--seeds` otherwise: only `--seed` also draws the reference conformers.
 
 **Watching a fold.** `--frames=<dir>` writes each intermediate result while the fold runs: `contacts-PP-of-NN.u8`
 after every trunk pass (an n x n byte map of contact probability x 255) and `frame-SSSS.pdb` for every diffusion

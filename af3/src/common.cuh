@@ -71,13 +71,18 @@ namespace lfio { inline LF_TLS FILE* log = nullptr; inline LF_TLS bool perThread
 // folds - still run and hold their locks, and it can hang there: a Mol-1 server on a GH200 printed "out of device memory"
 // for its second job and then neither exited nor answered for two hours, its client waiting on a .done nobody wrote.
 // lfExit flushes the job's log, writes the job's .done with the code (serveJobs sets lfdone::path for the job it runs),
-// and _exits - so a client sees a failed job at once, and served.py the process gone.
-namespace lfdone { inline LF_TLS std::string path; }
+// and _exits - so a client sees a failed job at once, and served.py the process gone. The job's log is also copied to the
+// process's own stderr (lfdone::console): cf-ef2 --batch's client is a thread of this process, and ends with it.
+namespace lfdone { inline LF_TLS std::string path, log; inline LF_TLS int console = -1; }
 [[noreturn]] inline void lfExit(int code) {
   fflush(stdout); fflush(stderr);
   if (!lfdone::path.empty()) {
     std::string tmp = lfdone::path + ".tmp";
     if (FILE* f = fopen(tmp.c_str(), "w")) { fprintf(f, "%d\n", code); fclose(f); rename(tmp.c_str(), lfdone::path.c_str()); }
+  }
+  if (lfdone::console >= 0) {
+    std::ifstream log(lfdone::log);
+    for (std::string line; std::getline(log, line);) dprintf(lfdone::console, "%s\n", line.c_str());
   }
   _exit(code);
 }
@@ -839,9 +844,10 @@ inline std::string findBlob(const std::string& dir) {
   return path;
 }
 // every tensor of a decompressed blob as a record of its one shard: name, BRec, shape
-inline std::vector<std::tuple<std::string, BRec, std::vector<double>>> blobRecords(const std::vector<std::string>& shards) {
+inline std::vector<std::tuple<std::string, BRec, std::vector<double>>> blobRecords(const std::vector<std::string>& shards, bool forWalk) {
   struct Rec { std::string dtype; std::vector<double> shape; size_t offset, bytes; int file; };
   std::map<std::string, Rec> recs;
+  int32_t convention = 0;
   for (size_t fi = 0; fi < shards.size(); ++fi) {
     FILE* f = fopen(shards[fi].c_str(), "rb");
     if (!f) { fprintf(stderr, "cannot read %s\n", shards[fi].c_str()); lfExit(1); }
@@ -857,12 +863,15 @@ inline std::vector<std::tuple<std::string, BRec, std::vector<double>>> blobRecor
       }
       at += 20 + h[0] + h[1] + h[2] + 4 * (size_t)h[3];
       recs[scope + "/" + name] = { dtype, std::vector<double>(shape.begin(), shape.end()), at, (size_t)(uint32_t)h[4], (int)fi };
+      if (scope == "__meta__" && name == "__convention__" && fread(&convention, 4, 1, f) != 1) convention = 0;
       at += (size_t)(uint32_t)h[4];
       fseek(f, (long)at, SEEK_SET);
     }
     fclose(f);
   }
   std::vector<std::tuple<std::string, BRec, std::vector<double>>> out;
+  // (named, with no data, for a weight walk: chai-1's reads this record's presence as convention 3 or later)
+  if (forWalk && convention >= 3) out.emplace_back("__meta__/__convention__", BRec{}, std::vector<double>{1});
   for (auto& [name, r] : recs) {
     if (!name.compare(0, 9, "__meta__/")) continue;
     if (name.size() > 9 && !name.compare(name.size() - 9, 9, "__q_scale")) continue;
@@ -1017,7 +1026,7 @@ struct Model {
       std::vector<std::string> shards = blobShards(blob);
       if (std::string npz = findNpz(dir); !npz.empty()) for (auto& f : npzShards(npz)) shards.push_back(f);
       for (auto& f : shards) { fileIndex[f] = (int)sg.files.size(); sg.files.push_back(f); }
-      entries = blobRecords(shards);
+      entries = blobRecords(shards, map);
     } else {
       for (auto& [name, r] : tensors->obj) { std::vector<double> shape; BRec b = record(name, r, "", &shape); entries.emplace_back(name, b, shape); }
     }
@@ -2170,7 +2179,9 @@ inline void serveJobs(const std::string& dir, const char* name,
     } else {
       int saved = dup(1), savedErr = dup(2), log = open((base + ".log").c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
       dup2(log, 1); dup2(log, 2); close(log);
+      lfdone::log = base + ".log"; lfdone::console = savedErr;
       code = fold(input, flags);
+      lfdone::console = -1;
       fflush(stdout); fflush(stderr); dup2(saved, 1); dup2(savedErr, 2); close(saved); close(savedErr);
       CK(lfDeviceSynchronize());
     }

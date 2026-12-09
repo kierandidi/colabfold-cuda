@@ -443,7 +443,7 @@ __global__ void sidechainAtomsK(const float* unnorm, const float* rig, float pos
                                 const float* seqMask, float* angles, float* pos14, float* pos37, int L) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= L) return;
-  int aa = min(max(aatypeIn[i], 0), 19);    // the reference clips X to the 20 standard types
+  int aa = min(max(aatypeIn[i], 0), 20);    // X: the tables' 21st row, which has no atoms
   float bb[12];
   for (int k = 0; k < 12; ++k) bb[k] = rig[i * 12 + k];
   for (int k = 9; k < 12; ++k) bb[k] *= positionScale;

@@ -652,7 +652,7 @@ inline void writeConfidences(const std::string& pdb, int T, const Confidence& co
     std::vector<double> mn((size_t)nc * nc, INFINITY);
     for (int i = 0; i < T; ++i) for (int j = 0; j < T; ++j) {
       double& m = mn[(size_t)chainOf[i] * nc + chainOf[j]];
-      m = std::min(m, (double)conf.pae[(size_t)i * T + j]);
+      if (frame[i]) m = std::min(m, (double)conf.pae[(size_t)i * T + j]);
     }
     fprintf(f, "\"chain_pair_pae_min\": [");
     for (int a = 0; a < nc; ++a) {

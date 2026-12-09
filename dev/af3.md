@@ -269,7 +269,7 @@ recycles, 1 sample). Warm, with them: 6MRR 0.73 s (trunk 197 ms, five samples' d
 261 tokens 2.69 s (1.20 + 1.20).
 `--fold` options (`--fold` itself is accepted and changes nothing: every run folds): `--steps=200 --recycles=3 --seed=42`, `--seeds=a,b,c`
 (every seed, as AF3 runs a job's modelSeeds - a job's list is used when no seed is given; one trunk
-serves them all, its features not depending on the seed, and every (seed, sample) goes through the
+serves them all unless it depends on the seed, as with a deep alignment, and every (seed, sample) goes through the
 denoiser in one batch of up to ten: three seeds of two samples 1.69 -> 1.02 s of diffusion on
 barnase-barstar; the files are `<out>_seed<s>_sample<k>.pdb`, the scores AF3's
 `<out>_ranking_scores.csv`), `--samples=N`
@@ -2063,7 +2063,7 @@ Up to four slots.
 - `--template=<file>:<chain>[@<query chain>]` - a PDB or mmCIF chain aligned to a query chain (0-based, 0 when
   absent). `,` separates slots. `+` joins parts into one slot spanning several chains - one structure placing them,
   its interface included: `--template=1brs.pdb:A@0+1brs.pdb:D@1`. `&` packs each chain's own template into one slot
-  as AlphaFold 3 does, the chains masked from each other: `--template=a.pdb:A@0&b.pdb:A@1`.
+  as AlphaFold 3 does, the chains masked from each other: `--template='a.pdb:A@0&b.pdb:A@1'`.
 - `--no-span-chains` - a `+`-joined slot's chains masked from each other, as `&` packs them.
 - `--search-templates` - each protein chain's best four hits from the same MMseqs2 search, fetched and aligned, every
   chain's k-th in slot k as AlphaFold 3 does. It sends the sequences to the server as `--search` does.
@@ -2078,7 +2078,7 @@ From the README's Fold options, Precision, GPUs and memory, Diagnostics:
 |---|---|---|
 | `--out=<path>` | `fold.pdb` | `.cif` writes mmCIF |
 | `--samples=N` | 1 | diffusion samples a seed, ranked by AlphaFold 3's ranking score |
-| `--seed=N`, `--seeds=a,b,c` | the job's `modelSeeds`, else 42 | every seed is folded; one trunk serves them all |
+| `--seed=N`, `--seeds=a,b,c` | the job's `modelSeeds`, else 42 | every seed is folded, each with its own trunk where that depends on the seed (as with a deep alignment) |
 | `--recycles=N` | 3 | trunk recycles (N+1 passes) |
 | `--recycle-tolerance=<A>` | off | stop recycling once two consecutive passes move the predicted distances by less than this RMS |
 | `--steps=N` | 200 | diffusion steps |
