@@ -3,6 +3,7 @@
     import omm_openmm
     omm_openmm.load()                                   # the plugin (omm/openmm/lib), once a process
     i, nb = next((i, f) for i, f in enumerate(system.getForces()) if isinstance(f, openmm.NonbondedForce))
+    # to change nb later, first: nb = openmm.XmlSerializer.clone(nb) - removeForce frees the System's
     system.addForce(omm_openmm.NonbondedForce(nb)); system.removeForce(i)
 
 The NonbondedForce (PME or Ewald, a rectangular box; its switching function, global parameters and offsets, Ewald error
@@ -10,11 +11,12 @@ tolerance down to 1e-4 taken as OpenMM takes them) is replaced by omm's ESP elec
 exceptions; omm_openmm.updateParametersInContext(nonbondedForce, context) after changing that NonbondedForce. Integrators, constraints, barostats and the other forces are OpenMM's own. skin, skin_h (nm) and
 overflow (atoms) tune omm's pair list; left out, they are chosen from the system's size.
 """
-import os, re
+import itertools, os, re
 import openmm
 
 LIB = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'lib')
 _loaded = False
+_sources = itertools.count(1)
 
 def load():
     global _loaded
@@ -32,7 +34,8 @@ def NonbondedForce(force, skin=None, skin_h=None, overflow=None, window_points=N
     - an expert's setting: left out, they are chosen from the Ewald error tolerance"""
     load()
     if not isinstance(force, openmm.NonbondedForce): raise ValueError('not a NonbondedForce')
-    xml = (f'<?xml version="1.0" ?>\n<Force type="OmmNonbondedForce" version="1" ommFrom="{int(force.this)}"'
+    if not hasattr(force, '_omm_source'): force._omm_source = next(_sources)   # (for updateParametersInContext)
+    xml = (f'<?xml version="1.0" ?>\n<Force type="OmmNonbondedForce" version="1" ommFrom="{int(force.this)}" ommSource="{force._omm_source}"'
            f' ommSkin="{-1 if skin is None else skin}" ommSkinH="{-1 if skin_h is None else skin_h}"'
            f' ommOverflow="{-1 if overflow is None else int(overflow)}"'
            f' ommP="{-1 if window_points is None else int(window_points)}" ommC="{-1 if split is None else split}" ommC1="{-1 if window_shape is None else window_shape}"/>')
@@ -47,7 +50,7 @@ def updateParametersInContext(force, context):
     load()
     lib = ctypes.CDLL(os.path.join(LIB, 'libOmmPlugin.so'))
     err = ctypes.create_string_buffer(1024)
-    if lib.ommUpdateParametersInContext(ctypes.c_void_p(int(force.this)), ctypes.c_void_p(int(context.this)), err, len(err)):
+    if lib.ommUpdateParametersInContext(ctypes.c_void_p(int(force.this)), ctypes.c_void_p(int(context.this)), err, len(err), getattr(force, '_omm_source', 0)):
         raise openmm.OpenMMException(err.value.decode())
 
 def barostat_state(context):

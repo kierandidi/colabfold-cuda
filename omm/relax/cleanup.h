@@ -87,10 +87,7 @@ inline Structure cleanProtein(Structure s, unsigned seed, CleanInfo& info) {
     // disulfides
     std::vector<int> sg; for (size_t i = 0; i < flat.size(); i++) { const Ref& f = flat[i]; if (s.chains[f.c][f.r].name == "CYS" && s.chains[f.c][f.r].atoms[f.a].name == "SG") sg.push_back(i); }
     std::vector<char> inSS(flat.size(), 0);
-    for (size_t a = 0; a < sg.size(); a++) for (size_t b = a + 1; b < sg.size(); b++) {
-        double d2 = 0; for (int m = 0; m < 3; m++) d2 += std::pow(X(sg[a])[m] - X(sg[b])[m], 2);
-        if (d2 < 0.3 * 0.3 && !inSS[sg[a]] && !inSS[sg[b]]) { inSS[sg[a]] = inSS[sg[b]] = 1; bonded[sg[a]].push_back(sg[b]); bonded[sg[b]].push_back(sg[a]); info.disulfides++; }
-    }
+    for (auto [a, b] : disulfidePairs(sg.size(), [&](int k) { return X(sg[k]); })) { inSS[sg[a]] = inSS[sg[b]] = 1; bonded[sg[a]].push_back(sg[b]); bonded[sg[b]].push_back(sg[a]); info.disulfides++; }
     // the OXTs moved as PDBFixer's addMissingAtoms moves them: its soft force field (bonded terms from soft.xml, and
     // C / ((r / 0.2)^4 + 1), C = 1, between an OXT and every atom not within two bonds), everything else fixed, by
     // L-BFGS at OpenMM's default tolerance (10) and no iteration limit - on every coordinate, as OpenMM's does

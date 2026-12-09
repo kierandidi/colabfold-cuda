@@ -3,7 +3,8 @@
 // relax runs it), over 32 x 32 tiles (rxTiles), in float relative to each 32-atom block's origin, accumulated in
 // double; a pair the exceptions replace is skipped by a mask over the 128 atoms after the lower one (the exceptions of
 // a protein's atoms in residue order lie within ~35 of each other; one further - a disulfide's - is taken out again
-// by rxPairs in double, leaving the float pair's rounding: ~1e-3 kJ/mol, ~1 kJ/mol/nm on the two sulfurs). The exceptions, bonded terms, restraints and the minimizer's constraint springs: one kernel, a thread a
+// by rxPairs in double, leaving the float pair's rounding; those within its C-S-S-C are skipped).
+// The exceptions, bonded terms, restraints and the minimizer's constraint springs: one kernel, a thread a
 // term, in double (rxTerms), on a branch of the evaluation's graph beside the pairs.
 #pragma once
 #include "relax.h"
@@ -119,6 +120,7 @@ struct AmberPair {
     __device__ J j(int a) const { return qse[a]; }
     template <bool NEAR> __device__ bool pair(const I& a, const J& b, int i, int j, float r2, float& e, float& g) const {
         const int d = j - i;
+        if (a.p.w != 0 && a.p.w == b.w) return false;   // (within a disulfide's C-S-S-C: GpuSystem::setup)
         if (NEAR && d <= EXW) { const unsigned long long w = d <= 64 ? a.m.x : a.m.y; if ((w >> ((d - 1) & 63)) & 1ull) return false; }
         float ir; asm("rsqrt.approx.ftz.f32 %0, %1;" : "=f"(ir) : "f"(r2));   // (r2 is never denormal: no fix-up)
         const float ir2 = ir * ir, sg = a.p.y + b.y, ep4 = a.p.z * b.z, s2 = sg * sg * ir2, s6 = s2 * s2 * s2;
@@ -283,10 +285,14 @@ struct GpuSystem : GpuEval {
         init(S.n);
         std::vector<float4> hqse(n); for (int i = 0; i < n; i++) hqse[i] = make_float4((float)(S.q[i] * std::sqrt(138.935456)), (float)(0.5 * S.sig[i]), (float)std::sqrt(4 * S.eps[i]), 0.f);
         std::vector<ulonglong2> hm(n, make_ulonglong2(0, 0)); std::vector<DPair> hp;
+        // (the pairs among a disulfide's C-S-S-C, all exceptions, are skipped by a tag the four share: a prediction can put
+        // them under 1 A apart, where the float pair's rounding, left when it is taken out in double, stops the line search)
+        for (const Angle& a : S.angles) for (int end : {a.i, a.l})
+            if (S.element[a.j] == "S" && S.element[end] == "S") hqse[a.i].w = hqse[a.j].w = hqse[a.l].w = 1.f + std::min(a.j, end);
         for (const Exception& e : S.exceptions) {
             const int lo = std::min(e.i, e.j), d = std::abs(e.i - e.j);
             if (d <= EXW) { if (d <= 64) hm[lo].x |= 1ull << (d - 1); else hm[lo].y |= 1ull << (d - 65); }
-            else hp.push_back({e.i, e.j, S.q[e.i] * S.q[e.j], 0.5 * (S.sig[e.i] + S.sig[e.j]), std::sqrt(S.eps[e.i] * S.eps[e.j]), -1.0});   // (out of the all-pairs sum)
+            else if (hqse[e.i].w == 0 || hqse[e.i].w != hqse[e.j].w) hp.push_back({e.i, e.j, S.q[e.i] * S.q[e.j], 0.5 * (S.sig[e.i] + S.sig[e.j]), std::sqrt(S.eps[e.i] * S.eps[e.j]), -1.0});   // (out of the all-pairs sum)
             if (e.qq != 0 || e.eps != 0) hp.push_back({e.i, e.j, e.qq, e.sig, e.eps, 1.0});
         }
         std::vector<DSpring> hsp; for (int i = 0; i < n; i++) if (restrain[i]) { DSpring s{i, -1, 0, kRestraint, {x0[3 * i], x0[3 * i + 1], x0[3 * i + 2]}}; hsp.push_back(s); }

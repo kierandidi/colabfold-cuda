@@ -10,6 +10,7 @@
 #include "openmm/Kernel.h"
 #include "openmm/LangevinMiddleIntegrator.h"
 #include "openmm/OpenMMException.h"
+#include <iostream>
 #include <memory>
 #include <string>
 
@@ -45,6 +46,7 @@ public:
     // nhChain > 0: OpenMM's NoseHooverIntegrator's scheme in place of the Langevin thermostat - the same leapfrog-middle
     // step with the chain's velocity scaling where the friction and noise are (temperature: the bath's; friction unused)
     int nhChain = 0, nhMTS = 3, nhYS = 7; double nhFrequency = 1.0;
+    mutable long long noiseUsed = 0;   // (how far the noise's counter has run: only a checkpoint or a new context takes it back)
     // what changed in the context since the last step() (set by OpenMM through stateChanged, read by the kernel)
     mutable bool positionsChanged = false, parametersChanged = false, systemChanged = false;   // (systemChanged: a force's updateParametersInContext)
     void stateChanged(OpenMM::State::DataType changed) override {
@@ -58,6 +60,8 @@ protected:
     std::vector<std::string> getKernelNames() override;
     double computeKineticEnergy() override;
     bool kineticEnergyRequiresForce() const override { return false; }
+    void createCheckpoint(std::ostream& s) const override { s.write((const char*)&noiseUsed, sizeof noiseUsed); }
+    void loadCheckpoint(std::istream& s) override { noiseUsed = 0; s.read((char*)&noiseUsed, sizeof noiseUsed); }
 private:
     OpenMM::Kernel kernel;
     std::unique_ptr<OpenMM::LangevinMiddleIntegrator> openmmInteg;   // (set: OpenMM's kernel steps this context)
