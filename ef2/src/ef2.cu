@@ -143,7 +143,7 @@ static int foldInput(const Opts& o, bool warm) {
   bool towerLent = false;
   size_t towerBytes = 0;
   for (auto& sg : M.segs) towerBytes += sg.residentBytes;
-  if (mg::WORLD == 1 && !warm && !check && !SHORT_PAIR_ROOM && towerBytes && FAST && e.pair == 256 && ccOf() == 90) {
+  if (mg::WORLD == 1 && !warm && !check && !SHORT_PAIR_ROOM && towerBytes && FAST && e.pair == 256 && hopperKernels()) {
     // (a tower the last fold parked comes back before the language model: the room as it will be with it on the card,
     //  so a served job judges its paths as the same fold run alone does)
     size_t own = shortPairRoomHere();
@@ -163,7 +163,7 @@ static int foldInput(const Opts& o, bool warm) {
   // (where the fast bf16 trunk does not fit - ef2Pair16, Hopper's 6x rule - and the fold is short of room. On a GH200's
   //  96 GB H100, ESMFold2.1-Fast: 5,000 tokens 139 -> 64 s, and 9,000 fold where 5,500 ran out; the 1TIM dimer through it
   //  in a test build 1.361 / 1.445 A against 1.361 / 1.446)
-  const bool splitOne = mg::WORLD == 1 && parcae && !check && !warm && shortPair((size_t)T * T, e.pair) && !ef2Pair16(T, e.pair);
+  const bool splitOne = mg::WORLD == 1 && FAST && parcae && !check && !warm && shortPair((size_t)T * T, e.pair) && !ef2Pair16(T, e.pair);
 #endif
   const bool split = mg::WORLD > 1 || splitOne;
   EF2_SPLIT = split;
@@ -173,6 +173,10 @@ static int foldInput(const Opts& o, bool warm) {
     // short-of-room choices (af3's, common.cuh); the sampler's steps uncaptured (a fence cannot be in a graph: sampler.cuh)
     if (check || (hasMsaEncoder() && !parcae)) {
       fprintf(stderr, "several GPUs fold ESMFold2's released and single-sequence models (not an oracle check) yet\n");
+      return 1;
+    }
+    if (mg::WORLD > (T + 15) / 16) {      // (a rank with no rows would take the one-GPU denoiser: EF2_QROWS 0)
+      fprintf(stderr, "%d tokens fold on at most %d GPUs (a GPU takes rows 16 at a time)\n", T, (T + 15) / 16);
       return 1;
     }
     SHORT_PAIR_ROOM = std::max<size_t>(1, mg::minOverRanks(shortPairRoomHere()));
@@ -622,7 +626,9 @@ static int foldMain(int argc, char** argv) {
   if (FAST) {
     SHARED_FAMILIES = { "ftr.", "ftri.", "cf.", "tri.", "trib.", "tr.", "dtr.", "msa.", "dc.", "dn.", "dg.", "zi.",
                         "embed.", "atom.", "tb." };
-    SHARED_NESTED = { { "dc.", "dtr." } };
+    // (and the denoiser's dn.q and dn.a around its atom and token blocks, the inputs embedder's embed.x around its atom
+    // blocks: only a very large input makes them big enough to be shared)
+    SHARED_NESTED = { { "dc.", "dtr." }, { "dn.", "atom." }, { "dn.", "tb." }, { "embed.", "atom." } };
   }
   // --fast: the f16 mirrors made now (the ESM-C tower's, the folding bundle's), and the tower's matrices'
   // f32 copy dropped from the device - 2.2 GB, read only through the mirror on this path

@@ -36,7 +36,9 @@ G80_DEVI void cp_commit() {}
 template <int N> G80_DEVI void cp_wait() {}
 #endif
 G80_DEVI void ldsm4(uint32_t (&r)[4], uint32_t a) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(a));
+#endif
 }
 G80_DEVI void mma(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -186,7 +188,7 @@ __global__ void foldK(const half* __restrict__ W1, const float* __restrict__ gam
 // 64-column hidden halves whole
 inline bool use(int C, int I) {
   static const int cc = ccMajor();
-  return cc >= 8 && cc != 9 && C % 64 == 0 && I % 64 == 0;
+  return bf16Kernels() && cc != 9 && C % 64 == 0 && I % 64 == 0;
 }
 
 struct Folded { __nv_bfloat16* w; float* cs; float* bs; };

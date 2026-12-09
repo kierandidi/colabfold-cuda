@@ -537,6 +537,34 @@ inline bool foldFits(int n, int C, bool stays16 = false, bool quiet = false) {
           "~%d tokens\n", n, need / 1e9, f / 1e9, most);
   return false;
 }
+// Chai-1, Protenix-2 and Mol-1 read their whole alignment (makeTrunk), where foldFits counts 1,024 rows and shortPair
+// none: Mol-1's 16,384 rows at 762 tokens hold 9.7 GB to the fold's end, nine times its f32 pair. Beside the rows and the
+// outer product's two operands, the ordinary paths need this many times the f32 pair - more for Mol-1, whose
+// width has no fused triangle (measured on an H100)
+constexpr double DEEP_MSA_TIMES = 6, MOL1_DEEP_MSA_TIMES = 11;
+inline LF_TLS size_t DEEP_MSA_FLOOR = 0;     // (what the MSA's whole forms, asked for first, leave for that: msaBlock)
+inline bool deepMsaFits(int n, int C, bool fast) {
+  DEEP_MSA_FLOOR = 0;
+  const bool chai = M.flag("trunk.dialect.chaiMsaFeatures");
+  const int rows = (int)M.meta("batch.sequences");
+  if (!(chai || M.flag("trunk.dialect.msaNativeSample")) || M.meta("batch.numMsa", 0) < 1024 || rows <= 1024) return true;
+  const double pair = (double)n * n * C * 4, msa = (double)rows * n * (M.meta("trunk.embedder.msaChannels") + 3) * 4;
+  const double operands = 2.0 * rows * n * M.meta("trunk.msaBlocks.0.outerProductMean.outerChannels") * (fast && !chai ? 2 : 4);
+  size_t f, t; deviceMemInfo(&f, &t);
+  for (auto& [name, slot] : SCRATCH) f += slot.second;
+  // (refused only on what every path must still allocate: a drawn count's operands may be small, so are a short input's
+  // chunks, and a server already holds the weight caches)
+  const double need = msa + (chai ? operands : 0) + pair + std::min<double>(4 * pair, spareKept(t, 20));
+  if (need > f) {
+    fprintf(stderr, "%d tokens with %d MSA rows do not fit this card: the fold needs over %.1f GB of it and %.1f GB is free - "
+            "give it a shallower alignment, or a --max-msa below 1024\n", n, rows, need / 1e9, f / 1e9);
+    return false;
+  }
+  const double left = shortPairRoomHere() - msa - operands - (chai ? msa / 2 : 0);     // (chai-1's msaatt.ln is always whole)
+  const double ordinary = (M.flag("trunk.dialect.pairMixer") ? MOL1_DEEP_MSA_TIMES : DEEP_MSA_TIMES) * pair;
+  if (left >= ordinary) DEEP_MSA_FLOOR = (size_t)(operands + ordinary) + FOLD_CACHE_BYTES;
+  return true;
+}
 // ---------------------------------------------------------------- the fold's pair in bf16
 // Whether every stack this trunk runs can hold its pair in bf16: the pairformer's and the MSA stack's updates
 // all have bf16 forms (pairBf16Ok), and nothing takes Chai-1's parallel block or a big-input path.
@@ -1912,7 +1940,8 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
   // under chai-1's parallel transition, which reads the normalised MSA whole
   const size_t ldwPlan = std::is_same_v<T, float> ? (size_t)n : (size_t)(n + 7) / 8 * 8;
   const size_t wholeBytes = (size_t)t.Smax * ((size_t)4 * n + ldwPlan) * Wd * sizeof(T);
-  const bool blocked = shortPair(pairs, C) || !roomFor(wholeBytes, {"msaatt.vg"});
+  // (held to the trunk's end, so the weight caches that the later blocks make must fit beside it)
+  const bool blocked = shortPair(pairs, C) || !roomFor(wholeBytes + FOLD_CACHE_BYTES, {"msaatt.vg"});
   const bool lnBlocked = blocked && !lnGiven && parallelTransition.empty()
                          && !roomFor((size_t)t.Smax * n * Cm * sizeof(T), {"msaatt.ln"});
   T* ln = lnGiven;
@@ -1998,9 +2027,12 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
 template <class T>
 void msaBlock(Trunk& t, int k) {
   std::string B = "trunk.msaBlocks." + std::to_string(k);
+  const size_t pairRoom = shortPair((size_t)t.n * t.n, t.C) ? 0 : DEEP_MSA_FLOOR;
+  LEVER_FLOOR += pairRoom;     // (until the pair's updates)
   if (M.flag("trunk.dialect.groupedOuterProduct")) {
     // chai-1 (modules.py): z += grouped OPM(m); m += attention(m, z) + transition(m), both off the same m; then the pair track in two
     // parallel stages - z += triOut(z) + triIn(z) + transition(z), then z += attnStart(z) + attnEnd(z)
+    if (shortPair((size_t)t.n * t.n, t.C)) releaseScratch({ "tri.", "grid.", "tr." });     // (the last block's: its levers took this room)
     groupedOuterProduct(t, B + ".outerProductMean"); stage("msa.opm");
     // (short of room, each module's scratch given back once it is done, as the other stacks' are: held, the grouped
     // outer product's five 0.42 GB rows sat beside the pair updates' and chai-1 ran out in its triangle at 1,600 tokens
@@ -2009,6 +2041,7 @@ void msaBlock(Trunk& t, int k) {
     if (shortHere) releaseScratch({ "gopm." });
     msaAttention<T>(t, B + ".msaAttention1", B + ".msaTransition"); stage("msa.attention+transition");
     if (shortHere) releaseScratch({ "msaatt." });
+    LEVER_FLOOR -= pairRoom;
     PAIR16 = t.p16;
     parallelPairUpdates<T>(t.pair, t.pairMask, t.n, t.C, B, t.swap, t.divide, 4,
                            { PairUpdate::TriOut, PairUpdate::TriIn, PairUpdate::Transition });
@@ -2034,6 +2067,7 @@ void msaBlock(Trunk& t, int k) {
   transition<T>(t.msa, (size_t)t.S * t.n, t.Cm, 4, B + ".msaTransition", nullptr,
                 t.Smax > 1024 ? NEVER_WHOLE : (size_t)t.Smax * t.n); stage("msa.transition");   // (deep: chunks, msaAttention)
   if (updateFirst) { outerProductMean<T>(t, B + ".outerProductMean"); stage("msa.opm"); }
+  LEVER_FLOOR -= pairRoom;
   PAIR16 = t.p16;
   // (a sharded rank short of room: the MSA side's scratch given back before the pair's updates - held into the triangle
   // it was 3.7 GB of a simulated rank of 4's out-of-memory at 12,350 tokens; the pool keeps its pages for them)

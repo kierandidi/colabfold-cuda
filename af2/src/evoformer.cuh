@@ -672,7 +672,7 @@ inline void msaColumnAttention(Trunk& t, const std::string& S, int blk, float* m
       half* qkvg = scratch<half>("fatt.qkvg", (rows + 128) * 4 * Wp);
       f8m::gemm(xn8, f8m::weight(A + "#" + std::to_string(blk) + "/qkvg", w.qkvg, C, 4 * Wp), qkvg, CUDA_R_16F, rows, C, 4 * Wp, w.qkvgBias, false, 0.f, 1.f / f8m::XN_SCALE);
       if (!t.msaOnes) {
-        float* m = scratch<float>(AF2_TIGHT ? "col.mask" : "mask.colMsa", rows);
+        float* m = scratch<float>(AF2_TIGHT ? "fcol.mask" : "mask.colMsa", rows);
         if (AF2_TIGHT || blk == 0) swap01(msaMask, m, rowsN, L, 1);
         const half* zbias = zeroBias(w.H, rowsN, stride);
         half* oh = scratch<half>("fatt.o", rows * Wp);
@@ -731,7 +731,7 @@ inline void msaColumnAttention(Trunk& t, const std::string& S, int blk, float* m
     half* qkvg = scratch<half>("fatt.qkvg", (rows + 128) * 4 * Wp);
     ltGemm(xn, w.qkvg, qkvg, true, rows, C, 4 * Wp, w.qkvgBias, false, 0.f);
     if (!t.msaOnes) {
-      float* m = scratch<float>(AF2_TIGHT ? "col.mask" : "mask.colMsa", rows);
+      float* m = scratch<float>(AF2_TIGHT ? "fcol.mask" : "mask.colMsa", rows);
       if (AF2_TIGHT || blk == 0) swap01(msaMask, m, rowsN, L, 1);
       const half* zbias = zeroBias(w.H, rowsN, stride);
       half* oh = scratch<half>("fatt.o", rows * Wp);
@@ -765,7 +765,7 @@ inline void msaColumnAttention(Trunk& t, const std::string& S, int blk, float* m
   if (FAST) {
     const float* mt = nullptr;
     if (!t.msaOnes) {
-      float* m = scratch<float>(AF2_TIGHT ? "col.mask" : "mask.colMsa", rows);
+      float* m = scratch<float>(AF2_TIGHT ? "fcol.mask" : "mask.colMsa", rows);
       if (AF2_TIGHT || blk == 0) swap01(msaMask, m, rowsN, L, 1);
       mt = m;
     }
@@ -797,13 +797,13 @@ inline void msaColumnGlobalAttention(Trunk& t, const std::string& S, int blk, fl
   layerNorm(tr, xn, rows, C, A + "/query_norm", blk);
   float* avg = scratch<float>("gcol.avg", (size_t)L * Wd);
   size_t smem = (size_t)(C + Wd + H * rowsN + 2 * rowsN * D) * 4;
-  if (fitsSmem(smem) || H != 8 || D != 8) {
+  if ((fitsSmem(smem) && smem <= 160 * 1024) || H != 8 || D != 8) {
     static LF_TLS bool attr = false;
     if (!attr) { smemAttr((globalAttentionK), std::min<size_t>(160 * 1024, smemLimit())); attr = true; }
     if (!fitsSmem(smem) || smem > 160 * 1024) { fprintf(stderr, "global attention: %d sequences do not fit one block\n", rowsN); lfExit(1); }
     globalAttentionK<<<L, 256, smem, STREAM>>>(xn, mt, P(A + "/attention/query_w", blk), P(A + "/attention/key_w", blk),
                                                P(A + "/attention/value_w", blk), avg, rowsN, C, H, D);
-  } else {     // a device with less shared memory (a T4): the streamed form
+  } else {     // more rows than one block holds: the streamed form
     globalAttentionStreamK<8, 8><<<L, 256, (size_t)(C + Wd + 8 * H * (D + 2)) * 4, STREAM>>>(
       xn, mt, P(A + "/attention/query_w", blk), P(A + "/attention/key_w", blk), P(A + "/attention/value_w", blk), avg, rowsN, C);
   }
@@ -1260,7 +1260,7 @@ inline void outerProductMean(Trunk& t, const std::string& S, int blk, const floa
     float* norm = nullptr;
     if (!ones) {
       if (AF2_TIGHT) {
-        norm = scratch<float>("opm.norm", (size_t)L * L);
+        norm = scratch<float>("fopm.norm", (size_t)L * L);     // (its operands' family, so never in one of their slots)
         CB(cublasSgemm(H, CUBLAS_OP_N, CUBLAS_OP_T, L, L, rowsN, &one, msaMask, L, msaMask, L, &zero, norm, L));
       } else {
         norm = scratch<float>(isMsa ? "mask.normMsa" : "mask.normExtra", (size_t)L * L);

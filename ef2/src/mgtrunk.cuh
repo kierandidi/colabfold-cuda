@@ -29,12 +29,13 @@ inline void* shareHost(size_t bytes) {
 inline std::string ef2WeightName(const std::string& pre, const char* leaf) { return "f/" + pre + "/" + leaf; }
 
 // a run of trunk blocks (two triangles and a transition each) on a sharded pair: S's rows, `held` of them on this rank
+// (bf16 operands on every card, here and below: the FP8 form has neither the incoming direction nor the rounds)
 inline void shardedBlocksEf2(mg::Shared& S, size_t held, int T, int C, const std::string& prefix, int from, int to) {
   PAIR16 = true;
   for (int b = from; b < to; ++b) {
     const std::string B = prefix + "/" + std::to_string(b) + "/";
-    sh::triangleSharded<half>(S, nullptr, T, C, B + "triangleMultiplicationOutgoing", false, false);
-    sh::triangleSharded<half>(S, nullptr, T, C, B + "triangleMultiplicationIncoming", false, true);
+    sh::triangleOn<__nv_bfloat16>(S, nullptr, T, C, B + "triangleMultiplicationOutgoing", false, false);
+    sh::triangleOn<__nv_bfloat16>(S, nullptr, T, C, B + "triangleMultiplicationIncoming", false, true);
     if (held) transition256(reinterpret_cast<float*>(S.local), held, C, B + "pairTransition/");
     mg::fence();                                     // (the next block's triangle reads every rank's rows)
   }
@@ -340,8 +341,8 @@ inline float* shardedTrunkEf2(int T, int C, int loops, uint64_t seed = 0) {
     PAIR16 = true;
     for (int b = 0; b < blocksN; ++b) {
       const std::string B = "blocks/" + std::to_string(b) + "/";
-      sh::triangleSharded<half>(zS, mask, T, C, B + "triangleMultiplicationOutgoing", false, false);
-      sh::triangleSharded<half>(zS, mask, T, C, B + "triangleMultiplicationIncoming", false, true);
+      sh::triangleOn<__nv_bfloat16>(zS, mask, T, C, B + "triangleMultiplicationOutgoing", false, false);
+      sh::triangleOn<__nv_bfloat16>(zS, mask, T, C, B + "triangleMultiplicationIncoming", false, true);
       if (held) transition256(reinterpret_cast<float*>(zl), held, C, B + "pairTransition/");
       mg::fence();                                   // (the next block's triangle reads every rank's rows)
     }
@@ -491,8 +492,8 @@ inline Confidence confidenceHeadSharded(int T, int A, const float* sInputs, int 
   for (int b = 0; M.has("f/confidence/blocks/" + std::to_string(b) + "/pairTransition/transition1"); ++b) {
     const std::string B = "confidence/blocks/" + std::to_string(b) + "/";
     mg::fence();                                       // (every rank's rows of the head's pair written)
-    sh::triangleSharded<half>(*EF2_ZS, mask, T, C, B + "triangleMultiplicationOutgoing", false, false);
-    sh::triangleSharded<half>(*EF2_ZS, mask, T, C, B + "triangleMultiplicationIncoming", false, true);
+    sh::triangleOn<__nv_bfloat16>(*EF2_ZS, mask, T, C, B + "triangleMultiplicationOutgoing", false, false);
+    sh::triangleOn<__nv_bfloat16>(*EF2_ZS, mask, T, C, B + "triangleMultiplicationIncoming", false, true);
     if (held) transition256(reinterpret_cast<float*>(zl), held, C, B + "pairTransition/");
   }
   PAIR16 = false;

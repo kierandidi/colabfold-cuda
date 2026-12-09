@@ -667,10 +667,10 @@ addHalfToBf16K(__nv_bfloat16* pair, const half* h, size_t n8) {
   }
   reinterpret_cast<uint4*>(pair)[i] = p;
 }
-inline void rowOut16(const half* gathered, float* pair, size_t rows, int Wd, int C, const std::string& w) {
+inline void rowOut16(const half* gathered, float* pair, size_t rows, int Wd, int C, const std::string& w, const char* via) {
   // (in chunks: a whole pass's product would be a pair-sized f16 tensor, the bytes the bf16 pair saves)
   size_t per = std::max<size_t>(1, std::min(rows, CHUNK / C));
-  half* o = scratch<half>("grid.out16", per * C);
+  half* o = scratch<half>(via, per * C);
   for (size_t r0 = 0; r0 < rows; r0 += per) {
     size_t r = std::min(per, rows - r0);
     linear<half, half>(gathered + r0 * Wd, o, r, Wd, C, w);
@@ -685,9 +685,10 @@ inline void lnPairRows(const float* pair, size_t r0, TO* out, size_t rows, int C
     reinterpret_cast<const PT*>(pair) + r0 * C, out, rows, C, W(scale), W(offset)));
 }
 // pair rows [r0, r0 + rows) += X W: the GEMM's own beta into an f32 pair, an f16 product and an add into a bf16 one
+// (via: that product's scratch, of X's OWN family - another family's may share X's slot)
 template <class T>
-inline void linearIntoPairRows(const T* X, float* pair, size_t r0, size_t rows, int in, int C, const std::string& w) {
-  if constexpr (std::is_same_v<T, half>) if (PAIR16) { rowOut16(X, pairRow(pair, r0, C), rows, in, C, w); return; }
+inline void linearIntoPairRows(const T* X, float* pair, size_t r0, size_t rows, int in, int C, const std::string& w, const char* via = "grid.out16") {
+  if constexpr (std::is_same_v<T, half>) if (PAIR16) { rowOut16(X, pairRow(pair, r0, C), rows, in, C, w, via); return; }
   needF32Pair("a precise-path product into the pair");
   linear<T, float>(X, pair + r0 * C, rows, in, C, w, false, 1.f);
 }
@@ -1458,7 +1459,7 @@ void transition(float* x, size_t rows, int C, int factor, const std::string& pre
     if (!xnGiven) lnPairRows<T>(x, r0, xn, r, C, pre + ".inputLayerNormScale", pre + ".inputLayerNormOffset");
     linear<T, T>(xnGiven ? xnGiven + r0 * C : xn, wide, r, C, 2 * I, pre + ".transition1");
     swiglu<T>(wide, gated, r, I);
-    linearIntoPairRows<T>(gated, into(x), r0, r, I, C, pre + ".transition2");
+    linearIntoPairRows<T>(gated, into(x), r0, r, I, C, pre + ".transition2", "tr.x");
   }
 }
 

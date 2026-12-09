@@ -381,7 +381,7 @@ __global__ void __launch_bounds__(WM * 64, 1) transition8K(float* __restrict__ x
 inline bool transition256(const std::string& key, float* x, const F8* xn8, size_t rows, int I, const float* lnS, const float* lnO,
                           const half* W1, const half* W2, const float* b1, const float* b2) {
   constexpr int C = 256, WM = 4, R = 16 * WM;
-  if (!on() || LF_FP8_EMULATE || !fp8Tensor() || I % T8_NC) return false;
+  if (!LF_FP8_ATTN || !on() || LF_FP8_EMULATE || !fp8Tensor() || I % T8_NC) return false;   // (before CUDA 12.8 the kernel is empty)
   constexpr size_t smem = t8Smem<C, WM>();
   if (!fitsSmem(smem)) return false;
   const W& w1 = weight(key + "/w1", W1, C, I);      // [I][C] e4m3: a chunk's 32 rows contiguous

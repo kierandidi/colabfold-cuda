@@ -231,8 +231,12 @@ template <class TY> __device__ __forceinline__ void storeVec4(TY* dst, int c4, f
 // ---------------------------------------------------------------- elementwise
 __device__ __forceinline__ float sigm(float x) { return 1.f / (1.f + expf(-x)); }
 __device__ __forceinline__ float fastSigm(float x) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 750
+  return sigm(x);      // (Volta: no tanh.approx)
+#else
   float t; asm("tanh.approx.f32 %0, %1;" : "=f"(t) : "f"(0.5f * x));
   return 0.5f * t + 0.5f;
+#endif
 }
 __device__ __forceinline__ float fastSiluF(float x) { return x * fastSigm(x); }
 // LayerNorm into f16/f32 (scale/offset may be null), with optional fused SiLU, a warp a row

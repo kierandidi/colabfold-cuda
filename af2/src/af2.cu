@@ -469,6 +469,7 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
     memReport("embedded");
     if (multimer) templateEmbedding(t.pair, t.pairMask, L, t.pairOnes);
     else if (monomerTemplates) templateEmbeddingMonomer(t.pair, t.pairMask, L, templates, t.pairOnes);
+    if (tight) releaseScratch({ "tmpl.", "mtmpl." });      // (the triangle, attention and transition buffers cannot reuse these slots)
     if (t.T > 0) {
       templateRows(L, t.T, multimer, t.msa + (size_t)t.N * L * 256, const_cast<float*>(t.msaMask) + (size_t)t.N * L);
       if (check && !multimer) {
@@ -488,14 +489,13 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
     memReport("extra stack");
     // the main stack's MSA in bf16 through its blocks (MSA16, evoformer.cuh)
     {
-      static const int major = ccMajor();
       std::string q = "evoformer/evoformer_iteration/msa_row_attention_with_pair_bias/attention/query_w";
       std::string qc = "evoformer/evoformer_iteration/msa_column_attention/attention/query_w";
       // (a part with no bf16 tensor core holds it in f16: MSA16_HALF, evoformer.cuh)
 #ifdef MSA16_HALF_TEST
       MSA16_HALF = true;
 #else
-      MSA16_HALF = major < 8;
+      MSA16_HALF = !bf16Kernels();
 #endif
       MSA16 = FAST && !check && (t.msaOnes || MSA16_HALF || (!AF2_TIGHT && fitsSmem(oln::SMEM))) &&
               (MSA16_HALF || !flashRegStaged()) &&
@@ -733,6 +733,7 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
   auto release = [&] {
     for (float* p : {t.msa, t.extra, t.pair, t.pairMask, prevRow, prevPair, prevPos, single}) CK(lfFree(p));
     if (graph) CK(cudaGraphExecDestroy(graph));
+    SLOT_CAPTURED.clear();      // (no graph holds them now: a later fold short of room may give them back)
   };
   if (warm) {
     if (!AF2_TIGHT && paeLogits) {
@@ -953,7 +954,7 @@ static int foldMain(int argc, char** argv) {
     SHARED_FAMILIES = { "sm.", "ftri.", "emb.", "tri.", "head.", "fatt.", "opm.", "gcol.", "fopm.", "tmpl.", "tatt.", "row.", "att.",
                         "fbias.", "col.", "mtmpl.", "tr.", "trib.", "ftatt.", "trow.", "fcol.", "fa.", "ftr.", "frow.", "p16." };
     for (const char* outer : { "tmpl.", "mtmpl." })
-      for (const char* inner : { "tatt.", "p16.", "fatt.", "ftri.", "fbias.", "ftatt.", "ftr." }) SHARED_NESTED.push_back({ outer, inner });
+      for (const char* inner : { "tatt.", "p16.", "fatt.", "ftri.", "trib.", "fbias.", "ftatt.", "ftr." }) SHARED_NESTED.push_back({ outer, inner });
     for (auto& p : std::vector<std::pair<std::string, std::string>>{ { "head.", "sm." }, { "fcol.", "fatt." }, { "frow.", "fatt." },
                                                                        { "fbias.", "fatt." }, { "frow.", "fbias." }, { "ftatt.", "fatt." },
                                                                        { "tatt.", "ftatt." }, { "ftatt.", "fbias." } })

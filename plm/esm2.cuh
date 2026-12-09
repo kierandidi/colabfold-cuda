@@ -143,7 +143,7 @@ __global__ void softmaxK(float* __restrict__ S, int rows, float scale) {
       #pragma unroll
       for (int o = 16; o; o >>= 1) v = fmaxf(v, __shfl_xor_sync(~0u, v, o));
       if (threadIdx.x == 0) red[0] = v; }
-    __syncthreads(); m = red[0];
+    __syncthreads(); m = red[0]; __syncthreads();
     float sum = 0;
     #pragma unroll
     for (int k = 0; k < 4; ++k) {

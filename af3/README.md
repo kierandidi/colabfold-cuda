@@ -173,6 +173,9 @@ than fetched. Folds are byte-identical either way.
   `--samples`, `--steps`, `--recycles`, `--seed(s)`, sampler flags, `--defaults`, `--af3-defaults`, `--msa-draw`, `--recycle-tolerance`,
   `--save-*`, `--chai-second-order`, `--motif` and `--frames`; any other flag, another model or precision, or a
   server that is not running is refused. The outputs are byte-identical either way.
+- One exception, for both: later folds in a process count about 1 GB less room than the first. An input just under the
+  size at which the memory-saving paths take over may therefore take them, and differ by their rounding. One near
+  the card's limit may be refused though it folds alone.
 
 ## Output
 

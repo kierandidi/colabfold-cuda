@@ -374,6 +374,7 @@ __global__ void biasSoftmaxK(float* __restrict__ S, const B* __restrict__ bias, 
     }
     __syncthreads();
     m = red[0];
+    __syncthreads();
     float sum = 0;
     #pragma unroll
     for (int k = 0; k < 4; ++k) {

@@ -234,7 +234,7 @@ __global__ void foldK(const half* __restrict__ W1, const float* __restrict__ gam
 // Where it runs: a compute capability 9.0 card built for sm_90a, the 64-channel K chunks and 64-column hidden halves whole, and a pair
 // big enough to fill the persistent grid
 inline bool use(int C, int I, size_t rows) {
-  static const bool hopper = ccOf() == 90;
+  static const bool hopper = hopperKernels();
   return hopper && C % 64 == 0 && C <= 512 && I % HN == 0 && rows >= 16384;
 }
 
