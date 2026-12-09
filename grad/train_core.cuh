@@ -2775,7 +2775,7 @@ template <class Recipe> int trainMain(int argc, char** argv) {
         g::Scratch sc;
         auto xp = rollout(d, a, e, gen, valSteps, valS);
         std::vector<double> xt, gm;
-        of3::permuteTruth(full.perm, keep, xp, xt, gm, nullptr, true);
+        of3::permuteTruth(full.perm, keep, xp, xt, gm, nullptr, !strategy.compare(0, 7, "spatial"));
         scores.push_back(of3::lddt(Lay, xp, xt, gm));
         // the head's mean pLDDT on this sample (its ranking)
         std::vector<double> beta(n * 3, 0);

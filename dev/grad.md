@@ -369,7 +369,7 @@ one-hot one - the MSA stack, the pairformer, the distogram, the denoiser, the co
   RDKit automorphisms (`GetSubstructMatches(mol, mol, uniquify=False, useChirality=False)` on the CCD graph, written by
   the example builder as `perms.txt`: Val, Leu, Phe, Tyr and a sulfate swap; Asp, Glu and Arg do not, their CCD bond
   orders telling the oxygens apart). The prediction is the crop, the truth the part of the entry symmetry-related to it,
-  and a spatial crop's anchor chosen by its centres in the crop. `--check-perm` disguises
+  and the anchor chosen by that truth's resolved centres, as OpenFold3 chooses it. `--check-perm` disguises
   an entry - every repeated molecule's copies relabelled, every symmetric component renamed, moved and perturbed 0.1 A -
   and it must come back: 1BRS (three barnase/barstar pairs) 21.7 A as labelled, **0.175 A** permuted; 7BNY (four
   chains, nine sulfates) 37.3 A to 0.174.

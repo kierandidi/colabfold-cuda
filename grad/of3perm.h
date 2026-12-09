@@ -15,8 +15,9 @@
 //                 (get_final_atom_permutation_index)
 //
 // The prediction is the crop, and the truth what of the entry is symmetry-related to it (separate_cropped_and_gt): a
-// cropped copy of chain A may be matched to chain B's same residues - after a spatial crop, only if B is in the crop.
-// Unlike there, a spatial crop's anchor counts only its centres in the crop: a copy barely in it cannot fix a rotation.
+// cropped copy of chain A may be matched to chain B's same residues - after a spatial crop, only if B is in the crop
+// (mol_labels.py:794-814). The anchor is chosen as there (permutation_alignment.py:195-346), by the resolved centres of
+// that truth: a spatial crop's anchor copy counts its centres outside the crop too.
 #pragma once
 #include <algorithm>
 #include <array>
@@ -77,8 +78,8 @@ inline void permuteTruth(const PermInput& P, const std::vector<int>& keep, const
   const int m = (int)keep.size(), D = P.dense;
   const std::vector<int> ent = swappableEntities(P);
   std::set<std::pair<int, int>> cropPos, cropMol;   // (entity, position) and (entity, sym) of the crop's tokens
-  std::vector<char> inCrop(P.n), inTruth(P.n);
-  for (int t : keep) { inCrop[t] = 1; cropPos.insert({ent[t], P.molTok[t]}); cropMol.insert({ent[t], P.sym[t]}); }
+  std::vector<char> inTruth(P.n);
+  for (int t : keep) { cropPos.insert({ent[t], P.molTok[t]}); cropMol.insert({ent[t], P.sym[t]}); }
   for (int t = 0; t < P.n; ++t) inTruth[t] = cropPos.count({ent[t], P.molTok[t]}) && (!spatial || cropMol.count({ent[t], P.sym[t]}));
   auto gtCentre = [&](int t) { const int a = P.centre[t]; return std::array<double, 3>{P.xt[a * 3], P.xt[a * 3 + 1], P.xt[a * 3 + 2]}; };
   auto gtRes = [&](int t) { return inTruth[t] && P.centre[t] >= 0 && P.gm[P.centre[t]] > 0; };
@@ -96,7 +97,7 @@ inline void permuteTruth(const PermInput& P, const std::vector<int>& keep, const
     for (auto& [count, ents] : byCount) {
       Cand c;
       for (int e : ents) {
-        std::map<int, int> res; for (int t = 0; t < P.n; ++t) if (ent[t] == e && gtRes(t)) res[P.sym[t]] += !spatial || inCrop[t];
+        std::map<int, int> res; for (int t = 0; t < P.n; ++t) if (ent[t] == e && gtRes(t)) ++res[P.sym[t]];   // (get_sym_id_with_most_resolved_atoms)
         Cand ce; for (auto& [s, r] : res) if (r > ce.resolved) ce = {e, s, r};   // (the first sym with the most)
         if (ce.resolved > c.resolved) c = ce;
       }
