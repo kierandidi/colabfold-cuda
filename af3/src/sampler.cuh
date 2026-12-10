@@ -717,8 +717,10 @@ inline void writeConfidences(const std::string& pdbPath, const std::vector<size_
   const std::vector<double>& chainPtm = cs.ptm; const std::vector<double>& chainIptm = cs.iptm; const std::vector<double>& pairIptm = cs.pair;
   auto num = [](FILE* f, double v) { if (std::isfinite(v)) fprintf(f, "%.2f", v); else fprintf(f, "null"); };
   f = openOut(stem + "_summary_confidences.json", "w");
+  // chain_ids: one entry per CHAIN, in the order of chain_pair_iptm and chain_ptm (AlphaFold 3 since
+  // google-deepmind/alphafold3 97de3b2; one per token before it) - token_chain_ids is the per-token list
   fprintf(f, "{\n  \"chain_ids\": [");
-  for (int i = 0; i < n; ++i) fprintf(f, "%s\"%s\"", i ? ", " : "", chainId(asym[i]).c_str());
+  for (int a = 0; a < nc; ++a) fprintf(f, "%s\"%s\"", a ? ", " : "", chainId(chains[a]).c_str());
   fprintf(f, "],\n");
   if (!tmTerm.empty()) {
     fprintf(f, "  \"chain_pair_iptm\": [");
