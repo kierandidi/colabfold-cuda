@@ -485,7 +485,9 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
   CK(cudaMemcpyAsync(dLevels, tHats.data(), steps * sizeof(float), cudaMemcpyHostToDevice, STREAM));
   for (int step = 1; step <= steps; ++step) {
     double previous = levels[step - 1], level = levels[step], tHat = tHats[step - 1];
-    double injected = noiseScale * std::sqrt(std::max(0.0, tHat * tHat - previous * previous));
+    // Zero nominal churn stays zero after tHat is rounded to float32.
+    double injected = (level > gammaMin && gamma0 != 0)
+        ? noiseScale * std::sqrt(std::max(0.0, tHat * tHat - previous * previous)) : 0.0;
     centroidAugmentNoiseK<<<ns, 1024, 0, STREAM>>>(dX, dNoisy, dMask, dC, dRot + (size_t)(step - 1) * ns * 12,
                                                    dSeeds, (uint32_t)step, (float)injected, atoms);
     const float* d = denoiseFn(dNoisy, (float)tHat, dLevels + step - 1);
