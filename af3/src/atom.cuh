@@ -3,6 +3,7 @@
 // Transcribed from src/af3/diffusion/{atom-conditioning,atom-encoder}-reference.js. f32.
 #pragma once
 #include "pairtrack.cuh"
+#include "dna_inputs.h"
 #include "../../plm/esm2.cuh"
 #include "../../plm/export.cuh"
 
@@ -1596,12 +1597,17 @@ inline EncoderOut atomEncoder(const std::string& E, const std::string& refPrefix
 }
 
 // target_feat: [aatype one-hot 31 | profile 31 | deletion mean | atom features 384]
+template<bool DN>
 __global__ void targetFeatK(const int* aatype, const float* profile, const float* delMean, const float* atom,
-                            float* out, int tokens) {
-  int width = 31 * 2 + 1 + 384;
+                            float* out, int tokens, const int* dna) {
+  constexpr int width = DN ? 449 : 447;
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)tokens * width) return;
   int token = (int)(t / width), c = (int)(t % width);
+  if constexpr (DN) {
+    c = lf::weights::inputColumn(c, dna && dna[token]);
+    if (c < 0) { out[t] = 0.f; return; }
+  }
   float v;
   if (c < 31) v = aatype[token] == c ? 1.f : 0.f;
   else if (c < 62) v = profile[token * 31 + (c - 31)];
@@ -1734,8 +1740,13 @@ inline float* buildTargetFeat(const std::string& plmOut = {}) {
     return tf;
   }
   EncoderOut e = atomEncoder("targetFeat.encoder", "targetFeat.reference", nullptr, nullptr, nullptr);
-  float* tf = scratch<float>("targetFeat", (size_t)tokens * 447);
-  targetFeatK<<<blocks((size_t)tokens * 447), 256, 0, STREAM>>>(Idev("batch.aatype"), Fdev("batch.profile"),
-    Fdev("batch.deletionMean"), e.tokenAct, tf, tokens);
+  bool dna = M.meta("trunk.embedder.targetFeatWidth") == 449;
+  float* tf = scratch<float>("targetFeat", (size_t)tokens * (dna ? 449 : 447));
+  if (dna)
+    targetFeatK<true><<<blocks((size_t)tokens * 449), 256, 0, STREAM>>>(Idev("batch.aatype"), Fdev("batch.profile"),
+      Fdev("batch.deletionMean"), e.tokenAct, tf, tokens, flagDev("batch.isDna"));
+  else
+    targetFeatK<false><<<blocks((size_t)tokens * 447), 256, 0, STREAM>>>(Idev("batch.aatype"), Fdev("batch.profile"),
+      Fdev("batch.deletionMean"), e.tokenAct, tf, tokens, nullptr);
   return tf;
 }

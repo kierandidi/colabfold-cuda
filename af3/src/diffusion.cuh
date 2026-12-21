@@ -308,7 +308,8 @@ inline Conditioning diffusionConditioning(const float* trunkSingle, const float*
     }
     // [trunk single | target_feat]; the openfold3 lineage pads two always-zero columns (unknown DNA,
     // after the restype and the profile blocks) - free before a linear, not before this LayerNorm
-    bool pad = M.flag("trunk.dialect.padSingleCondUnknownDna");
+    // Bundles with DNA rows already have those two columns in place.
+    bool pad = M.flag("trunk.dialect.padSingleCondUnknownDna") && F != 449;
     int sw = Cst + F + (pad ? 2 : 0);
     if (lenW(P + ".singleCondInitialNormScale") != (size_t)sw) {
       fprintf(stderr, "single conditioning: the LayerNorm is %zu wide, the features %d\n", lenW(P + ".singleCondInitialNormScale"), sw); lfExit(1);

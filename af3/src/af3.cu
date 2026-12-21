@@ -243,7 +243,8 @@ static int foldMain(int argc, char** argv) {
   if (!bundleDir.empty())                           // the weights read as published, through the family's weight walk
     M.loadBundle(bundleDir, "", [&](const std::map<std::string, std::vector<long long>>& shapes) {
       lf::weights::Shapes S; S.shape = shapes;
-      return lf::weights::af3WeightLines(family, S);
+      lf::weights::DnaInputs dna(S);
+      return dna.gather(lf::weights::af3WeightLines(family, S));
     });
   // (its matrices stay resident as int8 codes and expand a layer at a time: plm/esm2.cuh)
   const int esmSeg = (int)M.segs.size();
