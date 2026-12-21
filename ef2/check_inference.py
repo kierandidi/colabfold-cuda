@@ -33,9 +33,12 @@ def arrays(work, gpus):
     run(work, *args, "--out=plain/export.cif")
     assert not list(work.rglob("*.npy"))
     frames = ["--frames=frames"] if gpus == 1 else []
-    run(work, *args, *EXPORT, "--lm-mask-rate=0", *frames, "--out=export.cif")
+    run(work, *args, *EXPORT, "--lm-mask-rate=0", "--lm-dropout=0", *frames, "--out=export.cif")
     for suffix in (".cif", "_confidences.json", "_summary_confidences.json"):
         assert (work / ("plain/export" + suffix)).read_bytes() == (work / ("export" + suffix)).read_bytes(), suffix
+    run(work, *args, "--distogram-logits", "--lm-dropout=0.3", "--out=drop.cif")
+    assert not np.array_equal(np.load(work / "drop_distogram_logits.npy"),
+                              np.load(work / "export_distogram_logits.npy"))
     n = len(SEQ)
     conf = json.loads((work / "plain/export_confidences.json").read_text())
     summary = json.loads((work / "plain/export_summary_confidences.json").read_text())
@@ -145,7 +148,6 @@ if __name__ == "__main__":
                      "--lm-mask-rate=0.1x", "--msa-max-depth=0", "--msa-max-depth=3.5", "--msa-max-depth=9999999999"):
             run(work, "-", flag, error=flag.split("=")[0] + " requires")
         run(work, INPUT, "--msa-max-depth=2", error="MSA encoder")
-        run(work, INPUT, "--lm-dropout=0", error="released model")
         arrays(work, args.gpus)
         resident(work)
         batch(work)

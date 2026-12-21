@@ -110,8 +110,8 @@ never fetched from the network behind it. Folds are the same either way.
 | `--seed=N` | a `--job`'s first `modelSeeds`, else 0 | the sampler's noise |
 | `--samples=N` | 1 | diffusion samples from one trunk (1 to 64). Each is written as `<out>_sample<k>` with its JSONs; `--out` is the best by pTM (0.8 ipTM + 0.2 pTM for a complex). The ranking is this port's: biohub's `fold()` returns the samples in order and picks none. Sample 0 is the one-sample fold. Not with `--frames` or `--embeddings-only` |
 | `--steps=N` | 200 | scheduled sampler steps, of which the levels above sigma 256 are dropped: 200 runs 134 - what biohub's own `ESMFold2Processor.fold` runs. The checkpoint's `inference_num_steps` (14, 10 run; 68 in 2.1) is only its `model.forward` default, and tears per-atom tokens apart; `--steps=64` (44 run) is the cheaper floor for those |
-| `--passes=N` | the checkpoint's (its recycles + 1, else 4) | trunk passes |
-| `--defaults` | | biohub's own `ESMFold2Processor.fold` settings where unset: 21 passes (its `num_loops` 20). Its 200 steps, its language-model dropout of 0.3 (over the checkpoints' 0.25, a fresh mask each pass) and its MSA handling (a fresh 1,024-row draw every pass, one 10% column mask for the fold) are already the defaults. On the CASP17 12er (5 seeds) 21 passes did not help, mean lDDT 0.82 against 0.84 at 4 - measured before the per-pass draw and the 0.3 |
+| `--passes=N` | `21` on released 6B models (Biohub's `num_loops=20` + 1), `4` on experimental 600M/300M models (`meta/loops` + 1); `--oracle` uses the bundle's `meta/loops + 1` | trunk passes |
+| `--defaults` | | alias for Biohub's `ESMFold2Processor.fold` settings on released 6B models (21 passes, 200 steps, `lm_dropout` 0.3, MSA depth 1,024 with 10% column mask — all now the default for normal folds); experimental 600M/300M models stay at their checkpoint `meta/loops + 1` (4 passes) and `lm_dropout` 0 |
 | `--msa-draw=slot\|native` | slot | how the encoder's 1,024 drawn alignment rows are filled. The alignment is each chain's a3m stacked row for row, so a chain shallower than the deepest is all gap past its own depth, and the draw keeps that ratio (CASP17's 12ER: an 886-row chain present in ~70 of the 1,024). `slot` fills each drawn row's all-gap chain segment from that chain's own undrawn rows, shuffled from the seed (the AF3 ports' slot draw); `native` is biohub's stack as drawn. On CASP17's six cases with a shallow chain (25 seeds): top-ranked lDDT 0.678 -> 0.739, TM 0.450 -> 0.510, DockQ 0.380 -> 0.405; a case with none folds byte-identical. A served job may set its own |
 | `--frames=<dir>` | | write intermediate results as they land (see "Watching a fold") |
 | `--save-plm-embeddings` | | save [per-residue ESM-C states](../plm/README.md#during-folding) for a single local job |
@@ -142,7 +142,7 @@ still accepts the output flags.
 | flag | default | effect |
 |---|---|---|
 | `--lm-mask-rate=P` | 0 | Mask each residue with probability P once before ESM-C. Chain boundaries stay intact. |
-| `--lm-dropout=P` | 0.3 | Drop elements of the language model pair representation, as biohub's `fold()` does: a fresh mask each pass on released 6B models, one mask per fold on the experimental models (`ef2-fast-600m`). `0` turns it off. |
+| `--lm-dropout=P` | 0.3 (released 6B) / 0 (experimental 600M/300M) | Drop elements of the language model pair representation: a fresh mask each pass at 0.3 on released 6B models (matching biohub's `fold()`), and off (0) by default on experimental Synthyra models (`ef2-fast-600m`, `ef2-fast-300m`). An explicit value overrides either tier. |
 | `--msa-max-depth=N` | checkpoint (1024) | Draw up to N alignment rows per pass, including the query. N must be positive. This applies after the featuriser's `--max-msa` limit. |
 | `--msa-column-mask-rate=P` | checkpoint (0.1) | Mask non-query rows in selected columns. The same columns are masked across passes. |
 

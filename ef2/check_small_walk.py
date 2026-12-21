@@ -50,6 +50,7 @@ for model in ("esmfold2_lm600m", "esmfold2_lm300m"):
     assert not any(n.startswith(("f/coda/", "f/lmEncoder/", "f/confidence/paeNorm/")) for n in targets)
     assert "f/recycle/decay" not in targets and "f/readout" not in targets
     assert metadata["meta/msaFeatures"] == 0 and metadata["meta/samplerSteps"] == 15
+    assert metadata["meta/lmDropout"] == 0, f"expected meta/lmDropout == 0 for {model}, got {metadata.get('meta/lmDropout')}"
     assert metadata["f/confidence/distanceEmbedding#0"] == 128
     reports.append(dict(model=model, tensors=len(targets), walk_lines=len(lines), all_source_and_view_bounds_valid=True))
 print(json.dumps(reports, indent=2))

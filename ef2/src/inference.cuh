@@ -17,6 +17,14 @@ struct InferenceOptions {
     return lmMask > 0 || lmDropout >= 0 || msaMask >= 0 || msaDepth;
   }
 
+  // Default LM pair dropout when --lm-dropout is unset: released (Parcae) models
+  // follow biohub's fold() (0.3 per pass); experimental models (Synthyra 600M/300M)
+  // follow their checkpoint config (meta/lmDropout, 0.0) unless overridden.
+  double resolvedLmDropout(bool parcae, double checkpointDropout, double foldDefault) const {
+    if (lmDropout >= 0) return lmDropout;
+    return parcae ? foldDefault : checkpointDropout;
+  }
+
   // Same convention as samplerFlag: consumed, unknown, invalid.
   int flag(const std::string& arg) {
     if (arg == "--distogram-logits") { distogram = true; return 1; }
@@ -48,10 +56,19 @@ struct InferenceOptions {
   }
 };
 
+// Default trunk passes under --defaults when --passes is unset:
+// biohub's released (Parcae) fold() runs 21 passes (num_loops=20);
+// Synthyra's experimental models (600M/300M) run their checkpoint loop count (meta/loops + 1 = 4).
+inline int resolvedDefaultPasses(int explicitPasses, bool defaults, bool parcae, int runDefaultPasses) {
+  if (explicitPasses > 0) return explicitPasses;
+  return defaults && parcae ? runDefaultPasses : 0;
+}
+
 inline void inferenceHelp() {
   printf("\nESMFold2 inference options:\n"
          "  --lm-mask-rate=P         mask residue tokens before ESM-C (default 0)\n"
-         "  --lm-dropout=P           pair dropout per pass (released models, default 0.3)\n"
+         "  --lm-dropout=P           language-model pair dropout (default 0.3 per pass on released models, 0 on experimental\n"
+         "                           ones; explicit value overrides either tier)\n"
          "  --msa-max-depth=N        rows drawn per pass including the query (full models)\n"
          "  --msa-column-mask-rate=P column mask probability (full models)\n"
          "  --distogram-logits       also save raw pair logits as _distogram_logits.npy\n"
