@@ -23,7 +23,7 @@ namespace esm2 {
 __global__ void expandColumnsK(const signed char* q, const float* scale, __half* w, int out, int g, int ld, int col0) {
   int col = blockIdx.x * blockDim.x + threadIdx.x, row = blockIdx.y;
   if (col >= out) return;
-  w[(size_t)row * ld + col0 + col] = __float2half((float)q[(size_t)row * out + col] * scale[(size_t)(row / g) * out + col]);
+  w[(size_t)row * ld + col0 + col] = lfSatHalf((float)q[(size_t)row * out + col] * scale[(size_t)(row / g) * out + col]);
 }
 __global__ void embedK(const int* ids, const float* table, float* x, int rows, int C, float scale) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -192,13 +192,13 @@ __global__ void toHalfRowsK(const float* __restrict__ x, __half* __restrict__ y,
     size_t n4 = n >> 2;
     if (t < n4) {
       float4 v = __ldg(reinterpret_cast<const float4*>(x) + t);
-      __half2 h0 = __floats2half2_rn(v.x, v.y);
-      __half2 h1 = __floats2half2_rn(v.z, v.w);
+      __half2 h0 = lfSatHalf2(v.x, v.y);
+      __half2 h1 = lfSatHalf2(v.z, v.w);
       reinterpret_cast<uint2*>(y)[t] = make_uint2(*reinterpret_cast<uint32_t*>(&h0), *reinterpret_cast<uint32_t*>(&h1));
     }
     return;
   }
-  if (t < n) y[t] = __float2half(x[t]);
+  if (t < n) y[t] = lfSatHalf(x[t]);
 }
 
 struct Tower { int layers, C, heads, ffn; float embedScale; };

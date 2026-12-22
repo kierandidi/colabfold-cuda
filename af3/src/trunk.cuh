@@ -740,12 +740,14 @@ inline void fillMsaRows(Trunk& t, const std::vector<int>& chosen, const std::vec
       lf::unpackMsaRow(pool, (size_t)chosen[k], n, t.hostRows + k * n, t.hostDeletion + k * n, t.hostMask + k * n,
                        t.hostPaired ? t.hostPaired + k * n : nullptr);
   }
-  *t.hostQuery = chosen[0] == 0;
+  *t.hostQuery = !chosen.empty() && chosen[0] == 0;
   const size_t bytes = (size_t)t.S * n * 4;
-  CK(cudaMemcpyAsync(t.msaRows, t.hostRows, bytes, cudaMemcpyHostToDevice, STREAM));
-  CK(cudaMemcpyAsync(t.deletion, t.hostDeletion, bytes, cudaMemcpyHostToDevice, STREAM));
-  CK(cudaMemcpyAsync(t.msaMask, t.hostMask, bytes, cudaMemcpyHostToDevice, STREAM));
-  if (t.msaPairedRows) CK(cudaMemcpyAsync(t.msaPairedRows, t.hostPaired, bytes, cudaMemcpyHostToDevice, STREAM));
+  if (bytes) {
+    CK(cudaMemcpyAsync(t.msaRows, t.hostRows, bytes, cudaMemcpyHostToDevice, STREAM));
+    CK(cudaMemcpyAsync(t.deletion, t.hostDeletion, bytes, cudaMemcpyHostToDevice, STREAM));
+    CK(cudaMemcpyAsync(t.msaMask, t.hostMask, bytes, cudaMemcpyHostToDevice, STREAM));
+    if (t.msaPairedRows) CK(cudaMemcpyAsync(t.msaPairedRows, t.hostPaired, bytes, cudaMemcpyHostToDevice, STREAM));
+  }
   CK(cudaMemcpyAsync(t.queryDrawn, t.hostQuery, 4, cudaMemcpyHostToDevice, STREAM));
   CK(cudaEventRecord(t.drawDone, STREAM));
 }
@@ -1173,13 +1175,13 @@ __global__ void tmplToHalfK(const float* x, half* y, size_t n) {
   if ((n & 3) == 0) {
     if (i < (n >> 2)) {
       float4 v = reinterpret_cast<const float4*>(x)[i];
-      half2 a = __floats2half2_rn(v.x, v.y), b = __floats2half2_rn(v.z, v.w);
+      half2 a = lfSatHalf2(v.x, v.y), b = lfSatHalf2(v.z, v.w);
       uint2 w; w.x = *reinterpret_cast<uint32_t*>(&a); w.y = *reinterpret_cast<uint32_t*>(&b);
       reinterpret_cast<uint2*>(y)[i] = w;
     }
     return;
   }
-  if (i < n) y[i] = __float2half(x[i]);
+  if (i < n) y[i] = lfSatHalf(x[i]);
 }
 __global__ void scaleK(float* x, float s, size_t n) {
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -1840,7 +1842,7 @@ __global__ void msaFromHeadsV(const T* o, const T* gate, T* out, int S, int n, i
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
       float2 of = __half22float2(op2[k]), gf = __half22float2(gp2[k]);
-      rp2[k] = __floats2half2_rn(of.x * sigmH(gf.x), of.y * sigmH(gf.y));
+      rp2[k] = lfSatHalf2(of.x * sigmH(gf.x), of.y * sigmH(gf.y));
     }
   } else {
     const T* op = reinterpret_cast<const T*>(&ov); const T* gp = reinterpret_cast<const T*>(&gv);
@@ -2304,10 +2306,10 @@ __global__ void addQBiasK(T* qkvg, const float* b, int n, int Wd, int ldn = 0) {
       float4 b0 = *reinterpret_cast<const float4*>(b + c), b1 = *reinterpret_cast<const float4*>(b + c + 4);
       half2* q2 = reinterpret_cast<half2*>(&qv);
       float2 x0 = __half22float2(q2[0]), x1 = __half22float2(q2[1]), x2 = __half22float2(q2[2]), x3 = __half22float2(q2[3]);
-      q2[0] = __floats2half2_rn(x0.x + b0.x, x0.y + b0.y);
-      q2[1] = __floats2half2_rn(x1.x + b0.z, x1.y + b0.w);
-      q2[2] = __floats2half2_rn(x2.x + b1.x, x2.y + b1.y);
-      q2[3] = __floats2half2_rn(x3.x + b1.z, x3.y + b1.w);
+      q2[0] = lfSatHalf2(x0.x + b0.x, x0.y + b0.y);
+      q2[1] = lfSatHalf2(x1.x + b0.z, x1.y + b0.w);
+      q2[2] = lfSatHalf2(x2.x + b1.x, x2.y + b1.y);
+      q2[3] = lfSatHalf2(x3.x + b1.z, x3.y + b1.w);
       *reinterpret_cast<uint4*>(qkvg + ((size_t)i * 4 * Wd + c)) = qv;
       return;
     }
@@ -2331,7 +2333,7 @@ __global__ void gateK(T* o, const T* qkvg, int n, int Wd, float gateBias = 0.f) 
 #pragma unroll
       for (int k = 0; k < 4; ++k) {
         float2 x = __half22float2(o2[k]), g = __half22float2(g2[k]);
-        o2[k] = __floats2half2_rn(x.x * sigmH(g.x + gateBias), x.y * sigmH(g.y + gateBias));
+        o2[k] = lfSatHalf2(x.x * sigmH(g.x + gateBias), x.y * sigmH(g.y + gateBias));
       }
       reinterpret_cast<uint4*>(o)[idx] = ov;
       return;

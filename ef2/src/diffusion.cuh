@@ -161,7 +161,7 @@ __global__ void coordsInputK(const float* x, const float* level, TY* out, int A)
   if (t >= A * 6) return;
   int a = t / 6, k = t % 6;
   float v = k < 3 ? x[a * 3 + k] * level[1] : 0.f;
-  if constexpr (std::is_same_v<TY, half>) out[t] = __float2half(v);
+  if constexpr (std::is_same_v<TY, half>) out[t] = lfSatHalf(v);
   else out[t] = v;
 }
 // adaLN: sigmoid(LN(s; scale) @ gate + gateBias) * LN(a) + LN(s; scale) @ shift
@@ -233,8 +233,8 @@ __global__ void adaLNK(float* __restrict__ a, const float* __restrict__ g, const
       float y2 = __fadd_rn(n2 / (1.f + expf(-(g4.z + gb4.z))), sh4.z);
       float y3 = __fadd_rn(n3 / (1.f + expf(-(g4.w + gb4.w))), sh4.w);
       if constexpr (std::is_same_v<TY, half>) {
-        __half2 h0 = __floats2half2_rn(y0, y1);
-        __half2 h1 = __floats2half2_rn(y2, y3);
+        __half2 h0 = lfSatHalf2(y0, y1);
+        __half2 h1 = lfSatHalf2(y2, y3);
         reinterpret_cast<uint2*>(out + row * 768)[tid] =
             make_uint2(*reinterpret_cast<const unsigned*>(&h0), *reinterpret_cast<const unsigned*>(&h1));
       } else {
@@ -266,7 +266,7 @@ __global__ void adaLNK(float* __restrict__ a, const float* __restrict__ g, const
     float n = __fmul_rn(xr[c] - mean, inv);
     size_t gi = row * ld + c;
     float val = __fadd_rn(n / (1.f + expf(-(g[gi] + gb[c]))), sh[gi]);
-    if constexpr (std::is_same_v<TY, half>) out[row * C + c] = __float2half(val);
+    if constexpr (std::is_same_v<TY, half>) out[row * C + c] = lfSatHalf(val);
     else out[row * C + c] = val;
   }
 }
@@ -440,7 +440,10 @@ __global__ void pairToHeadsK(const float* pb, B* out, size_t P, int Hh) {   // [
 template <class B>
 __global__ void pairRowsToHeadsK(const float* pb, B* out, size_t p0, size_t n, size_t P, int Hh) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (t < n * Hh) out[(t % Hh) * P + p0 + t / Hh] = (B)pb[t];
+  if (t < n * Hh) {
+    if constexpr (std::is_same_v<B, half>) out[(t % Hh) * P + p0 + t / Hh] = lfSatHalf(pb[t]);
+    else out[(t % Hh) * P + p0 + t / Hh] = (B)pb[t];
+  }
 }
 // (rlo, rows: a bias holding query rows [rlo, rlo + rows) alone - several GPUs, EF2_QLO)
 __global__ void pairRowsToFlashBiasK(const float* pb, half* out, size_t p0, size_t n, int T, int Hh, int stride,
@@ -448,7 +451,7 @@ __global__ void pairRowsToFlashBiasK(const float* pb, half* out, size_t p0, size
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= n * Hh) return;
   int h = (int)(t % Hh); size_t p = p0 + t / Hh; int i = (int)(p / T), j = (int)(p % T);
-  out[((size_t)h * (rows < 0 ? T : rows) + (i - rlo)) * stride + j] = __float2half(pb[t] * 1.4426950408889634f);
+  out[((size_t)h * (rows < 0 ? T : rows) + (i - rlo)) * stride + j] = lfSatHalf(pb[t] * 1.4426950408889634f);
 }
 // several GPUs (ef2/src/mgtrunk.cuh): this rank's query rows of the token attention [EF2_QLO, EF2_QLO + EF2_QROWS) -
 // its biases those rows alone, made from its rows of the pair; the attention's output rows all-gathered after each
@@ -462,7 +465,7 @@ __global__ void pairToFlashBiasK(const float* pb, half* out, int T, int Hh, int 
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)T * T * Hh) return;
   int h = (int)(t % Hh); size_t p = t / Hh; int i = (int)(p / T), j = (int)(p % T);
-  out[((size_t)h * T + i) * stride + j] = __float2half(pb[t] * 1.4426950408889634f);
+  out[((size_t)h * T + i) * stride + j] = lfSatHalf(pb[t] * 1.4426950408889634f);
 }
 // [T, 4C] f32 -> f16, the flash kernel's q | k | v | gate rows (the projection's columns in that order)
 __global__ void toHalfRowsK(const float* __restrict__ x, half* __restrict__ y, size_t n) {
@@ -471,13 +474,13 @@ __global__ void toHalfRowsK(const float* __restrict__ x, half* __restrict__ y, s
     size_t n4 = n >> 2;
     if (t < n4) {
       float4 v = __ldg(reinterpret_cast<const float4*>(x) + t);
-      half2 h0 = __floats2half2_rn(v.x, v.y);
-      half2 h1 = __floats2half2_rn(v.z, v.w);
+      half2 h0 = lfSatHalf2(v.x, v.y);
+      half2 h1 = lfSatHalf2(v.z, v.w);
       reinterpret_cast<uint2*>(y)[t] = make_uint2(*reinterpret_cast<uint32_t*>(&h0), *reinterpret_cast<uint32_t*>(&h1));
     }
     return;
   }
-  if (t < n) y[t] = __float2half(x[t]);
+  if (t < n) y[t] = lfSatHalf(x[t]);
 }
 __global__ void halfToFloatK(const half* __restrict__ x, float* __restrict__ y, size_t n) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -559,7 +562,7 @@ __global__ void buildAdaOutWeightsK(const void* const* __restrict__ ptrs, half* 
     int r = (int)(q / nAda);
     float s = __ldg(adaSc[m] + r);
     float w = __half2float(__ldg(adaW[m] + (size_t)r * Ct + c));
-    wAda[t] = __float2half(w * s);
+    wAda[t] = lfSatHalf(w * s);
   }
   for (size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x; t < totalOut; t += (size_t)gridDim.x * blockDim.x) {
     int c = (int)(t % Ct);
@@ -590,8 +593,8 @@ singlePrep3HK(const float* __restrict__ single, const float* __restrict__ stepSc
     float4 v = __ldg(sr4 + idx);
     xv[k] = v;
     s += v.x + v.y + v.z + v.w;
-    __half2 h0 = __floats2half2_rn(v.x, v.y);
-    __half2 h1 = __floats2half2_rn(v.z, v.w);
+    __half2 h0 = lfSatHalf2(v.x, v.y);
+    __half2 h1 = lfSatHalf2(v.z, v.w);
     rawDst4[idx] = make_uint2(*reinterpret_cast<const unsigned*>(&h0), *reinterpret_cast<const unsigned*>(&h1));
   }
   #pragma unroll
@@ -614,13 +617,13 @@ singlePrep3HK(const float* __restrict__ single, const float* __restrict__ stepSc
     float n1 = (xv[k].y - mean) * inv;
     float n2 = (xv[k].z - mean) * inv;
     float n3 = (xv[k].w - mean) * inv;
-    __half2 nh0 = __floats2half2_rn(n0, n1);
-    __half2 nh1 = __floats2half2_rn(n2, n3);
+    __half2 nh0 = lfSatHalf2(n0, n1);
+    __half2 nh1 = lfSatHalf2(n2, n3);
     snDst4[idx] = make_uint2(*reinterpret_cast<const unsigned*>(&nh0), *reinterpret_cast<const unsigned*>(&nh1));
     float4 sc = __ldg(stepSc4 + idx);
     float4 of = __ldg(stepOf4 + idx);
-    __half2 sh0 = __floats2half2_rn(n0 * sc.x + of.x, n1 * sc.y + of.y);
-    __half2 sh1 = __floats2half2_rn(n2 * sc.z + of.z, n3 * sc.w + of.w);
+    __half2 sh0 = lfSatHalf2(n0 * sc.x + of.x, n1 * sc.y + of.y);
+    __half2 sh1 = lfSatHalf2(n2 * sc.z + of.z, n3 * sc.w + of.w);
     stepDst4[idx] = make_uint2(*reinterpret_cast<const unsigned*>(&sh0), *reinterpret_cast<const unsigned*>(&sh1));
   }
 }
@@ -908,8 +911,8 @@ adaLNHalf768K(float* __restrict__ a, const float* __restrict__ g, const float* _
   float y1 = __fadd_rn(((x4.y - mean) * inv) / (1.f + expf(-(g4.y + gb4.y))), sh4.y);
   float y2 = __fadd_rn(((x4.z - mean) * inv) / (1.f + expf(-(g4.z + gb4.z))), sh4.z);
   float y3 = __fadd_rn(((x4.w - mean) * inv) / (1.f + expf(-(g4.w + gb4.w))), sh4.w);
-  __half2 h0 = __floats2half2_rn(y0, y1);
-  __half2 h1 = __floats2half2_rn(y2, y3);
+  __half2 h0 = lfSatHalf2(y0, y1);
+  __half2 h1 = lfSatHalf2(y2, y3);
   reinterpret_cast<uint2*>(out + row * 768)[tid] =
       make_uint2(*reinterpret_cast<const unsigned*>(&h0), *reinterpret_cast<const unsigned*>(&h1));
 }

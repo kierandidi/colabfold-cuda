@@ -277,7 +277,7 @@ __global__ void tokenBiasScaleProjHalfK(const float* __restrict__ normZ, const f
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)layers * H * C) return;
   int c = (int)(t % C); size_t lh = t / C; int l = (int)(lh / H);
-  out[t] = __float2half(projZ[t] * normZ[(size_t)l * C + c]);
+  out[t] = lfSatHalf(projZ[t] * normZ[(size_t)l * C + c]);
 }
 __global__ void tokenBiasBatchK(const float* __restrict__ proj, float* __restrict__ out, size_t P2, int LH,
                                 size_t r0 = 0, size_t rows = 0) {

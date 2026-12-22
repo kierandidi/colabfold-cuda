@@ -102,7 +102,7 @@ __device__ __forceinline__ void mma1688h(uint32_t* d, uint32_t a0, uint32_t a1, 
 __device__ __forceinline__ __half2 asH2(uint32_t u) { return *reinterpret_cast<__half2*>(&u); }
 __device__ __forceinline__ uint32_t asU32(__half2 h) { return *reinterpret_cast<uint32_t*>(&h); }
 __device__ __forceinline__ uint32_t pack2(float lo, float hi) {
-  half2 v = __floats2half2_rn(lo, hi);
+  half2 v = lfSatHalf2(lo, hi);
   return *reinterpret_cast<uint32_t*>(&v);
 }
 // every one of these carries a "memory" clobber: without it the compiler takes cp.async, the group wait and
@@ -534,7 +534,8 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) flashGridHalf(const half* __
         m0 = n0; m1 = n1;
       } else {
         n0 = fmaxf(m0, t0); n1 = fmaxf(m1, t1);
-        float c0 = exp2f(m0 - n0), c1 = exp2f(m1 - n1);
+        float c0 = (n0 > -INFINITY) ? exp2f(m0 - n0) : 0.f;
+        float c1 = (n1 > -INFINITY) ? exp2f(m1 - n1) : 0.f;
         m0 = n0; m1 = n1;
 #pragma unroll
         for (int et = 0; et < D / 8; ++et) { o[et][0] *= c0; o[et][1] *= c0; o[et][2] *= c1; o[et][3] *= c1; }
@@ -545,11 +546,12 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) flashGridHalf(const half* __
       // is two scalar MUFU.EX2.F16 in the SASS, 48 a warp's 48-key tile beside its 54 HMMA, each ~8 pipe
       // cycles, so the SFU is as busy as the tensor pipe, ~40% each; dev/af2.md, the SASS
       // experiment); its row sums on the tensor cores (P . ones), accumulated in f32 like O
+      const float d0 = (n0 > -INFINITY) ? n0 : 0.f, d1 = (n1 > -INFINITY) ? n1 : 0.f;
 #pragma unroll
       for (int t = 0; t < BK / 16; ++t) {
-        uint32_t pa[4] = { ex2h2(pack2(sv[2 * t][0] - n0, sv[2 * t][1] - n0)), ex2h2(pack2(sv[2 * t][2] - n1, sv[2 * t][3] - n1)),
-                           ex2h2(pack2(sv[2 * t + 1][0] - n0, sv[2 * t + 1][1] - n0)),
-                           ex2h2(pack2(sv[2 * t + 1][2] - n1, sv[2 * t + 1][3] - n1)) };
+        uint32_t pa[4] = { ex2h2(pack2(sv[2 * t][0] - d0, sv[2 * t][1] - d0)), ex2h2(pack2(sv[2 * t][2] - d1, sv[2 * t][3] - d1)),
+                           ex2h2(pack2(sv[2 * t + 1][0] - d0, sv[2 * t + 1][1] - d0)),
+                           ex2h2(pack2(sv[2 * t + 1][2] - d1, sv[2 * t + 1][3] - d1)) };
         mma16816_lsum(lsum0, lsum2, pa, ONES_H2, ONES_H2);
 #pragma unroll
         for (int et = 0; et < D / 8; et += 2) {
@@ -569,7 +571,7 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) flashGridHalf(const half* __
     }
   }
   if (!warpLive) return;
-  float inv0 = 1.f / lsum0, inv1 = 1.f / lsum2;
+  float inv0 = lsum0 > 0.f ? 1.f / lsum0 : 0.f, inv1 = lsum2 > 0.f ? 1.f / lsum2 : 0.f;
   if constexpr (GATE_SM) {
     cpWait<0>();
     __syncwarp();
@@ -579,8 +581,8 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) flashGridHalf(const half* __
       int e = et * 8 + tig * 2;
       float2 a = __half22float2(*reinterpret_cast<const half2*>(G + g * LDK + e));
       float2 b2 = __half22float2(*reinterpret_cast<const half2*>(G + (g + 8) * LDK + e));
-      *reinterpret_cast<half2*>(G + g * LDK + e) = __floats2half2_rn(o[et][0] * inv0 * sigm(a.x), o[et][1] * inv0 * sigm(a.y));
-      *reinterpret_cast<half2*>(G + (g + 8) * LDK + e) = __floats2half2_rn(o[et][2] * inv1 * sigm(b2.x), o[et][3] * inv1 * sigm(b2.y));
+      *reinterpret_cast<half2*>(G + g * LDK + e) = lfSatHalf2(o[et][0] * inv0 * sigm(a.x), o[et][1] * inv0 * sigm(a.y));
+      *reinterpret_cast<half2*>(G + (g + 8) * LDK + e) = lfSatHalf2(o[et][2] * inv1 * sigm(b2.x), o[et][3] * inv1 * sigm(b2.y));
     }
     __syncwarp();
     constexpr int PER = D / 8, G_PER = D / 16;
@@ -605,9 +607,9 @@ __global__ void __launch_bounds__(WARPS * 32, MINB) flashGridHalf(const half* __
       int e = et * 8 + tig * 2;
       float2 a = __half22float2(ga[et]), b2 = __half22float2(gb[et]);
       if (i0 < QN) *reinterpret_cast<half2*>(out + outAt(i0) + e) =
-          __floats2half2_rn(o[et][0] * inv0 * sigm(a.x), o[et][1] * inv0 * sigm(a.y));
+          lfSatHalf2(o[et][0] * inv0 * sigm(a.x), o[et][1] * inv0 * sigm(a.y));
       if (i1 < QN) *reinterpret_cast<half2*>(out + outAt(i1) + e) =
-          __floats2half2_rn(o[et][2] * inv1 * sigm(b2.x), o[et][3] * inv1 * sigm(b2.y));
+          lfSatHalf2(o[et][2] * inv1 * sigm(b2.x), o[et][3] * inv1 * sigm(b2.y));
     }
   }
 }
@@ -800,17 +802,19 @@ __global__ void __launch_bounds__(KS * 32, (D == 48 && KS == 4) ? 2 : 1) flashSp
     float n0 = t0, n1 = t1;
     if (it > 0) {
       n0 = fmaxf(m0, t0); n1 = fmaxf(m1, t1);
-      float c0 = exp2f(m0 - n0), c1 = exp2f(m1 - n1);
+      float c0 = (n0 > -INFINITY) ? exp2f(m0 - n0) : 0.f;
+      float c1 = (n1 > -INFINITY) ? exp2f(m1 - n1) : 0.f;
       l0 *= c0; l1 *= c1;
 #pragma unroll
       for (int et = 0; et < D / 8; ++et) { o[et][0] *= c0; o[et][1] *= c0; o[et][2] *= c1; o[et][3] *= c1; }
     }
     m0 = n0; m1 = n1;
+    const float d0 = (n0 > -INFINITY) ? n0 : 0.f, d1 = (n1 > -INFINITY) ? n1 : 0.f;
 #pragma unroll
     for (int t = 0; t < BK / 16; ++t) {
-      uint32_t pa[4] = { ex2h2(pack2(sv[2 * t][0] - n0, sv[2 * t][1] - n0)), ex2h2(pack2(sv[2 * t][2] - n1, sv[2 * t][3] - n1)),
-                         ex2h2(pack2(sv[2 * t + 1][0] - n0, sv[2 * t + 1][1] - n0)),
-                         ex2h2(pack2(sv[2 * t + 1][2] - n1, sv[2 * t + 1][3] - n1)) };
+      uint32_t pa[4] = { ex2h2(pack2(sv[2 * t][0] - d0, sv[2 * t][1] - d0)), ex2h2(pack2(sv[2 * t][2] - d1, sv[2 * t][3] - d1)),
+                         ex2h2(pack2(sv[2 * t + 1][0] - d0, sv[2 * t + 1][1] - d0)),
+                         ex2h2(pack2(sv[2 * t + 1][2] - d1, sv[2 * t + 1][3] - d1)) };
       mma16816_lsum(l0, l1, pa, ONES_H2, ONES_H2);
 #pragma unroll
       for (int et = 0; et < D / 8; et += 2) {
@@ -850,10 +854,10 @@ __global__ void __launch_bounds__(KS * 32, (D == 48 && KS == 4) ? 2 : 1) flashSp
     float c[KS], L = 0.f;
 #pragma unroll
     for (int ks = 0; ks < KS; ++ks) {
-      c[ks] = exp2f(Mx[ks * 16 + row] - M);
+      c[ks] = M > -INFINITY ? exp2f(Mx[ks * 16 + row] - M) : 0.f;
       L += Ls[ks * 16 + row] * c[ks];
     }
-    float invL = 1.f / L;
+    float invL = L > 0.f ? 1.f / L : 0.f;
 #pragma unroll
     for (int ks = 0; ks < KS; ++ks) c[ks] *= invL;
 #pragma unroll
@@ -868,7 +872,7 @@ __global__ void __launch_bounds__(KS * 32, (D == 48 && KS == 4) ? 2 : 1) flashSp
       }
       float2 gv = __half22float2(gate2[k]);
       *reinterpret_cast<half2*>(out + (rl * n + i) * Wd + h * D + e) =
-          __floats2half2_rn(O0 * sigm(gv.x), O1 * sigm(gv.y));
+          lfSatHalf2(O0 * sigm(gv.x), O1 * sigm(gv.y));
     }
     return;
   }
@@ -897,11 +901,11 @@ __global__ void __launch_bounds__(KS * 32, (D == 48 && KS == 4) ? 2 : 1) flashSp
     float L = 0.f;
 #pragma unroll
     for (int ks = 0; ks < KS; ++ks) {
-      float c = exp2f(Mx[ks * 16 + row] - M);
+      float c = M > -INFINITY ? exp2f(Mx[ks * 16 + row] - M) : 0.f;
       Mx[ks * 16 + row] = c;
       L += Ls[ks * 16 + row] * c;
     }
-    Ls[row] = 1.f / L;
+    Ls[row] = L > 0.f ? 1.f / L : 0.f;
   }
   __syncthreads();
 #pragma unroll
@@ -917,7 +921,7 @@ __global__ void __launch_bounds__(KS * 32, (D == 48 && KS == 4) ? 2 : 1) flashSp
     }
     float2 gv = __half22float2(gate2[k]);
     *reinterpret_cast<half2*>(out + (rl * n + i) * Wd + h * D + e) =
-        __floats2half2_rn(O0 * invL * sigm(gv.x), O1 * invL * sigm(gv.y));
+        lfSatHalf2(O0 * invL * sigm(gv.x), O1 * invL * sigm(gv.y));
   }
 }
 template <int D, int KS>
@@ -1361,7 +1365,10 @@ __global__ void __launch_bounds__(WARPS * RR * 32, (!ONE && WARPS * RR == 4 && D
         full = __any_sync(~0u, over);
         if (!full) {
 #pragma unroll
-          for (int mt = 0; mt < MT; ++mt) { hn[mt][0] = __float2half2_rn(mx[mt][0] + (ACC16 ? 8.f : 0.f)); hn[mt][1] = __float2half2_rn(mx[mt][1] + (ACC16 ? 8.f : 0.f)); }
+          for (int mt = 0; mt < MT; ++mt) {
+            hn[mt][0] = __float2half2_rn(mx[mt][0] > -INFINITY ? lfSatHalfF(mx[mt][0] + (ACC16 ? 8.f : 0.f)) : 0.f);
+            hn[mt][1] = __float2half2_rn(mx[mt][1] > -INFINITY ? lfSatHalfF(mx[mt][1] + (ACC16 ? 8.f : 0.f)) : 0.f);
+          }
         }
       }
     }
@@ -1376,10 +1383,11 @@ __global__ void __launch_bounds__(WARPS * RR * 32, (!ONE && WARPS * RR == 4 && D
         if (tile == 0) {
           float n0 = __half2float(__float2half(t0)), n1 = __half2float(__float2half(t1));
           mx[mt][0] = n0; mx[mt][1] = n1;
-          hn[mt][0] = __float2half2_rn(n0 + (ACC16 ? 8.f : 0.f)); hn[mt][1] = __float2half2_rn(n1 + (ACC16 ? 8.f : 0.f));
+          hn[mt][0] = __float2half2_rn(n0 > -INFINITY ? lfSatHalfF(n0 + (ACC16 ? 8.f : 0.f)) : 0.f);
+          hn[mt][1] = __float2half2_rn(n1 > -INFINITY ? lfSatHalfF(n1 + (ACC16 ? 8.f : 0.f)) : 0.f);
         } else {
           float n0 = __half2float(__float2half(fmaxf(mx[mt][0], t0))), n1 = __half2float(__float2half(fmaxf(mx[mt][1], t1)));
-          float c0 = exp2f(mx[mt][0] - n0), c1 = exp2f(mx[mt][1] - n1);
+          float c0 = n0 > -INFINITY ? exp2f(mx[mt][0] - n0) : 0.f, c1 = n1 > -INFINITY ? exp2f(mx[mt][1] - n1) : 0.f;
           mx[mt][0] = n0; mx[mt][1] = n1;
           if constexpr (ACC16) {
             const __half2 h0 = __float2half2_rn(c0), h1 = __float2half2_rn(c1);
@@ -1390,7 +1398,8 @@ __global__ void __launch_bounds__(WARPS * RR * 32, (!ONE && WARPS * RR == 4 && D
             for (int et = 0; et < D / 8; ++et) { o[mt][et][0] *= c0; o[mt][et][1] *= c0; o[mt][et][2] *= c1; o[mt][et][3] *= c1; }
           }
           lsum0[mt] *= c0; lsum2[mt] *= c1;
-          hn[mt][0] = __float2half2_rn(n0 + (ACC16 ? 8.f : 0.f)); hn[mt][1] = __float2half2_rn(n1 + (ACC16 ? 8.f : 0.f));
+          hn[mt][0] = __float2half2_rn(n0 > -INFINITY ? lfSatHalfF(n0 + (ACC16 ? 8.f : 0.f)) : 0.f);
+          hn[mt][1] = __float2half2_rn(n1 > -INFINITY ? lfSatHalfF(n1 + (ACC16 ? 8.f : 0.f)) : 0.f);
         }
       }
     }
@@ -1458,7 +1467,7 @@ __global__ void __launch_bounds__(WARPS * RR * 32, (!ONE && WARPS * RR == 4 && D
   if constexpr (!GATE_SM && !ONE) __syncthreads();
 #pragma unroll
   for (int mt = 0; mt < MT; ++mt) {
-    float inv0 = 1.f / lsum0[mt], inv1 = 1.f / lsum2[mt];
+    float inv0 = lsum0[mt] > 0.f ? 1.f / lsum0[mt] : 0.f, inv1 = lsum2[mt] > 0.f ? 1.f / lsum2[mt] : 0.f;
 #pragma unroll
     for (int et = 0; et < D / 8; ++et) {
       int e = et * 8 + tig * 2;
@@ -1471,7 +1480,7 @@ __global__ void __launch_bounds__(WARPS * RR * 32, (!ONE && WARPS * RR == 4 && D
       // staged in the warp's own slice of the (now idle) stage memory, written below as whole rows
       half* Ys = (half*)smem + (size_t)(threadIdx.x >> 5) * (16 * MT) * (D + 8);
       auto cv = [](float x, float y) {
-        if constexpr (std::is_same_v<OT, half>) return __floats2half2_rn(x, y); else return __floats2bfloat162_rn(x, y);
+        if constexpr (std::is_same_v<OT, half>) return lfSatHalf2(x, y); else return __floats2bfloat162_rn(x, y);
       };
       using OT2 = decltype(cv(0.f, 0.f));
       *reinterpret_cast<OT2*>(Ys + (mt * 16 + g) * (D + 8) + e) =
@@ -1721,7 +1730,7 @@ __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8(const half* __restr
     const half* p = base + (size_t)i * (4 * W) + e;
     float2 a = __half22float2(*reinterpret_cast<const half2*>(p)), c = __half22float2(*reinterpret_cast<const half2*>(p + 2));
     if (qBias) { a.x += qBias[h * D + e]; a.y += qBias[h * D + e + 1]; c.x += qBias[h * D + e + 2]; c.y += qBias[h * D + e + 3]; }
-    half2 lo = __floats2half2_rn(a.x * qs, a.y * qs), hi = __floats2half2_rn(c.x * qs, c.y * qs);
+    half2 lo = lfSatHalf2(a.x * qs, a.y * qs), hi = lfSatHalf2(c.x * qs, c.y * qs);
     return e4m3x2(*reinterpret_cast<uint32_t*>(&lo)) | e4m3x2(*reinterpret_cast<uint32_t*>(&hi)) << 16;
   };
   uint32_t qa[MT][4];
@@ -1784,7 +1793,10 @@ __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8(const half* __restr
       full = __any_sync(~0u, over);
       if (!full) {
 #pragma unroll
-        for (int mt = 0; mt < MT; ++mt) { hn[mt][0] = __float2half2_rn(mx[mt][0] - 8.f); hn[mt][1] = __float2half2_rn(mx[mt][1] - 8.f); }
+        for (int mt = 0; mt < MT; ++mt) {
+          hn[mt][0] = __float2half2_rn(mx[mt][0] > -INFINITY ? lfSatHalfF(mx[mt][0] - 8.f) : 0.f);
+          hn[mt][1] = __float2half2_rn(mx[mt][1] > -INFINITY ? lfSatHalfF(mx[mt][1] - 8.f) : 0.f);
+        }
       }
     }
     if (full) {
@@ -1797,12 +1809,13 @@ __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8(const half* __restr
         t0 = fmaxf(t0, __shfl_xor_sync(~0u, t0, 1)); t0 = fmaxf(t0, __shfl_xor_sync(~0u, t0, 2));
         t1 = fmaxf(t1, __shfl_xor_sync(~0u, t1, 1)); t1 = fmaxf(t1, __shfl_xor_sync(~0u, t1, 2));
         float n0 = __half2float(__float2half(fmaxf(mx[mt][0], t0))), n1 = __half2float(__float2half(fmaxf(mx[mt][1], t1)));
-        float c0 = exp2f(mx[mt][0] - n0), c1 = exp2f(mx[mt][1] - n1);
+        float c0 = n0 > -INFINITY ? exp2f(mx[mt][0] - n0) : 0.f, c1 = n1 > -INFINITY ? exp2f(mx[mt][1] - n1) : 0.f;
         mx[mt][0] = n0; mx[mt][1] = n1;
   #pragma unroll
         for (int et = 0; et < D / 8; ++et) { o[mt][et][0] *= c0; o[mt][et][1] *= c0; o[mt][et][2] *= c1; o[mt][et][3] *= c1; }
         lsum[mt][0] *= c0; lsum[mt][1] *= c0; lsum[mt][2] *= c1; lsum[mt][3] *= c1;
-        hn[mt][0] = __float2half2_rn(n0 - 8.f); hn[mt][1] = __float2half2_rn(n1 - 8.f);
+        hn[mt][0] = __float2half2_rn(n0 > -INFINITY ? lfSatHalfF(n0 - 8.f) : 0.f);
+        hn[mt][1] = __float2half2_rn(n1 > -INFINITY ? lfSatHalfF(n1 - 8.f) : 0.f);
       }
     }
     // O += P V, 32 keys an MMA
@@ -1837,18 +1850,19 @@ __global__ void __launch_bounds__(WARPS * RR * 32, 2) flash8(const half* __restr
   for (int mt = 0; mt < MT; ++mt) {
     int i0 = q0 + warp * 16 * MT + mt * 16 + g, i1 = i0 + 8;
     float l0 = lsum[mt][0], l1 = lsum[mt][2];
+    float inv0 = l0 > 0.f ? 1.f / l0 : 0.f, inv1 = l1 > 0.f ? 1.f / l1 : 0.f;
 #pragma unroll
     for (int et = 0; et < D / 8; ++et) {
       int e = et * 8 + tig * 2;
       if (live && i0 < n) {
         float2 a = __half22float2(*reinterpret_cast<const half2*>(base + (size_t)i0 * (4 * W) + 3 * W + e));
         *reinterpret_cast<half2*>(out + (rl * n + i0) * (size_t)W + h * D + e) =
-          __floats2half2_rn(o[mt][et][0] / l0 / (1.f + __expf(-a.x)), o[mt][et][1] / l0 / (1.f + __expf(-a.y)));
+          lfSatHalf2(o[mt][et][0] * inv0 / (1.f + __expf(-a.x)), o[mt][et][1] * inv0 / (1.f + __expf(-a.y)));
       }
       if (live && i1 < n) {
         float2 a = __half22float2(*reinterpret_cast<const half2*>(base + (size_t)i1 * (4 * W) + 3 * W + e));
         *reinterpret_cast<half2*>(out + (rl * n + i1) * (size_t)W + h * D + e) =
-          __floats2half2_rn(o[mt][et][2] / l1 / (1.f + __expf(-a.x)), o[mt][et][3] / l1 / (1.f + __expf(-a.y)));
+          lfSatHalf2(o[mt][et][2] * inv1 / (1.f + __expf(-a.x)), o[mt][et][3] * inv1 / (1.f + __expf(-a.y)));
       }
     }
   }

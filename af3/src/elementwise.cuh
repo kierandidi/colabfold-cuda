@@ -218,7 +218,7 @@ __global__ void centerNormHK(const float* __restrict__ prod, TY* __restrict__ ou
       #pragma unroll
       for (int k = 0; k < 8; ++k) {
         float yv = (tv[k] - mean) * inv * sc[k] + of[k];
-        if constexpr (std::is_same_v<TY, half>) outRow[k * 32 + lane] = __float2half(yv);
+        if constexpr (std::is_same_v<TY, half>) outRow[k * 32 + lane] = lfSatHalf(yv);
         else outRow[k * 32 + lane] = yv;
       }
     }
@@ -266,7 +266,7 @@ __global__ void centerNormHK(const float* __restrict__ prod, TY* __restrict__ ou
       #pragma unroll
       for (int k = 0; k < 4; ++k) {
         float yv = (tv[k] - mean) * inv * sc[k] + of[k];
-        if constexpr (std::is_same_v<TY, half>) outRow[k * 32 + lane] = __float2half(yv);
+        if constexpr (std::is_same_v<TY, half>) outRow[k * 32 + lane] = lfSatHalf(yv);
         else outRow[k * 32 + lane] = yv;
       }
     }
@@ -314,7 +314,7 @@ __global__ void centerNormHK(const float* __restrict__ prod, TY* __restrict__ ou
       #pragma unroll
       for (int k = 0; k < 2; ++k) {
         float yv = (tv[k] - mean) * inv * sc[k] + of[k];
-        if constexpr (std::is_same_v<TY, half>) outRow[k * 32 + lane] = __float2half(yv);
+        if constexpr (std::is_same_v<TY, half>) outRow[k * 32 + lane] = lfSatHalf(yv);
         else outRow[k * 32 + lane] = yv;
       }
     }
@@ -336,7 +336,7 @@ __global__ void centerNormHK(const float* __restrict__ prod, TY* __restrict__ ou
     float inv = rsqrtf(v / C + 1e-5f);
     for (int c = lane; c < C; c += 32) {
       float yv = (tile[c * 33 + row] - mean) * inv * scale[c] + offset[c];
-      if constexpr (std::is_same_v<TY, half>) out[r * C + c] = __float2half(yv);
+      if constexpr (std::is_same_v<TY, half>) out[r * C + c] = lfSatHalf(yv);
       else out[r * C + c] = yv;
     }
   }
@@ -406,7 +406,7 @@ layerNormVK(const TI* __restrict__ x, TO* __restrict__ y, size_t rows, const flo
       }
       uint2 out2;
       if constexpr (std::is_same_v<TO, half>) {
-        half2 h0 = __floats2half2_rn(a0, b0), h1 = __floats2half2_rn(a1, b1);
+        half2 h0 = lfSatHalf2(a0, b0), h1 = lfSatHalf2(a1, b1);
         out2.x = *reinterpret_cast<uint32_t*>(&h0); out2.y = *reinterpret_cast<uint32_t*>(&h1);
       } else {
         __nv_bfloat162 h0 = __floats2bfloat162_rn(a0, b0), h1 = __floats2bfloat162_rn(a1, b1);
@@ -416,7 +416,7 @@ layerNormVK(const TI* __restrict__ x, TO* __restrict__ y, size_t rows, const flo
     } else {
       float a = (v[k][0] - mean) * inv * sc[k][0] + of[k][0], b = (v[k][1] - mean) * inv * sc[k][1] + of[k][1];
       if constexpr (RELU) { a = fmaxf(a, 0.f); b = fmaxf(b, 0.f); }
-      if constexpr (std::is_same_v<TO, half>) *reinterpret_cast<half2*>(y + row * C + c) = __floats2half2_rn(a, b);
+      if constexpr (std::is_same_v<TO, half>) *reinterpret_cast<half2*>(y + row * C + c) = lfSatHalf2(a, b);
       else *reinterpret_cast<__nv_bfloat162*>(y + row * C + c) = __floats2bfloat162_rn(a, b);
     }
   }
@@ -557,8 +557,8 @@ __global__ void opmAddK(float* pair, const float* x, const float* bias, const fl
       uint2 u2 = *reinterpret_cast<const uint2*>(reinterpret_cast<const PT*>(pair) + at);
       float2 q0 = __half22float2(*reinterpret_cast<const half2*>(&u2.x));
       float2 q1 = __half22float2(*reinterpret_cast<const half2*>(&u2.y));
-      half2 o0 = __floats2half2_rn(q0.x + v.x, q0.y + v.y);
-      half2 o1 = __floats2half2_rn(q1.x + v.z, q1.y + v.w);
+      half2 o0 = lfSatHalf2(q0.x + v.x, q0.y + v.y);
+      half2 o1 = lfSatHalf2(q1.x + v.z, q1.y + v.w);
       *reinterpret_cast<uint2*>(reinterpret_cast<PT*>(pair) + at) = make_uint2(*reinterpret_cast<uint32_t*>(&o0), *reinterpret_cast<uint32_t*>(&o1));
     }
     return;

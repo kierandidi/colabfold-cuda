@@ -118,7 +118,7 @@ __global__ void pwaToHeadsK(const TI* v, TO* out, int S, int T, int heads, int d
 __device__ __forceinline__ float pwaF(float x) { return x; }
 __device__ __forceinline__ float pwaF(half x) { return __half2float(x); }
 __device__ __forceinline__ void pwaPut(float* p, float v) { *p = v; }
-__device__ __forceinline__ void pwaPut(half* p, float v) { *p = __float2half(v); }
+__device__ __forceinline__ void pwaPut(half* p, float v) { *p = lfSatHalf(v); }
 template <class TV>
 __global__ void pwaFromHeadsK(const TV* o, const TV* gate, TV* out, int S, int T, int heads, int d) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -170,7 +170,7 @@ __global__ void pwaWeightsHK(const float* w, half* wh, int T, int Tp, size_t row
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= rowsN * Tp) return;
   size_t r = t / Tp; int j = (int)(t % Tp);
-  wh[t] = j < T ? __float2half(w[r * T + j]) : __float2half(0.f);
+  wh[t] = j < T ? lfSatHalf(w[r * T + j]) : __float2half(0.f);
 }
 // pair16: the pair's buffer holds bf16 (MSA Pairformer's PAIR_BF16; 256 channels)
 // The per-head weighted sum and its gate in one kernel (msaPairWeightedAveragingFast): for each head h,
@@ -284,8 +284,8 @@ __global__ void __launch_bounds__(PH_NTH) pwaHeadK(const half* __restrict__ vg, 
 #pragma unroll
     for (int nt = 0; nt < 4; ++nt) {
       const int m = wm * 64 + mt * 16 + g, n = wn * 32 + nt * 8 + tig * 2;
-      o[n * PH_LDO + m] = __float2half(acc[mt][nt][0]); o[(n + 1) * PH_LDO + m] = __float2half(acc[mt][nt][1]);
-      o[n * PH_LDO + m + 8] = __float2half(acc[mt][nt][2]); o[(n + 1) * PH_LDO + m + 8] = __float2half(acc[mt][nt][3]);
+      o[n * PH_LDO + m] = lfSatHalf(acc[mt][nt][0]); o[(n + 1) * PH_LDO + m] = lfSatHalf(acc[mt][nt][1]);
+      o[n * PH_LDO + m + 8] = lfSatHalf(acc[mt][nt][2]); o[(n + 1) * PH_LDO + m + 8] = lfSatHalf(acc[mt][nt][3]);
     }
   __syncthreads();
 #pragma unroll
@@ -299,7 +299,7 @@ __global__ void __launch_bounds__(PH_NTH) pwaHeadK(const half* __restrict__ vg, 
     const half *op = reinterpret_cast<const half*>(&ov), *gp = reinterpret_cast<const half*>(&gv);
     uint4 rv; half* rp = reinterpret_cast<half*>(&rv);
 #pragma unroll
-    for (int e = 0; e < 8; ++e) rp[e] = __float2half(__half2float(op[e]) * sigmH(__half2float(gp[e])));
+    for (int e = 0; e < 8; ++e) rp[e] = lfSatHalf(__half2float(op[e]) * sigmH(__half2float(gp[e])));
     *reinterpret_cast<uint4*>(out + row * Wd + h * d + ec) = rv;
   }
 }

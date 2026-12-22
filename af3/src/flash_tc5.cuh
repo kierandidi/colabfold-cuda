@@ -155,6 +155,7 @@ __device__ __forceinline__ void stWait() {
 #endif
 }
 __device__ __forceinline__ uint32_t f16x2(float lo, float hi) {
+  lo = lfSatHalfF(lo); hi = lfSatHalfF(hi);
   uint32_t r; asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(r) : "f"(hi), "f"(lo)); return r;
 }
 __device__ __forceinline__ float2 sub2(float2 a, float b) {     // FADD2 (sm_100)
@@ -496,7 +497,7 @@ __global__ void __launch_bounds__(32 * tcWarps<R>(), 1) flashTc(const __grid_con
           st32(tmO, ov); st1(tmO + 32, sv);
           stWait();
         }
-        const float ref = mx - OFF;
+        const float ref = mx > -INFINITY ? mx - OFF : 0.f;
         // P = 2^(s - ref) a key pair at a time (adjacent keys stay adjacent in fp8VtK's order: its pairs move whole), each
         // pair two f32 exponentials and one conversion to an e4m3 pair, laid at its position pair
         unsigned short pe[32];
@@ -529,7 +530,8 @@ __global__ void __launch_bounds__(32 * tcWarps<R>(), 1) flashTc(const __grid_con
       ld32(tmO, ov); ld1(tmO + 32, sv);
       ldWait();
       if (q < n && row < rows) {
-        const float inv = 1.f / __uint_as_float(sv);
+        const float sumv = __uint_as_float(sv);
+        const float inv = sumv > 0.f ? 1.f / sumv : 0.f;
         half* o = out + ((size_t)row * n + q) * (size_t)W + h * D;
 #pragma unroll
         for (int c = 0; c < 4; ++c) {
@@ -539,7 +541,7 @@ __global__ void __launch_bounds__(32 * tcWarps<R>(), 1) flashTc(const __grid_con
             const float2 a = __half22float2(*reinterpret_cast<const half2*>(&(&gv[c].x)[e]));
             const float v0 = __uint_as_float(ov[8 * c + 2 * e]) * inv / (1.f + ex2f(-a.x * LOG2E)),
                         v1 = __uint_as_float(ov[8 * c + 2 * e + 1]) * inv / (1.f + ex2f(-a.y * LOG2E));
-            const half2 hv = __floats2half2_rn(v0, v1);
+            const half2 hv = lfSatHalf2(v0, v1);
             res[e] = *reinterpret_cast<const uint32_t*>(&hv);
           }
           *reinterpret_cast<uint4*>(o + 8 * c) = make_uint4(res[0], res[1], res[2], res[3]);
@@ -815,10 +817,11 @@ __global__ void __launch_bounds__(32 * th::WARPS, 1) flashTcH(const __grid_const
           st32(tmO, ov); st16(tmO + 32, o2); st1(tmO + 48, sv);
           stWait();
         }
+        const float ref = mx > -INFINITY ? mx : 0.f;
         uint32_t pw[32];   // P in f16, key pairs in order
 #pragma unroll
         for (int c = 0; c < 32; ++c) {
-          const float2 d = sub2(make_float2(x[2 * c], x[2 * c + 1]), mx);
+          const float2 d = sub2(make_float2(x[2 * c], x[2 * c + 1]), ref);
           pw[c] = f16x2(ex2f(d.x), ex2f(d.y));
         }
         TCP_T(b1);
@@ -841,7 +844,8 @@ __global__ void __launch_bounds__(32 * th::WARPS, 1) flashTcH(const __grid_const
       ld32(tmO, ov); ld16(tmO + 32, ov + 32); ld1(tmO + 48, sv);
       ldWait();
       if (q < n && row < rows) {
-        const float inv = 1.f / __uint_as_float(sv);
+        const float sumv = __uint_as_float(sv);
+        const float inv = sumv > 0.f ? 1.f / sumv : 0.f;
         half* o = out + ((size_t)row * n + q) * (size_t)W + h * D;
 #pragma unroll
         for (int c = 0; c < 6; ++c) {

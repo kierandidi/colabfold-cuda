@@ -321,7 +321,7 @@ __global__ void gatedAddToHalfK(const float* __restrict__ x, const float* __rest
   float4 xv = __ldg(reinterpret_cast<const float4*>(x) + t);
   float4 hv = __ldg(reinterpret_cast<const float4*>(h) + t);
   float4 gv = __ldg(reinterpret_cast<const float4*>(gate) + gr * ldg4 + col4);
-  storeVec4<half>(xh, (int)t,
+  storeVec4<half>(xh, t,
                   xv.x + gv.x * hv.x, xv.y + gv.y * hv.y,
                   xv.z + gv.z * hv.z, xv.w + gv.w * hv.w);
 }
@@ -347,12 +347,17 @@ readoutTailK(const float* __restrict__ h, const float* __restrict__ ah,
   size_t row = (size_t)blockIdx.x * 8 + (threadIdx.x >> 5);
   int lane = threadIdx.x & 31;
   if (row >= RN) return;
-  unsigned urow = (unsigned)row, uN = (unsigned)N;
-  int s = (int)(urow / uN), al = (int)(urow - (unsigned)s * uN);
+  size_t s, al;
+  if (RN <= UINT32_MAX) {
+    unsigned urow = (unsigned)row, uN = (unsigned)N, us = urow / uN;
+    s = us; al = urow - us * uN;
+  } else {
+    s = row / (size_t)N; al = row - s * (size_t)N;
+  }
   int pad = __ldg(atomPad + al);
   int tokIdx = pad ? __ldg(atomTok + al) : 0;
   const float4* hr4 = reinterpret_cast<const float4*>(h + row * Hd);
-  const float4* ahr4 = reinterpret_cast<const float4*>(ah + ((size_t)s * T + tokIdx) * Hd);
+  const float4* ahr4 = reinterpret_cast<const float4*>(ah + (s * (size_t)T + (size_t)tokIdx) * Hd);
   float4 xv[3];
   float sum = 0.f;
   #pragma unroll

@@ -2135,19 +2135,30 @@ template <class K> void smemAttrNamed(K kernel, size_t bytes, const char* name) 
     CK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)bytes));
 }
 #define smemAttr(kernel, bytes) smemAttrNamed(kernel, (size_t)(bytes), #kernel)
+// Saturating float -> fp16 conversion: clamp finite values to [-65504, 65504] so fp16 overflow
+// saturates instead of turning into +/-Inf (matching Metal's lf_sat_half), while preserving NaN / +/-Inf.
+__device__ __forceinline__ float lfSatHalfF(float v) {
+  return isfinite(v) ? fminf(fmaxf(v, -65504.f), 65504.f) : v;
+}
+__device__ __forceinline__ half lfSatHalf(float v) {
+  return __float2half(lfSatHalfF(v));
+}
+__device__ __forceinline__ half2 lfSatHalf2(float lo, float hi) {
+  return __floats2half2_rn(lfSatHalfF(lo), lfSatHalfF(hi));
+}
 __global__ void toHalfK(const float* __restrict__ x, half* __restrict__ y, size_t n) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if ((n & 3) == 0 && (((uintptr_t)x & 15) == 0) && (((uintptr_t)y & 7) == 0)) {
     size_t n4 = n >> 2;
     if (t < n4) {
       float4 v = __ldg(reinterpret_cast<const float4*>(x) + t);
-      half2 a = __floats2half2_rn(v.x, v.y), b = __floats2half2_rn(v.z, v.w);
+      half2 a = lfSatHalf2(v.x, v.y), b = lfSatHalf2(v.z, v.w);
       uint2 u; u.x = *reinterpret_cast<uint32_t*>(&a); u.y = *reinterpret_cast<uint32_t*>(&b);
       reinterpret_cast<uint2*>(y)[t] = u;
     }
     return;
   }
-  if (t < n) y[t] = __float2half(x[t]);
+  if (t < n) y[t] = lfSatHalf(x[t]);
 }
 inline unsigned blocks(size_t n, int t = 256) { return (unsigned)((n + t - 1) / t); }
 
@@ -2505,12 +2516,12 @@ convertTableK(const float* __restrict__ src, half* __restrict__ dst, const size_
   uint2* h4 = reinterpret_cast<uint2*>(h);
   for (size_t i4 = tid; i4 < n4; i4 += stride) {
     float4 v = __ldg(f4 + i4);
-    half2 a = __floats2half2_rn(v.x, v.y), b = __floats2half2_rn(v.z, v.w);
+    half2 a = lfSatHalf2(v.x, v.y), b = lfSatHalf2(v.z, v.w);
     uint2 u; u.x = *reinterpret_cast<uint32_t*>(&a); u.y = *reinterpret_cast<uint32_t*>(&b);
     h4[i4] = u;
   }
   size_t base = n4 << 2;
-  if (tid < (n & 3)) h[base + tid] = __float2half(__ldg(f + base + tid));
+  if (tid < (n & 3)) h[base + tid] = lfSatHalf(__ldg(f + base + tid));
 }
 inline const half* segmentHalf(const std::string& k) {
   const Entry& e0 = M.at(k);
@@ -2685,7 +2696,8 @@ template <class T> __device__ __forceinline__ float toF(T v) {
 template <class T> __device__ __forceinline__ T fromF(float v) {
   if constexpr (std::is_same_v<T, float>) return v;
   else if constexpr (std::is_same_v<T, __nv_bfloat16>) return __float2bfloat16(v);
-  else return __float2half(v);
+  else if constexpr (std::is_same_v<T, half>) return lfSatHalf(v);
+  else return (T)v;
 }
 // two adjacent elements of a 16-bit tensor as floats, bf16 or f16
 template <class T> __device__ __forceinline__ float2 ld2f(const T* p) {

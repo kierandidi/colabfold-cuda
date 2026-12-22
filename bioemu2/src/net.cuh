@@ -50,8 +50,8 @@ __global__ void be2ToHalfK(const float* __restrict__ x, half* __restrict__ y, si
     size_t n4 = n >> 2;
     if (t < n4) {
       float4 v = __ldg(reinterpret_cast<const float4*>(x) + t);
-      __half2 h0 = __floats2half2_rn(v.x, v.y);
-      __half2 h1 = __floats2half2_rn(v.z, v.w);
+      __half2 h0 = lfSatHalf2(v.x, v.y);
+      __half2 h1 = lfSatHalf2(v.z, v.w);
       uint2 out;
       out.x = *reinterpret_cast<const unsigned*>(&h0);
       out.y = *reinterpret_cast<const unsigned*>(&h1);
@@ -59,7 +59,7 @@ __global__ void be2ToHalfK(const float* __restrict__ x, half* __restrict__ y, si
     }
     return;
   }
-  if (t < n) y[t] = __float2half(x[t]);
+  if (t < n) y[t] = lfSatHalf(x[t]);
 }
 __global__ void toBf16K(const float* __restrict__ x, __nv_bfloat16* __restrict__ y, size_t n) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -112,9 +112,8 @@ template <class TH> __global__ void toHalfRowsK(const float* __restrict__ x, TH*
     float4 v = __ldg(reinterpret_cast<const float4*>(x) + r * ldx4 + c4);
     uint2 out;
     if constexpr (std::is_same_v<TH, half>) {
-      auto cl = [](float a) { return fminf(fmaxf(a, -65504.f), 65504.f); };
-      __half2 h0 = __floats2half2_rn(cl(v.x), cl(v.y));
-      __half2 h1 = __floats2half2_rn(cl(v.z), cl(v.w));
+      __half2 h0 = lfSatHalf2(v.x, v.y);
+      __half2 h1 = lfSatHalf2(v.z, v.w);
       out.x = *reinterpret_cast<const unsigned*>(&h0);
       out.y = *reinterpret_cast<const unsigned*>(&h1);
     } else {
@@ -129,7 +128,7 @@ template <class TH> __global__ void toHalfRowsK(const float* __restrict__ x, TH*
   if (t >= rows * in) return;
   const float v = x[(t / in) * ldx + t % in];
   // (saturated: a padding atom's state, which nothing reads, grows past f16 and would be inf)
-  if constexpr (std::is_same_v<TH, half>) y[t] = __float2half(fminf(fmaxf(v, -65504.f), 65504.f)); else y[t] = __float2bfloat16(v);
+  if constexpr (std::is_same_v<TH, half>) y[t] = lfSatHalf(v); else y[t] = __float2bfloat16(v);
 }
 template <class TH> inline void toHalfRows(const float* X, TH* xh, size_t rows, int in, int ldx) {
   int lx = ldx ? ldx : in;
@@ -204,16 +203,15 @@ template <class TH> inline const TH* stackedMirror(const float* w1, const float*
   return stackedMirror2<TH>(w1, n, w2, n);
 }
 template <class TH> __device__ __forceinline__ TH toH(float v) {
-  if constexpr (std::is_same_v<TH, half>) return __float2half(fminf(fmaxf(v, -65504.f), 65504.f));
+  if constexpr (std::is_same_v<TH, half>) return lfSatHalf(v);
   else return __float2bfloat16(v);
 }
-template <class TY> __device__ __forceinline__ void storeVec4(TY* dst, int c4, float o0, float o1, float o2, float o3) {
+template <class TY> __device__ __forceinline__ void storeVec4(TY* dst, size_t c4, float o0, float o1, float o2, float o3) {
   if constexpr (std::is_same_v<TY, float>) {
     reinterpret_cast<float4*>(dst)[c4] = make_float4(o0, o1, o2, o3);
   } else if constexpr (std::is_same_v<TY, half>) {
-    auto cl = [](float a) { return fminf(fmaxf(a, -65504.f), 65504.f); };
-    __half2 h0 = __floats2half2_rn(cl(o0), cl(o1));
-    __half2 h1 = __floats2half2_rn(cl(o2), cl(o3));
+    __half2 h0 = lfSatHalf2(o0, o1);
+    __half2 h1 = lfSatHalf2(o2, o3);
     uint2 u;
     u.x = *reinterpret_cast<const unsigned*>(&h0);
     u.y = *reinterpret_cast<const unsigned*>(&h1);
@@ -387,8 +385,8 @@ __global__ void interleave4ToHalfK(const float* __restrict__ w1, const float* __
   size_t g = g2 >> 1;
   const float* src = (g2 & 1) ? w2 : w1;
   float4 v = __ldg(reinterpret_cast<const float4*>(src) + g * (size_t)C + c4);
-  __half2 h0 = __floats2half2_rn(v.x, v.y);
-  __half2 h1 = __floats2half2_rn(v.z, v.w);
+  __half2 h0 = lfSatHalf2(v.x, v.y);
+  __half2 h1 = lfSatHalf2(v.z, v.w);
   uint2 u;
   u.x = *reinterpret_cast<const unsigned*>(&h0);
   u.y = *reinterpret_cast<const unsigned*>(&h1);
@@ -419,10 +417,10 @@ __global__ void swigluInterleaved8K(const uint4* __restrict__ h12, uint4* __rest
   float2 a3 = __half22float2(*reinterpret_cast<const __half2*>(&u1.y));
   float2 b2 = __half22float2(*reinterpret_cast<const __half2*>(&u1.z));
   float2 b3 = __half22float2(*reinterpret_cast<const __half2*>(&u1.w));
-  __half2 o0 = __floats2half2_rn(fastSiluF(a0.x) * (b0.x * invS), fastSiluF(a0.y) * (b0.y * invS));
-  __half2 o1 = __floats2half2_rn(fastSiluF(a1.x) * (b1.x * invS), fastSiluF(a1.y) * (b1.y * invS));
-  __half2 o2 = __floats2half2_rn(fastSiluF(a2.x) * (b2.x * invS), fastSiluF(a2.y) * (b2.y * invS));
-  __half2 o3 = __floats2half2_rn(fastSiluF(a3.x) * (b3.x * invS), fastSiluF(a3.y) * (b3.y * invS));
+  __half2 o0 = lfSatHalf2(fastSiluF(a0.x) * (b0.x * invS), fastSiluF(a0.y) * (b0.y * invS));
+  __half2 o1 = lfSatHalf2(fastSiluF(a1.x) * (b1.x * invS), fastSiluF(a1.y) * (b1.y * invS));
+  __half2 o2 = lfSatHalf2(fastSiluF(a2.x) * (b2.x * invS), fastSiluF(a2.y) * (b2.y * invS));
+  __half2 o3 = lfSatHalf2(fastSiluF(a3.x) * (b3.x * invS), fastSiluF(a3.y) * (b3.y * invS));
   uint4 out;
   out.x = *reinterpret_cast<const unsigned*>(&o0);
   out.y = *reinterpret_cast<const unsigned*>(&o1);
@@ -518,7 +516,7 @@ __global__ void sigmoidMulToK(const float* __restrict__ h, const float* __restri
     if (t < n4) {
       float4 hv = __ldg(reinterpret_cast<const float4*>(h) + t);
       float4 gv = __ldg(reinterpret_cast<const float4*>(g) + t);
-      storeVec4<half>(y, (int)t,
+      storeVec4<half>(y, t,
                       hv.x / (1.f + expf(-gv.x)), hv.y / (1.f + expf(-gv.y)),
                       hv.z / (1.f + expf(-gv.z)), hv.w / (1.f + expf(-gv.w)));
     }
@@ -1232,10 +1230,10 @@ swigluS2QInterleaved8K(const uint4* __restrict__ h12Atom, const uint4* __restric
     float2 x2 = comb(a1.x, u1.x, vf4, bf4), x3 = comb(a1.y, u1.y, vf5, bf5);
     float2 y2 = comb(a1.z, u1.z, vf6, bf6), y3 = comb(a1.w, u1.w, vf7, bf7);
     constexpr float invS = 1.f / 64.f;
-    __half2 o0 = __floats2half2_rn(fastSiluF(x0.x) * (y0.x * invS), fastSiluF(x0.y) * (y0.y * invS));
-    __half2 o1 = __floats2half2_rn(fastSiluF(x1.x) * (y1.x * invS), fastSiluF(x1.y) * (y1.y * invS));
-    __half2 o2 = __floats2half2_rn(fastSiluF(x2.x) * (y2.x * invS), fastSiluF(x2.y) * (y2.y * invS));
-    __half2 o3 = __floats2half2_rn(fastSiluF(x3.x) * (y3.x * invS), fastSiluF(x3.y) * (y3.y * invS));
+    __half2 o0 = lfSatHalf2(fastSiluF(x0.x) * (y0.x * invS), fastSiluF(x0.y) * (y0.y * invS));
+    __half2 o1 = lfSatHalf2(fastSiluF(x1.x) * (y1.x * invS), fastSiluF(x1.y) * (y1.y * invS));
+    __half2 o2 = lfSatHalf2(fastSiluF(x2.x) * (y2.x * invS), fastSiluF(x2.y) * (y2.y * invS));
+    __half2 o3 = lfSatHalf2(fastSiluF(x3.x) * (y3.x * invS), fastSiluF(x3.y) * (y3.y * invS));
     uint4 out;
     out.x = *reinterpret_cast<const unsigned*>(&o0);
     out.y = *reinterpret_cast<const unsigned*>(&o1);

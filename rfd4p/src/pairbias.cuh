@@ -89,7 +89,7 @@ pairBiasMmaK(const __half* __restrict__ z, const __half* __restrict__ wb, const 
         if (h >= HEADS) continue;
         const float out = dead ? -1e4f : acc[t][half_ * 2 + e] * inv;
         __half* dst = h < SPLIT ? bias : bias2;
-        dst[(size_t)(h < SPLIT ? h : h - SPLIT) * n * stride + (size_t)i * stride + j] = __float2half(fmaxf(out, -6e4f));
+        dst[(size_t)(h < SPLIT ? h : h - SPLIT) * n * stride + (size_t)i * stride + j] = __float2half(fminf(fmaxf(out, -6e4f), 6e4f));
       }
     }
   }

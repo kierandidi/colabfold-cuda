@@ -1531,16 +1531,25 @@ addGridK(float* __restrict__ pair, const TO* __restrict__ out, int n, int C, siz
     if ((C & 7) == 0) {
       int c8 = C >> 3;
       size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-      if (t >= R * n * c8) return;
+      size_t total = R * (size_t)n * (size_t)c8;
+      if (t >= total) return;
       size_t idx8;
       if (!tr) {
         idx8 = (r0 * n) * (size_t)c8 + t;
       } else {
-        unsigned u = (unsigned)t, cu = (unsigned)c8, rest, c;
-        if ((cu & (cu - 1)) == 0) { c = u & (cu - 1); rest = u >> (__ffs(cu) - 1); }
-        else { rest = u / cu; c = u - rest * cu; }
-        unsigned nu = (unsigned)n, r_rel = rest / nu, j = rest - r_rel * nu;
-        size_t to = (size_t)j * nu + (r0 + r_rel);
+        size_t rest, c, r_rel, j;
+        if (total <= UINT32_MAX) {
+          unsigned u = (unsigned)t, cu = (unsigned)c8, nu = (unsigned)n, urest, uc;
+          if ((cu & (cu - 1)) == 0) { uc = u & (cu - 1); urest = u >> (__ffs(cu) - 1); }
+          else { urest = u / cu; uc = u - urest * cu; }
+          unsigned ur = urest / nu;
+          r_rel = ur; j = urest - ur * nu; c = uc;
+        } else {
+          if ((c8 & (c8 - 1)) == 0) { c = t & (size_t)(c8 - 1); rest = t >> (__ffs(c8) - 1); }
+          else { rest = t / (size_t)c8; c = t - rest * (size_t)c8; }
+          r_rel = rest / (size_t)n; j = rest - r_rel * (size_t)n;
+        }
+        size_t to = j * (size_t)n + (r0 + r_rel);
         idx8 = to * (size_t)c8 + c;
       }
       uint4 p = reinterpret_cast<uint4*>(pair)[idx8], a = reinterpret_cast<const uint4*>(out)[t];
@@ -1557,16 +1566,25 @@ addGridK(float* __restrict__ pair, const TO* __restrict__ out, int n, int C, siz
   }
   int c4 = C >> 2;
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (t >= R * n * c4) return;
+  size_t total = R * (size_t)n * (size_t)c4;
+  if (t >= total) return;
   size_t idx4;
   if (!tr) {
     idx4 = (r0 * n) * (size_t)c4 + t;
   } else {
-    unsigned u = (unsigned)t, cu = (unsigned)c4, rest, c;
-    if ((cu & (cu - 1)) == 0) { c = u & (cu - 1); rest = u >> (__ffs(cu) - 1); }
-    else { rest = u / cu; c = u - rest * cu; }
-    unsigned nu = (unsigned)n, r_rel = rest / nu, j = rest - r_rel * nu;
-    size_t to = (size_t)j * nu + (r0 + r_rel);
+    size_t rest, c, r_rel, j;
+    if (total <= UINT32_MAX) {
+      unsigned u = (unsigned)t, cu = (unsigned)c4, nu = (unsigned)n, urest, uc;
+      if ((cu & (cu - 1)) == 0) { uc = u & (cu - 1); urest = u >> (__ffs(cu) - 1); }
+      else { urest = u / cu; uc = u - urest * cu; }
+      unsigned ur = urest / nu;
+      r_rel = ur; j = urest - ur * nu; c = uc;
+    } else {
+      if ((c4 & (c4 - 1)) == 0) { c = t & (size_t)(c4 - 1); rest = t >> (__ffs(c4) - 1); }
+      else { rest = t / (size_t)c4; c = t - rest * (size_t)c4; }
+      r_rel = rest / (size_t)n; j = rest - r_rel * (size_t)n;
+    }
+    size_t to = j * (size_t)n + (r0 + r_rel);
     idx4 = to * (size_t)c4 + c;
   }
   float4 v = pairLd4<PT>(pair, idx4 * 4), o;

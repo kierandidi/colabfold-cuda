@@ -269,7 +269,7 @@ __device__ __forceinline__ void store4(float* p, float a, float b, float c, floa
   *reinterpret_cast<float4*>(p) = make_float4(a, b, c, d);
 }
 __device__ __forceinline__ void store4(half* p, float a, float b, float c, float d) {
-  half2 h0 = __floats2half2_rn(a, b), h1 = __floats2half2_rn(c, d);
+  half2 h0 = lfSatHalf2(a, b), h1 = lfSatHalf2(c, d);
   *reinterpret_cast<uint2*>(p) = make_uint2(*reinterpret_cast<uint32_t*>(&h0), *reinterpret_cast<uint32_t*>(&h1));
 }
 
@@ -687,12 +687,12 @@ atomAttentionMMA(const half* __restrict__ qg, const float* __restrict__ qBias,
   for (int et = 0; et < D / 8; ++et) {
     int e = et * 8 + tig * 2;
     float2 fa = __half22float2(ga[et]), fb = __half22float2(gb[et]);
-    half2 h0 = __floats2half2_rn((o[et][0] * inv0) * sigmH(fa.x), (o[et][1] * inv0) * sigmH(fa.y));
-    half2 h1 = __floats2half2_rn((o[et][2] * inv1) * sigmH(fb.x), (o[et][3] * inv1) * sigmH(fb.y));
+    half2 h0 = lfSatHalf2((o[et][0] * inv0) * sigmH(fa.x), (o[et][1] * inv0) * sigmH(fa.y));
+    half2 h1 = lfSatHalf2((o[et][2] * inv1) * sigmH(fb.x), (o[et][3] * inv1) * sigmH(fb.y));
     if (outScale != 1.f) {
       float2 f0 = __half22float2(h0), f1 = __half22float2(h1);
-      h0 = __floats2half2_rn(outScale * f0.x, outScale * f0.y);
-      h1 = __floats2half2_rn(outScale * f1.x, outScale * f1.y);
+      h0 = lfSatHalf2(outScale * f0.x, outScale * f0.y);
+      h1 = lfSatHalf2(outScale * f1.x, outScale * f1.y);
     }
     *reinterpret_cast<half2*>(out + i0 * Wd + h * D + e) = h0;
     *reinterpret_cast<half2*>(out + i1 * Wd + h * D + e) = h1;

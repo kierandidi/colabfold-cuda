@@ -129,7 +129,7 @@ __global__ void zInitTermsK(float* z, const float* rows, const float* cols, cons
   // the class's own vector for UNSPECIFIED (0) and UNSELECTED (1)
   if (k == 0) v += unspec[c];
   else if (k == 1) v += unsel[c];
-  else {
+  else if (k >= 2 && k <= 4) {
     const int W = 3 + 1 + C;
     const float* row = enc + (size_t)c * W;
     float e = encB[c] + row[k - 2] + row[3] * th;

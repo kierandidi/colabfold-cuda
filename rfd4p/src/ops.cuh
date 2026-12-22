@@ -26,8 +26,8 @@ __device__ __forceinline__ float4 quad4(const __half* p) {
 __device__ __forceinline__ void store4(float* p, float4 v) { *(float4*)p = v; }
 __device__ __forceinline__ void store4(__half* p, float4 v) {
   __half2* h = (__half2*)p;
-  h[0] = __floats2half2_rn(v.x, v.y);
-  h[1] = __floats2half2_rn(v.z, v.w);
+  h[0] = lfSatHalf2(v.x, v.y);
+  h[1] = lfSatHalf2(v.z, v.w);
 }
 // (four e4m3 in one 32-bit store: the FP8 pair transition's LayerNorm - fp8.cuh)
 __device__ __forceinline__ void store4(__nv_fp8_e4m3* p, float4 v) {
@@ -78,7 +78,7 @@ rmsNormRegK(const float* __restrict__ x, TY* __restrict__ y, size_t rows, int C,
     if (EXACT || c < C) {
       float r = xv[k] * inv;
       if (scale) r *= __ldg(scale + c);
-      if constexpr (std::is_same_v<TY, half>) yr[c] = __float2half(r);
+      if constexpr (std::is_same_v<TY, half>) yr[c] = lfSatHalf(r);
       else yr[c] = r;
     }
   }
@@ -117,7 +117,7 @@ layerNormInK(const TI* __restrict__ x, TO* __restrict__ y, size_t rows, int C,
     float r = (xv[k] - mean) * inv;
     if (scale) r *= __ldg(scale + c);
     if (offset) r += __ldg(offset + c);
-    yr[c] = (TO)r;
+    yr[c] = fromF<TO>(r);
   }
 }
 
@@ -144,7 +144,7 @@ rmsNormInK(const TI* __restrict__ x, TO* __restrict__ y, size_t rows, int C,
     const int c = k * 32 + lane;
     float r = xv[k] * inv;
     if (scale) r *= __ldg(scale + c);
-    yr[c] = (TO)r;
+    yr[c] = fromF<TO>(r);
   }
 }
 
@@ -181,7 +181,7 @@ __global__ void rmsNormK(const float* x, TY* y, size_t rows, int C, const float*
   for (int c = lane; c < C; c += 32) {
     float r = xr[c] * inv;
     if (scale) r *= scale[c];
-    if constexpr (std::is_same_v<TY, half>) y[row * ldy + c] = __float2half(r);
+    if constexpr (std::is_same_v<TY, half>) y[row * ldy + c] = lfSatHalf(r);
     else y[row * ldy + c] = r;
   }
 }
@@ -265,14 +265,14 @@ __global__ void swiGluSecondK(const T* __restrict__ wide, T* __restrict__ gated,
   int c = (int)(i - r * F);
   const T* w = wide + r * 2 * (size_t)F;
   const float xPart = (float)w[c], gate = (float)w[F + c];
-  gated[i] = (T)((gate / (1.f + __expf(-gate))) * xPart);
+  gated[i] = fromF<T>((gate / (1.f + __expf(-gate))) * xPart);
 }
 
 // float -> T, for narrowing a token-track activation on its way into an f16 GEMM.
 template <class T>
 __global__ void narrowK(const float* __restrict__ x, T* __restrict__ y, size_t n) {
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < n) y[i] = (T)x[i];
+  if (i < n) y[i] = fromF<T>(x[i]);
 }
 
 // ---------------------------------------------------------------- an update and the norm after it
@@ -464,7 +464,7 @@ pairBiasK(const TZ* __restrict__ z, const float* __restrict__ normW,
   for (int h = gl; h < HEADS; h += LANES) {
     const float out = dead ? -1e4f : dot[h] * scale;
     bias[(size_t)h * n * stride + (size_t)i * stride + j] =
-        std::is_same_v<T, half> ? (T)fmaxf(out, -6e4f) : (T)out;
+        std::is_same_v<T, half> ? fromF<T>(fminf(fmaxf(out, -6e4f), 6e4f)) : (T)out;
   }
 }
 
@@ -509,7 +509,7 @@ __global__ void addIntoK(float* __restrict__ y, const float* __restrict__ x, siz
 template <class T>
 __global__ void addIntoTK(T* __restrict__ y, const float* __restrict__ x, size_t n) {
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < n) y[i] = (T)((float)y[i] + x[i]);
+  if (i < n) y[i] = fromF<T>((float)y[i] + x[i]);
 }
 template <class T>
 __global__ void widenK(const T* __restrict__ x, float* __restrict__ y, size_t n) {
@@ -527,7 +527,7 @@ __global__ void mulSigmoidAddPlaneGateK(const TA* __restrict__ a, const T* __res
   size_t p = i / C;
   if (pairMask && pairMask[p] == 0.f) return;
   const float g = (float)gPlanes[(size_t)(i - p * C) * rows + p];
-  z[i] = (TZ)((float)z[i] + (float)a[i] * (1.f / (1.f + __expf(-g))));
+  z[i] = fromF<TZ>((float)z[i] + (float)a[i] * (1.f / (1.f + __expf(-g))));
 }
 
 // The same for the gated add. The gate stays a strided read - that is the layout the fused
@@ -550,8 +550,8 @@ __global__ void mulSigmoidAddPlaneGate4HK(const TA4* __restrict__ a, const T* __
   lo.y += aa.y / (1.f + __expf(-g[1]));
   hi.x += aa.z / (1.f + __expf(-g[2]));
   hi.y += aa.w / (1.f + __expf(-g[3]));
-  z[2 * i] = __floats2half2_rn(lo.x, lo.y);
-  z[2 * i + 1] = __floats2half2_rn(hi.x, hi.y);
+  z[2 * i] = lfSatHalf2(lo.x, lo.y);
+  z[2 * i + 1] = lfSatHalf2(hi.x, hi.y);
 }
 
 template <class TA, class T, class TZ>
@@ -580,7 +580,7 @@ __global__ void biasReluK(T* __restrict__ x, const float* __restrict__ bias, siz
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= rows * (size_t)C) return;
   const float v = (float)x[i] + bias[i % C];
-  x[i] = (T)(v < 0.f ? 0.f : v);
+  x[i] = fromF<T>(v < 0.f ? 0.f : v);
 }
 
 // 🔴 A SCALAR half KERNEL MOVES HALF THE BYTES IT COULD. One `half` a thread is a 2-byte access, and
@@ -596,7 +596,7 @@ __global__ void biasRelu2K(__half2* __restrict__ x, const float* __restrict__ bi
   float2 v = __half22float2(x[i]);
   v.x += b.x;
   v.y += b.y;
-  x[i] = __floats2half2_rn(v.x < 0.f ? 0.f : v.x, v.y < 0.f ? 0.f : v.y);
+  x[i] = lfSatHalf2(v.x < 0.f ? 0.f : v.x, v.y < 0.f ? 0.f : v.y);
 }
 
 template <class T>
@@ -617,7 +617,7 @@ __global__ void biasAddK(const float* __restrict__ x, const float* __restrict__ 
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= rows * (size_t)C) return;
   if (pairMask && pairMask[i / C] == 0.f) return;
-  z[i] = (TZ)((float)z[i] + x[i] + bias[i % C]);
+  z[i] = fromF<TZ>((float)z[i] + x[i] + bias[i % C]);
 }
 // Four at a time. The row length divides by four everywhere this runs, so a quad never straddles
 // two pairs and the mask is still one lookup a thread.
@@ -645,8 +645,8 @@ __global__ void biasAdd4HK(const float4* __restrict__ x, const float* __restrict
   const float4 bb = ((const float4*)bias)[i % C4], xx = x[i];
   float2 lo = __half22float2(z[2 * i]), hi = __half22float2(z[2 * i + 1]);
   lo.x += xx.x + bb.x; lo.y += xx.y + bb.y; hi.x += xx.z + bb.z; hi.y += xx.w + bb.w;
-  z[2 * i] = __floats2half2_rn(lo.x, lo.y);
-  z[2 * i + 1] = __floats2half2_rn(hi.x, hi.y);
+  z[2 * i] = lfSatHalf2(lo.x, lo.y);
+  z[2 * i + 1] = lfSatHalf2(hi.x, hi.y);
 }
 
 template <class TZ>
@@ -722,8 +722,8 @@ __global__ void gatePlanes2K(__half2* __restrict__ p, const float* __restrict__ 
   const __half2* bG = p + 3 * stride2 * (size_t)cH;
   const float2 ap = __half22float2(aP[i]), ag = __half22float2(aG[i]);
   const float2 bp = __half22float2(bP[i]), bg = __half22float2(bG[i]);
-  aP[i] = __floats2half2_rn(m.x * ap.x / (1.f + __expf(-ag.x)), m.y * ap.y / (1.f + __expf(-ag.y)));
-  bP[i] = __floats2half2_rn(m.x * bp.x / (1.f + __expf(-bg.x)), m.y * bp.y / (1.f + __expf(-bg.y)));
+  aP[i] = lfSatHalf2(m.x * ap.x / (1.f + __expf(-ag.x)), m.y * ap.y / (1.f + __expf(-ag.y)));
+  bP[i] = lfSatHalf2(m.x * bp.x / (1.f + __expf(-bg.x)), m.y * bp.y / (1.f + __expf(-bg.y)));
 }
 
 template <class T>
@@ -739,8 +739,8 @@ __global__ void gatePlanesK(T* __restrict__ p, const float* __restrict__ pairMas
   const T* bG = p + 3 * stride * (size_t)cH;
   const float a = m * (float)aP[i] / (1.f + __expf(-(float)aG[i]));
   const float b = m * (float)bP[i] / (1.f + __expf(-(float)bG[i]));
-  aP[i] = (T)a;
-  bP[i] = (T)b;
+  aP[i] = fromF<T>(a);
+  bP[i] = fromF<T>(b);
 }
 
 template <class T>
@@ -783,7 +783,7 @@ fromPlanesTiledK(const TI* __restrict__ in, TO* __restrict__ out, size_t pairs, 
   for (int r = threadIdx.y; r < TILE; r += blockDim.y) {
     const size_t p = p0 + r;
     const int c = c0 + threadIdx.x;
-    if (c < C && p < pairs) out[p * C + c] = (TO)(float)tile[threadIdx.x][r];
+    if (c < C && p < pairs) out[p * C + c] = fromF<TO>((float)tile[threadIdx.x][r]);
   }
 }
 template <class TI, class TO>
@@ -809,8 +809,8 @@ __global__ void packVGK(const float* __restrict__ src, T* __restrict__ qkvg, siz
   int c = (int)(i - pos * W);
   const float vv = src[pos * 4 * W + 2 * W + c], gg = src[pos * 4 * W + 3 * W + c];
   if constexpr (std::is_same_v<T, half>) {
-    qkvg[pos * 4 * W + 2 * W + c] = __float2half(vv);
-    qkvg[pos * 4 * W + 3 * W + c] = __float2half(gg);
+    qkvg[pos * 4 * W + 2 * W + c] = lfSatHalf(vv);
+    qkvg[pos * 4 * W + 3 * W + c] = lfSatHalf(gg);
   } else {
     qkvg[pos * 4 * W + 2 * W + c] = vv;
     qkvg[pos * 4 * W + 3 * W + c] = gg;
@@ -847,7 +847,7 @@ __global__ void biasLayoutK(const float* __restrict__ raw, T* __restrict__ bias,
     size_t pair = (size_t)row * n + col;
     v = (pairMask && pairMask[pair] == 0.f) ? -1e4f : raw[pair * heads + h] * scale;
   }
-  if constexpr (std::is_same_v<T, half>) bias[i] = __float2half(fmaxf(v, -6e4f));
+  if constexpr (std::is_same_v<T, half>) bias[i] = __float2half(fminf(fmaxf(v, -6e4f), 6e4f));
   else bias[i] = v;
 }
 

@@ -19,7 +19,7 @@ __global__ void rect2LayerNormK(const float* pair, const float* mask, half* out,
   for (int c = lane; c < C; c += 32) { float v = x ? x[c] : 0.f; s += v; ss += v * v; }
   for (int o = 16; o; o >>= 1) { s += __shfl_xor_sync(~0u, s, o); ss += __shfl_xor_sync(~0u, ss, o); }
   float mean = s / C, inv = rsqrtf(ss / C - mean * mean + 1e-5f);
-  for (int c = lane; c < C; c += 32) out[row * C + c] = __float2half(((x ? x[c] : 0.f) - mean) * inv * scale[c] + offset[c]);
+  for (int c = lane; c < C; c += 32) out[row * C + c] = lfSatHalf(((x ? x[c] : 0.f) - mean) * inv * scale[c] + offset[c]);
   if (lane == 0 && m) m[row] = p != SIZE_MAX ? (mask ? mask[p] : 1.f) : 0.f;
 }
 __global__ void rect2GateK(const half* pg, const float* m, half* out, size_t q0, size_t cnt, int C, size_t size) {
@@ -35,7 +35,7 @@ __global__ void rect2GateK(const half* pg, const float* m, half* out, size_t q0,
   __syncthreads();
   for (int cy = ty; cy < 32; cy += 8) {
     size_t row = row0 + tx; int c = c0 + cy;
-    if (row < cnt && c < C) out[(size_t)c * size + q0 + row] = __float2half(A[tx][cy]);
+    if (row < cnt && c < C) out[(size_t)c * size + q0 + row] = lfSatHalf(A[tx][cy]);
   }
 }
 __global__ void rect2CenterNormK(const float* prod, half* out, size_t q0, size_t cnt, int C, size_t size,
@@ -56,7 +56,7 @@ __global__ void rect2CenterNormK(const float* prod, half* out, size_t q0, size_t
   for (int ry = ty; ry < 32; ry += 8) {
     size_t lr = row0 + ry; if (lr >= cnt) continue;
     for (int c = tx; c < C; c += 32)
-      out[lr * C + c] = __float2half((prod[(size_t)c * size + q0 + lr] - mean[ry]) * inv[ry] * scale[c] + offset[c]);
+      out[lr * C + c] = lfSatHalf((prod[(size_t)c * size + q0 + lr] - mean[ry]) * inv[ry] * scale[c] + offset[c]);
   }
 }
 __global__ void rect2GatedAddK(float* pair, const float* t1, const half* t2, TriRect2 r, size_t q0, size_t cnt, int n, int C) {

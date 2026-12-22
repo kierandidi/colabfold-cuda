@@ -23,13 +23,34 @@ struct StructuralRoom {
   ~StructuralRoom() { TIGHT_STACK = was; }
 };
 inline void swapBatch() {
-  std::vector<std::string> keys;
-  for (auto& [name, e] : M.index) if (name.rfind("sbatch.", 0) == 0) keys.push_back(name.substr(7));
-  for (auto& k : keys) {
+  // A move is undone by the next call: an sbatch.<k> entry with no batch.<k> counterpart
+  // (e.g. sbatch.bondMatrix on a plain protein with no bonds) is moved into batch.<k>, leaving
+  // no sbatch.<k> for the restoring call to discover. Record moved keys and put them back first
+  // (matching Metal's Model::swapPrefix).
+  static LF_TLS std::set<std::string> moved;
+  std::set<std::string> back, restored;
+  back.swap(moved);
+  auto dropCaches = [](const std::string& a, const std::string& b) {
+    for (const auto* key : {&a, &b}) { WF.erase(*key); WH.erase(*key); WLEN.erase(*key); IDEV.erase(*key); }
+  };
+  for (const auto& k : back) {
     std::string a = "batch." + k, b = "sbatch." + k;
-    if (!M.index.count(a)) { M.index[a] = M.index[b]; M.index.erase(b); }
+    auto ia = M.index.find(a);
+    if (ia != M.index.end() && !M.index.count(b)) {
+      M.index[b] = ia->second;
+      M.index.erase(ia);
+      dropCaches(a, b);
+      restored.insert(k);
+    }
+  }
+  std::vector<std::string> keys;
+  for (auto& [name, e] : M.index)
+    if (name.rfind("sbatch.", 0) == 0 && !restored.count(name.substr(7))) keys.push_back(name.substr(7));
+  for (const auto& k : keys) {
+    std::string a = "batch." + k, b = "sbatch." + k;
+    if (!M.index.count(a)) { M.index[a] = M.index[b]; M.index.erase(b); moved.insert(k); }
     else std::swap(M.index[a], M.index[b]);
-    for (auto* key : {&a, &b}) { WF.erase(*key); WH.erase(*key); WLEN.erase(*key); IDEV.erase(*key); }
+    dropCaches(a, b);
   }
 }
 
@@ -363,13 +384,13 @@ inline DdeConfidence ddeConfidence(const float* refinedPair, const float* refine
   ChainTm ct;
   {   // the residues' chains and live tokens, each structural token in its parent's
     const int nRes = (int)M.meta("batch.tokens");
-    const int* parent = M.i("structural.parent"); const int* asym = M.i("batch.asymId"); const float* rseq = M.f("batch.seqMask");
+    const int* parent = residueTokens ? nullptr : M.i("structural.parent"); const int* asym = M.i("batch.asymId"); const float* rseq = M.f("batch.seqMask");
     std::vector<int> chainRes(nRes); for (int r = 0; r < nRes; ++r) chainRes[r] = rseq[r] > 0 ? asym[r] : -1;
     ChainTm residues = chainTmTables(chainRes.data(), rseq, nRes, paeC.data(), paeBins, "dc.res");   // (the tables: residue counts)
     std::vector<int> resOf(nRes, -1);
     CK(cudaMemcpy(resOf.data(), residues.chainOf, nRes * sizeof(int), cudaMemcpyDeviceToHost));
     std::vector<int> of(n);
-    for (int i = 0; i < n; ++i) of[i] = residueTokens ? resOf[i] : parent[i] >= 0 && parent[i] < nRes ? resOf[parent[i]] : -1;
+    for (int i = 0; i < n; ++i) of[i] = residueTokens ? (i < nRes ? resOf[i] : -1) : (parent[i] >= 0 && parent[i] < nRes ? resOf[parent[i]] : -1);
     ct = residues;
     ct.chainOf = scratch<int>("dc.chainOf", n);
     CK(cudaMemcpy(ct.chainOf, of.data(), n * sizeof(int), cudaMemcpyHostToDevice));

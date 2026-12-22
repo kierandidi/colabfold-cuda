@@ -362,7 +362,7 @@ __global__ void biasFromProjK(const float* proj, const float* pairMask, half* ou
   float v = proj[t] + (pairMask ? 1e9f * (pairMask[ij] - 1.f) : 0.f);
   // transposed: the ending node's bias, b[h][q][k] = proj[k][q] (it attends along the first axis)
   if (transposed) { int x = i; i = j; j = x; }
-  out[((size_t)h * L + i) * stride + j] = __float2half(fmaxf(v * LOG2E, -6e4f));
+  out[((size_t)h * L + i) * stride + j] = __float2half(fminf(fmaxf(v * LOG2E, -6e4f), 6e4f));
   if (j == L - 1) for (int pad = L; pad < stride; ++pad) out[((size_t)h * L + i) * stride + pad] = __float2half(0.f);
 }
 inline const half* zeroBias(int H, int n, int stride) {        // a bias-free attention's bias, once
@@ -481,7 +481,7 @@ __global__ void biasFromProjRowsK(const float* proj, half* out, int L, int H, in
   int h = (int)(t % H); size_t ij = r0 + t / H; size_t i = ij / L, j = ij % L;
   float v = proj[headMajor ? (size_t)h * cnt + t / H : t] + (pairMask ? 1e9f * (pairMask[ij] - 1.f) : 0.f);
   if (transposed) { size_t x = i; i = j; j = x; }
-  out[((size_t)h * L + i) * stride + j] = __float2half(fmaxf(v * LOG2E, -6e4f));
+  out[((size_t)h * L + i) * stride + j] = __float2half(fminf(fmaxf(v * LOG2E, -6e4f), 6e4f));
   if (j == (size_t)L - 1) for (int pad = L; pad < stride; ++pad) out[((size_t)h * L + i) * stride + pad] = __float2half(0.f);
 }
 // [C][H] f32 -> [C][16] f16, zero columns past H (gridInK's bias projection reads 16)
@@ -489,7 +489,7 @@ __global__ void padHeadsK(const float* w, half* out, int C, int H) {
   int t = blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= C * 16) return;
   int k = t / 16, c = t % 16;
-  out[t] = __float2half(c < H ? w[k * H + c] : 0.f);
+  out[t] = lfSatHalf(c < H ? w[k * H + c] : 0.f);
 }
 inline const half* paddedFeat2dWeight(const float* wf, int C, int H) {
   static LF_TLS std::map<const float*, half*> wbCache;
@@ -957,7 +957,7 @@ __global__ void opmLeftToICS(const half* lt, half* out, int S, int L, int O, flo
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)S * L * O) return;
   int s = (int)(t % S); size_t r = t / S; int c = (int)(r % O); int i = (int)(r / O);
-  out[t] = scale == 1.f ? lt[((size_t)s * L + i) * O + c] : __float2half(__half2float(lt[((size_t)s * L + i) * O + c]) * scale);
+  out[t] = scale == 1.f ? lt[((size_t)s * L + i) * O + c] : lfSatHalf(__half2float(lt[((size_t)s * L + i) * O + c]) * scale);
 }
 __global__ void opmLeftToICSF32K(const float* __restrict__ lt, float* __restrict__ out, int S, int L, int O) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -977,8 +977,8 @@ __global__ void opmAugLeftK(const half* Lt, half* La, int L, int K) {
 __global__ void opmAugBiasRowsK(const float* bt, half* tail, size_t n) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= 8 * n) return;
-  if (t < n) tail[t] = __float2half(bt[t]);
-  else if (t < 2 * n) { float b = bt[t - n]; tail[t] = __float2half(b - __half2float(__float2half(b))); }
+  if (t < n) tail[t] = lfSatHalf(bt[t]);
+  else if (t < 2 * n) { float b = bt[t - n]; tail[t] = lfSatHalf(b - __half2float(lfSatHalf(b))); }
   else tail[t] = __float2half(0.f);
 }
 // the output bias over a pair row's L positions, scaled: [L][C] of bias[c] * scale
@@ -995,7 +995,7 @@ __global__ void opmLeftToICSBf16K(const half* __restrict__ lt, __nv_bfloat16* __
   __nv_bfloat16* row = La + (size_t)i * Ka;
   if (idx < K) {
     int s = idx % S, c = idx / S;
-    float v = __half2float(__float2half(__half2float(lt[((size_t)s * L + i) * O + c]) * scale));
+    float v = __half2float(lfSatHalf(__half2float(lt[((size_t)s * L + i) * O + c]) * scale));
     __nv_bfloat16 l0 = __float2bfloat16(v);
     __nv_bfloat16 l1 = __float2bfloat16(v - __bfloat162float(l0));
     __nv_bfloat162 p = __halves2bfloat162(l0, l1);
@@ -1544,7 +1544,7 @@ __global__ void operand2K(const float* proj, const float* gate, const float* pb,
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t < (size_t)C * 2 * C) {
     int k = (int)(t / (2 * C)), o = (int)(t % (2 * C));
-    w[t] = __float2half(o < C ? proj[(size_t)k * 2 * C + side * C + o] : gate[(size_t)k * 2 * C + side * C + o - C]);
+    w[t] = lfSatHalf(o < C ? proj[(size_t)k * 2 * C + side * C + o] : gate[(size_t)k * 2 * C + side * C + o - C]);
   }
   if (t < (size_t)2 * C) bias[t] = (int)t < C ? pb[side * C + t] : gb[side * C + t - C];
 }

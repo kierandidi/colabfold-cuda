@@ -82,7 +82,7 @@ __global__ void __launch_bounds__(WARPS * 32, 3) gaInK(const float* __restrict__
         const int c = 8 * i + 2 * e, ch = hf * 32 + c;
         const float x0 = (v[c] - mean) * inv * sS[ch] + sO[ch], x1 = (v[c + 1] - mean) * inv * sS[ch + 1] + sO[ch + 1];
         qacc[c] += m * x0; qacc[c + 1] += m * x1;
-        oh[e] = __floats2half2_rn(x0, x1);
+        oh[e] = lfSatHalf2(x0, x1);
       }
       *reinterpret_cast<uint4*>(xs + tok * LDX + hf * 32 + 8 * i) = o4;
     }
@@ -233,7 +233,7 @@ __global__ void __launch_bounds__(256) gaAttnK(const float* __restrict__ kv, con
       const float c = __expf(part[w][h][0] - M);
       Ls += part[w][h][1] * c; A += part[w][h][2 + d] * c;
     }
-    avg[(size_t)b * H * D + threadIdx.x] = A / Ls;
+    avg[(size_t)b * H * D + threadIdx.x] = Ls > 0.f ? A / Ls : 0.f;
   }
 }
 
@@ -282,7 +282,7 @@ __global__ void __launch_bounds__(WARPS * 32, 4) gaOutK(const half* __restrict__
         for (int e = 0; e < 4; ++e) {
           const int c = 8 * i + 2 * e;
           const float2 gf = __half22float2(gh[e]);
-          oh[e] = __floats2half2_rn(gf.x * av[c], gf.y * av[c + 1]);
+          oh[e] = lfSatHalf2(gf.x * av[c], gf.y * av[c + 1]);
         }
       }
       *reinterpret_cast<uint4*>(xs + tok * LDX + hf * 32 + 8 * i) = o4;

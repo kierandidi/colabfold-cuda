@@ -78,7 +78,7 @@ qkNormRopeK(const float* __restrict__ qkv, float* __restrict__ qOut, float* __re
       const float* vr = qkv + row * (3 * C) + 2 * C;
       half* pr = packed + row * (4 * (size_t)C);
       #pragma unroll 4
-      for (int c = lane; c < C; c += 32) { pr[2 * C + c] = __float2half(__ldg(vr + c)); pr[3 * C + c] = __float2half(65504.f); }
+      for (int c = lane; c < C; c += 32) { pr[2 * C + c] = lfSatHalf(__ldg(vr + c)); pr[3 * C + c] = __float2half(65504.f); }
       return;
     }
   }
@@ -112,8 +112,8 @@ qkNormRopeK(const float* __restrict__ qkv, float* __restrict__ qOut, float* __re
     float b = (xv[2 * h + 1] - mean) * inv * __ldg(scale + c1);
     if constexpr (PACK) {
       half* pr = packed + row * (4 * (size_t)C) + isK * C;
-      pr[c0] = __float2half(a * cs.x - b * cs.y);
-      pr[c1] = __float2half(a * cs.y + b * cs.x);
+      pr[c0] = lfSatHalf(a * cs.x - b * cs.y);
+      pr[c1] = lfSatHalf(a * cs.y + b * cs.x);
     } else {
       yr[c0] = a * cs.x - b * cs.y;
       yr[c1] = a * cs.y + b * cs.x;
@@ -201,7 +201,7 @@ __global__ void expandColumnsInt8K(const signed char* __restrict__ q, const floa
   int col = blockIdx.x * blockDim.x + threadIdx.x, row = blockIdx.y;
   if (col < out) {
     size_t idx = (size_t)row * out + col;
-    w[idx] = __float2half(__ldg(scale + (size_t)(row / g) * out + col) * (float)__ldg(q + idx));
+    w[idx] = lfSatHalf(__ldg(scale + (size_t)(row / g) * out + col) * (float)__ldg(q + idx));
   }
 }
 // a block matrix the device holds as int8 codes, an export's ([out, in], "<name>T") or the blob's ([in, out])
@@ -430,9 +430,9 @@ __global__ void esmcPackQkvgK(const float* __restrict__ q, const float* __restri
   if (i >= R * (size_t)C) return;
   size_t pos = i / C; int c = (int)(i - pos * C);
   half* row = qkvg + pos * 4 * (size_t)C;
-  row[c] = __float2half(q[i]);
-  row[C + c] = __float2half(k[i]);
-  row[2 * C + c] = __float2half(qkv[pos * 3 * (size_t)C + 2 * C + c]);
+  row[c] = lfSatHalf(q[i]);
+  row[C + c] = lfSatHalf(k[i]);
+  row[2 * C + c] = lfSatHalf(qkv[pos * 3 * (size_t)C + 2 * C + c]);
   row[3 * C + c] = __float2half(65504.f);
 }
 inline void esmcBlock(const Esmc& e, float* x, const int* seq, int layer, const float2* cosSin = nullptr,

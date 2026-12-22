@@ -611,11 +611,11 @@ __global__ void globalAttentionK(const float* x, const float* mask, const float*
     float mx = -INFINITY;
     for (int s = 0; s < n; ++s) mx = fmaxf(mx, logits[h * n + s]);
     float sum = 0;
-    for (int s = 0; s < n; ++s) { float e = __expf(logits[h * n + s] - mx); logits[h * n + s] = e; sum += e; }
+    for (int s = 0; s < n; ++s) { float e = (mx > -INFINITY) ? __expf(logits[h * n + s] - mx) : 0.f; logits[h * n + s] = e; sum += e; }
     for (int d = 0; d < D; ++d) {
       float a = 0;
       for (int s = 0; s < n; ++s) a += logits[h * n + s] * vv[s * D + d];
-      avg[((size_t)b * H + h) * D + d] = a / sum;
+      avg[((size_t)b * H + h) * D + d] = sum > 0.f ? a / sum : 0.f;
     }
   }
 }
@@ -715,7 +715,7 @@ __global__ void __launch_bounds__(256) globalAttentionStreamK(const float* x, co
       float c = __expf(p[0] - M);
       L += p[1] * c; A += p[2 + d] * c;
     }
-    avg[((size_t)b * H + h) * D + d] = A / L;
+    avg[((size_t)b * H + h) * D + d] = L > 0.f ? A / L : 0.f;
   }
 }
 // out[b, s, h*D + d] = avg[b, h, d] * sigmoid(gate[b, s, h*D + d] + gBias[h*D + d])

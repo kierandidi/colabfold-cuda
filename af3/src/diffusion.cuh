@@ -369,12 +369,19 @@ layerNormPlainK(const float* __restrict__ in, TO* __restrict__ out, size_t rows,
 // row count rounded up to 16 (a fixed rule, not a timed one: the kernel picked must not depend on a
 // run's timing, or neither would the output). The padding rows compute values nobody reads.
 inline size_t padRows16(size_t M) { return (M + 15) / 16 * 16; }
-// a scratch buffer's padding rows zeroed when first seen (finite values in, finite out)
-inline void zeroOnce(void* p, size_t bytes) {
-  static LF_TLS std::map<void*, size_t> seen;
+// a scratch buffer's padding rows zeroed when first seen, after any scratch release / forget hook,
+// or whenever the live/padded span changes on a resident server (finite values in, finite out)
+inline void zeroOnce(void* p, size_t bytes, size_t liveLo = 0, size_t liveHi = 0) {
+  struct ZeroSpan { size_t lo, hi, bytes; };
+  static LF_TLS std::map<void*, ZeroSpan> seen;
+  static LF_TLS uint64_t seenGen = 0;
+  static LF_TLS bool hooked = false;
+  if (!hooked) { FORGET_HOOKS.push_back([] { seen.clear(); }); hooked = true; }
+  if (seenGen != SCRATCH_RELEASES) { seen.clear(); seenGen = SCRATCH_RELEASES; }
   auto it = seen.find(p);
-  if (it != seen.end() && it->second >= bytes) return;
-  CK(cudaMemsetAsync(p, 0, bytes, STREAM)); seen[p] = bytes;
+  if (it != seen.end() && it->second.lo == liveLo && it->second.hi == liveHi && it->second.bytes == bytes) return;
+  CK(cudaMemsetAsync(p, 0, bytes, STREAM));
+  seen[p] = { liveLo, liveHi, bytes };
 }
 template <class TO>
 __global__ void __launch_bounds__(256, 6)
@@ -617,10 +624,10 @@ gatedAddAdaLnVecK(float* __restrict__ act, const TI* __restrict__ y, const TI* _
     float n0x = (x0.x - mean) * inv, n0y = (x0.y - mean) * inv, n0z = (x0.z - mean) * inv, n0w = (x0.w - mean) * inv;
     float n1x = (x1.x - mean) * inv, n1y = (x1.y - mean) * inv, n1z = (x1.z - mean) * inv, n1w = (x1.w - mean) * inv;
     uint4 o8; half2* o2 = (half2*)&o8;
-    o2[0] = __floats2half2_rn(sc0.x * n0x + sh0.x, sc0.y * n0y + sh0.y);
-    o2[1] = __floats2half2_rn(sc1.x * n0z + sh1.x, sc1.y * n0w + sh1.y);
-    o2[2] = __floats2half2_rn(sc2_.x * n1x + sh2_.x, sc2_.y * n1y + sh2_.y);
-    o2[3] = __floats2half2_rn(sc3.x * n1z + sh3.x, sc3.y * n1w + sh3.y);
+    o2[0] = lfSatHalf2(sc0.x * n0x + sh0.x, sc0.y * n0y + sh0.y);
+    o2[1] = lfSatHalf2(sc1.x * n0z + sh1.x, sc1.y * n0w + sh1.y);
+    o2[2] = lfSatHalf2(sc2_.x * n1x + sh2_.x, sc2_.y * n1y + sh2_.y);
+    o2[3] = lfSatHalf2(sc3.x * n1z + sh3.x, sc3.y * n1w + sh3.y);
     *(uint4*)(out + (size_t)r * 768 + c) = o8;
     if (out2) {
       uint4 sc8b = __ldg(reinterpret_cast<const uint4*>(scale2 + (size_t)pr * lds + c));
@@ -631,10 +638,10 @@ gatedAddAdaLnVecK(float* __restrict__ act, const TI* __restrict__ y, const TI* _
       sb0 = make_float2(adaH(sb0.x), adaH(sb0.y)); sb1 = make_float2(adaH(sb1.x), adaH(sb1.y));
       sb2 = make_float2(adaH(sb2.x), adaH(sb2.y)); sb3 = make_float2(adaH(sb3.x), adaH(sb3.y));
       uint4 o8b; half2* o2b = (half2*)&o8b;
-      o2b[0] = __floats2half2_rn(sb0.x * n0x + hb0.x, sb0.y * n0y + hb0.y);
-      o2b[1] = __floats2half2_rn(sb1.x * n0z + hb1.x, sb1.y * n0w + hb1.y);
-      o2b[2] = __floats2half2_rn(sb2.x * n1x + hb2.x, sb2.y * n1y + hb2.y);
-      o2b[3] = __floats2half2_rn(sb3.x * n1z + hb3.x, sb3.y * n1w + hb3.y);
+      o2b[0] = lfSatHalf2(sb0.x * n0x + hb0.x, sb0.y * n0y + hb0.y);
+      o2b[1] = lfSatHalf2(sb1.x * n0z + hb1.x, sb1.y * n0w + hb1.y);
+      o2b[2] = lfSatHalf2(sb2.x * n1x + hb2.x, sb2.y * n1y + hb2.y);
+      o2b[3] = lfSatHalf2(sb3.x * n1z + hb3.x, sb3.y * n1w + hb3.y);
       *(uint4*)(out2 + (size_t)r * 768 + c) = o8b;
     }
     return;
@@ -759,7 +766,7 @@ __global__ void flatToBiasHalfK(const float* flat, half* out, int block, int nbl
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)heads * n * stride) return;
   int j = (int)(t % stride); size_t rest = t / stride; int i = (int)(rest % n), h = (int)(rest / n);
-  out[t] = __float2half(j < n ? flat[((size_t)i * n + j) * nblocks * heads + block * heads + h] * LOG2E : 0.f);
+  out[t] = lfSatHalf(j < n ? flat[((size_t)i * n + j) * nblocks * heads + block * heads + h] * LOG2E : 0.f);
 }
 // every block of a super block at once over rows [i0, i0 + ri): the flat chunk's (i, j) rows (ps * heads floats, all its
 // blocks' heads) read whole through a 32-row tile, each block's [h][i][stride] written 32 columns a warp - where a thread
@@ -787,7 +794,7 @@ __global__ void flatToBiasSuperK(const float* __restrict__ flat, SuperBias out, 
     int b = c / heads, h = c % heads;
     half* dst = out.at(b);
     if (!dst) continue;
-    dst[((size_t)h * (planeRows ? planeRows : n) + i0 + ii) * stride + j] = __float2half(tileS[jj * LD + c] * LOG2E);
+    dst[((size_t)h * (planeRows ? planeRows : n) + i0 + ii) * stride + j] = lfSatHalf(tileS[jj * LD + c] * LOG2E);
   }
 }
 // the projection and the layout in one kernel (CZ input channels, O = ps * heads outputs): 64 consecutive pairs of row
@@ -830,8 +837,8 @@ __global__ void __launch_bounds__(128) pairBiasSuperK(const half* __restrict__ p
 #pragma unroll
   for (int nt = 0; nt < NT; ++nt) {
     int o = nt * 8 + tig * 2;
-    Os[o * LDO + r0] = __float2half(l0 ? acc[nt][0] * LOG2E : 0.f); Os[(o + 1) * LDO + r0] = __float2half(l0 ? acc[nt][1] * LOG2E : 0.f);
-    Os[o * LDO + r1] = __float2half(l1 ? acc[nt][2] * LOG2E : 0.f); Os[(o + 1) * LDO + r1] = __float2half(l1 ? acc[nt][3] * LOG2E : 0.f);
+    Os[o * LDO + r0] = lfSatHalf(l0 ? acc[nt][0] * LOG2E : 0.f); Os[(o + 1) * LDO + r0] = lfSatHalf(l0 ? acc[nt][1] * LOG2E : 0.f);
+    Os[o * LDO + r1] = lfSatHalf(l1 ? acc[nt][2] * LOG2E : 0.f); Os[(o + 1) * LDO + r1] = lfSatHalf(l1 ? acc[nt][3] * LOG2E : 0.f);
   }
   __syncthreads();
   for (int t = threadIdx.x; t < O * 8; t += 128) {
@@ -863,7 +870,7 @@ layerNormSlowHalfK(const float* __restrict__ in, half* __restrict__ out, size_t 
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
       int c = lane + k * 32;
-      out[row * 128 + c] = __float2half((xv[k] - mean) * inv * __ldg(scale + c));
+      out[row * 128 + c] = lfSatHalf((xv[k] - mean) * inv * __ldg(scale + c));
     }
     return;
   }
@@ -874,7 +881,7 @@ layerNormSlowHalfK(const float* __restrict__ in, half* __restrict__ out, size_t 
   for (int c = lane; c < C; c += 32) { float d = __ldg(x + c) - mean; v += d * d; }
   for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(~0u, v, o);
   float inv = rsqrtf(v / C + 1e-5f);
-  for (int c = lane; c < C; c += 32) out[row * C + c] = __float2half((__ldg(x + c) - mean) * inv * __ldg(scale + c));
+  for (int c = lane; c < C; c += 32) out[row * C + c] = lfSatHalf((__ldg(x + c) - mean) * inv * __ldg(scale + c));
 }
 inline LF_TLS half* PN16_GIVEN = nullptr;     // a streamed preparation's LayerNorm'd pair (prepareTransformer)
 // OpenDDE's structural-token attention bias [i][j] (the expander's, structural.cuh), added to every head's pair logits in
@@ -888,16 +895,18 @@ __global__ void addExtraBiasK(float* L, const float* B, size_t pairs, int heads)
   if (t >= pairs * heads) return;
   L[t] += B[t % pairs];
 }
-// the f16 form: [h][i][stride], log2(e)-scaled, rows [0, rows) of n, columns past n left zero
-__global__ void addExtraBiasHalfK(half* out, const float* B, int heads, int n, int rows, int stride) {
+// the f16 form: [h][i][stride], log2(e)-scaled, rows [row0, row0 + rows) of n, columns past n left zero
+__global__ void addExtraBiasHalfK(half* out, const float* B, int heads, int n, int row0, int rows, int stride) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)heads * rows * stride) return;
   int j = (int)(t % stride), i = (int)((t / stride) % rows);
   if (j >= n) return;
-  out[t] = __float2half(__half2float(out[t]) + B[(size_t)i * n + j] * LOG2E);
+  out[t] = lfSatHalf(__half2float(out[t]) + B[(size_t)(row0 + i) * n + j] * LOG2E);
 }
-inline void addExtraBiasHalf(half* out, int heads, int n, int stride) {
-  if (DIFF_EXTRA_BIAS && out) addExtraBiasHalfK<<<blocks((size_t)heads * n * stride), 256, 0, STREAM>>>(out, DIFF_EXTRA_BIAS, heads, n, n, stride);
+inline void addExtraBiasHalf(half* out, int heads, int n, int stride, int row0 = 0, int rows = -1) {
+  if (rows < 0) rows = n;
+  if (DIFF_EXTRA_BIAS && out && rows > 0)
+    addExtraBiasHalfK<<<blocks((size_t)heads * rows * stride), 256, 0, STREAM>>>(out, DIFF_EXTRA_BIAS, heads, n, row0, rows, stride);
 }
 inline void refreshSuperBlockBias(int sb, int n);
 inline void refreshBlockBias(int b, int n);
@@ -1091,10 +1100,10 @@ kqNormVecK(T* __restrict__ qkvg, const float* __restrict__ qBias, const float* _
     float2 x0 = __half22float2(xh[0]), x1 = __half22float2(xh[1]), x2 = __half22float2(xh[2]), x3 = __half22float2(xh[3]);
     if (!side && qBias) {
       float4 qb0 = __ldg(reinterpret_cast<const float4*>(qBias + c)), qb1 = __ldg(reinterpret_cast<const float4*>(qBias + c + 4));
-      x0 = __half22float2(__floats2half2_rn(x0.x + qb0.x, x0.y + qb0.y));
-      x1 = __half22float2(__floats2half2_rn(x1.x + qb0.z, x1.y + qb0.w));
-      x2 = __half22float2(__floats2half2_rn(x2.x + qb1.x, x2.y + qb1.y));
-      x3 = __half22float2(__floats2half2_rn(x3.x + qb1.z, x3.y + qb1.w));
+      x0 = __half22float2(lfSatHalf2(x0.x + qb0.x, x0.y + qb0.y));
+      x1 = __half22float2(lfSatHalf2(x1.x + qb0.z, x1.y + qb0.w));
+      x2 = __half22float2(lfSatHalf2(x2.x + qb1.x, x2.y + qb1.y));
+      x3 = __half22float2(lfSatHalf2(x3.x + qb1.z, x3.y + qb1.w));
     }
     float s = (x0.x + x0.y + x1.x + x1.y) + (x2.x + x2.y + x3.x + x3.y);
     float ss = (x0.x * x0.x + x0.y * x0.y + x1.x * x1.x + x1.y * x1.y) +
@@ -1106,10 +1115,10 @@ kqNormVecK(T* __restrict__ qkvg, const float* __restrict__ qBias, const float* _
     float invW = 1.f / 768.f, m = (r0.x + r1.x + r2.x) * invW;
     float inv = rsqrtf(fmaxf((r0.y + r1.y + r2.y) * invW - m * m, 0.f) + 1e-5f);
     uint4 o8; half2* oh = reinterpret_cast<half2*>(&o8);
-    oh[0] = __floats2half2_rn((x0.x - m) * inv * s0.x + o0.x, (x0.y - m) * inv * s0.y + o0.y);
-    oh[1] = __floats2half2_rn((x1.x - m) * inv * s0.z + o0.z, (x1.y - m) * inv * s0.w + o0.w);
-    oh[2] = __floats2half2_rn((x2.x - m) * inv * s1.x + o1.x, (x2.y - m) * inv * s1.y + o1.y);
-    oh[3] = __floats2half2_rn((x3.x - m) * inv * s1.z + o1.z, (x3.y - m) * inv * s1.w + o1.w);
+    oh[0] = lfSatHalf2((x0.x - m) * inv * s0.x + o0.x, (x0.y - m) * inv * s0.y + o0.y);
+    oh[1] = lfSatHalf2((x1.x - m) * inv * s0.z + o0.z, (x1.y - m) * inv * s0.w + o0.w);
+    oh[2] = lfSatHalf2((x2.x - m) * inv * s1.x + o1.x, (x2.y - m) * inv * s1.y + o1.y);
+    oh[3] = lfSatHalf2((x3.x - m) * inv * s1.z + o1.z, (x3.y - m) * inv * s1.w + o1.w);
     *reinterpret_cast<uint4*>(row + c) = o8;
     return;
   }
@@ -1175,12 +1184,12 @@ inline void refreshSuperBlockBias(int sb, int n) {
   if (ps > 8) { fprintf(stderr, "a super block of %d blocks (8 at most)\n", ps); lfExit(1); }
   for (int b = sb * ps; b < (sb + 1) * ps; ++b) sp.p[b % ps] = b < tc.nblocks ? tc.biasHalf[b] : nullptr;
   // (several GPUs on a sharded pair: this rank's query rows, pn16 holding them from 0, each plane rowsB high)
-  const int rowsB = sh::DLO >= 0 ? sh::DROWS : n;
+  const int row0 = sh::DLO >= 0 ? sh::DLO : 0, rowsB = sh::DLO >= 0 ? sh::DROWS : n;
   if (Cz == 128 && ps * heads == 64 && tc.stride % 8 == 0) {   // (AF3's: 128 channels, 4 blocks of 16 heads)
     constexpr int smem = (64 * (128 + 8) + 128 * (64 + 8)) * 2;
     if (rowsB) pairBiasSuperK<128, 64><<<dim3((unsigned)((tc.stride + 63) / 64), (unsigned)rowsB), 128, smem, STREAM>>>(
                  tc.pn16, Wh(w), sp, heads, n, tc.stride, 0, rowsB);
-    for (int k = 0; k < ps; ++k) addExtraBiasHalf(sp.p[k], heads, n, tc.stride);
+    for (int k = 0; k < ps; ++k) addExtraBiasHalf(sp.p[k], heads, n, tc.stride, row0, rowsB);
     return;
   }
   float* flatc = scratch<float>("dt.flat", (size_t)ri * n * ps * heads);
@@ -1194,18 +1203,18 @@ inline void refreshSuperBlockBias(int sb, int n) {
     flatToBiasSuperK<<<dim3((unsigned)((tc.stride + 31) / 32), (unsigned)r), 256, smem, STREAM>>>(flatc, sp, ps, heads, n, tc.stride, i0,
                                                                                                rowsB);
   }
-  for (int k = 0; k < ps; ++k) addExtraBiasHalf(sp.p[k], heads, n, tc.stride);
+  for (int k = 0; k < ps; ++k) addExtraBiasHalf(sp.p[k], heads, n, tc.stride, row0, rowsB);
 }
 // block b's biases alone (TransformerCache::oneBlock): its 16 heads' columns of the super block's projection
 inline void refreshBlockBias(int b, int n) {
   TransformerCache& tc = TCACHE;
-  const int ps = tc.perSuper, heads = tc.heads, rowsB = sh::DLO >= 0 ? sh::DROWS : n;
+  const int ps = tc.perSuper, heads = tc.heads, row0 = sh::DLO >= 0 ? sh::DLO : 0, rowsB = sh::DLO >= 0 ? sh::DROWS : n;
   const std::string w = "diffusion.transformer.superBlocks." + std::to_string(b / ps) + ".pairLogitsProjection";
   SuperBias sp{}; sp.p[0] = tc.biasHalf[b];
   constexpr int smem = (64 * (128 + 8) + 128 * (16 + 8)) * 2;
   if (rowsB) pairBiasSuperK<128, 16><<<dim3((unsigned)((tc.stride + 63) / 64), (unsigned)rowsB), 128, smem, STREAM>>>(
                tc.pn16, Wh(w) + (size_t)(b % ps) * heads, sp, heads, n, tc.stride, 0, rowsB, ps * heads);
-  addExtraBiasHalf(tc.biasHalf[b], heads, n, tc.stride);
+  addExtraBiasHalf(tc.biasHalf[b], heads, n, tc.stride, row0, rowsB);
 }
 // several GPUs, the tokens split (one sample): this rank's rows [lo, hi) of k and v (qkvg's columns [Wd, 3Wd)) written into
 // every other rank's inbox - PUSHED, as every exchange here (a read of another GPU's memory through a PCIe host bridge ran
@@ -1337,10 +1346,12 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
   T* wide = scratch<T>("dt.wide", prows * (anyUp ? 3 : 2) * I);
   T* gated = scratch<T>("dt.gated", prows * I);
   T* proj = scratch<T>("dt.proj", prows * C);
-  zeroOnce(x, prows * C * sizeof(T)); zeroOnce(o, prows * Wd * sizeof(T));
-  if (noResidual) zeroOnce(tn, prows * C * sizeof(T));
-  zeroOnce(gated, prows * I * sizeof(T));
-  if (tok) for (int k = 0; k < 2; ++k) zeroOnce(qS[k]->local, (prows + 128) * 4 * Wd * sizeof(T));
+  const size_t liveLo = tok ? (size_t)tlo : 0, liveHi = tok ? (size_t)(tlo + held) : rows;
+  zeroOnce(x, prows * C * sizeof(T), liveLo, liveHi);
+  zeroOnce(o, prows * Wd * sizeof(T), liveLo, liveHi);
+  if (noResidual) zeroOnce(tn, prows * C * sizeof(T), liveLo, liveHi);
+  zeroOnce(gated, prows * I * sizeof(T), liveLo, liveHi);
+  if (tok) for (int k = 0; k < 2; ++k) zeroOnce(qS[k]->local, (prows + 128) * 4 * Wd * sizeof(T), 0, rows);
 
   const float one = 1.f, zero = 0.f;
   auto algo = std::is_same_v<T, float> ? CUBLAS_GEMM_DEFAULT : CUBLAS_GEMM_DEFAULT_TENSOR_OP;
