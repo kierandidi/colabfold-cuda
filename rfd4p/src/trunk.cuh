@@ -907,8 +907,13 @@ inline void forwardT(Trunk& t, const float* seq, const float* cond0, const float
   const bool multiRecycle = cycles > 1 && rdim > 1;
   CondPack pack0, pack1;
   std::vector<CondPack> bucketPacks;
+  // Pass 0 is always unconditioned (`recycle_remaining = None`, i.e. `cond0`); subsequent passes
+  // (`cycle = 1..cycles-1`) receive `recycle_remaining = cycles - cycle - 1` clamped to `[0, rdim - 1]`.
+  const float* c0 = buildCond(cond0, "rfd4p.c0");
+  emit("o/c", c0, n * C);
+  buildCondPack(c0, d, "rfd4p.pack0", pack0);
   if (multiRecycle) {
-    const int nBuckets = std::min(cycles, rdim);
+    const int nBuckets = std::min(cycles - 1, rdim);
     bucketPacks.resize((size_t)nBuckets);
     float* syn = (d.recycleCondOff >= 0 && d.recycleCondOff + rdim <= d.condF)
                      ? scratch<float>("rfd4p.cond.syn", n * (size_t)d.condF)
@@ -928,19 +933,13 @@ inline void forwardT(Trunk& t, const float* seq, const float* cond0, const float
                 rdim, cycles, nBuckets - 1, d.recycleCondOff, d.condF);
         lfExit(1);
       }
-      const float* cB = buildCond(cb, b == nBuckets - 1 ? "rfd4p.c0" : "rfd4p.c1");
-      if (b == nBuckets - 1) emit("o/c", cB, n * C);
+      const float* cB = buildCond(cb, "rfd4p.c1");
       buildCondPack(cB, d, ("rfd4p.packb." + std::to_string(b)).c_str(), bucketPacks[(size_t)b]);
     }
-  } else {
-    const float* c0 = buildCond(cond0, "rfd4p.c0");
-    emit("o/c", c0, n * C);
-    buildCondPack(c0, d, "rfd4p.pack0", pack0);
-    if (cycles > 1) {
-      const float* cb = (condBuckets && !condBuckets->empty() && (*condBuckets)[0]) ? (*condBuckets)[0] : cond1;
-      const float* c1 = buildCond(cb, "rfd4p.c1");
-      buildCondPack(c1, d, "rfd4p.pack1", pack1);
-    }
+  } else if (cycles > 1) {
+    const float* cb = (condBuckets && !condBuckets->empty() && (*condBuckets)[0]) ? (*condBuckets)[0] : cond1;
+    const float* c1 = buildCond(cb, "rfd4p.c1");
+    buildCondPack(c1, d, "rfd4p.pack1", pack1);
   }
 
   float* sInit = scratch<float>("rfd4p.sInit", n * D);
@@ -1011,9 +1010,11 @@ inline void forwardT(Trunk& t, const float* seq, const float* cond0, const float
     }
 
     const CondPack& pack =
-        multiRecycle
-            ? bucketPacks[(size_t)std::min(cycles - cycle - 1, (int)bucketPacks.size() - 1)]
-            : (cycle == 0 ? pack0 : pack1);
+        cycle == 0
+            ? pack0
+            : (multiRecycle
+                   ? bucketPacks[(size_t)std::min(cycles - cycle - 1, (int)bucketPacks.size() - 1)]
+                   : pack1);
     const bool last = cycle == cycles - 1;
     half* carry = nullptr;
     for (int i = 0; i < d.nlayers; ++i) {

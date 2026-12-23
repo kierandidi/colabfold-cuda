@@ -163,12 +163,12 @@ inline void encode(const EncDims& d, const float* coorsNm, const float* atomMask
   const std::string elName = ewn("init_repr_factory.feat_creators." + std::to_string(offsets[6]) + ".element_embedding.weight");
   const std::string chName = ewn("init_repr_factory.feat_creators." + std::to_string(offsets[6]) + ".charge_embedding.weight");
   const int nTokenTypes = d.ttDim > 0 ? (int)(lenW(ttName) / (size_t)d.ttDim) : d.nTokenTypes;
-  // Bound the element+charge block by the next following feature block offset so elDim can never
-  // overlap a subsequent coordinate or bond block when atom37_element_charge_embedding is not last.
+  // Bound the element+charge block by any active feature block at or after its start offset so
+  // equal or overlapping offsets fail fast instead of silently clobbering another block.
   int endElCh = d.fdim;
   if (offsets[4] >= 0) {
     for (int k = 0; k < 4; ++k) {
-      if (offsets[k] > offsets[4]) endElCh = std::min(endElCh, offsets[k]);
+      if (offsets[k] >= offsets[4]) endElCh = std::min(endElCh, offsets[k]);
     }
   }
   int elDim = d.elDim;
@@ -189,10 +189,27 @@ inline void encode(const EncDims& d, const float* coorsNm, const float* atomMask
               lenW(elName), elDim);
       lfExit(1);
     }
-    if (offsets[4] + 37 * (elDim + d.chargeDim) > endElCh) {
+    const int elChEnd = offsets[4] + 37 * (elDim + d.chargeDim);
+    if (elChEnd > endElCh) {
       fprintf(stderr, "rfd4p: encoder element+charge block [%d, %d) overlaps next feature block at %d\n",
-              offsets[4], offsets[4] + 37 * (elDim + d.chargeDim), endElCh);
+              offsets[4], elChEnd, endElCh);
       lfExit(1);
+    }
+    if (d.ttDim > 0 && offsets[4] < d.ttDim) {
+      fprintf(stderr, "rfd4p: encoder element+charge block [%d, %d) overlaps token_type block [0, %d)\n",
+              offsets[4], elChEnd, d.ttDim);
+      lfExit(1);
+    }
+    const int blockWidths[4] = {148, 148, 1, 370};
+    for (int k = 0; k < 4; ++k) {
+      if (offsets[k] < 0) continue;
+      const int bStart = offsets[k];
+      const int bEnd = bStart + blockWidths[k];
+      if (bStart < elChEnd && offsets[4] < bEnd) {
+        fprintf(stderr, "rfd4p: encoder element+charge block [%d, %d) overlaps feature block [%d, %d)\n",
+                offsets[4], elChEnd, bStart, bEnd);
+        lfExit(1);
+      }
     }
   }
   const int nElements = elDim > 0 ? (int)(lenW(elName) / (size_t)elDim) : 0;

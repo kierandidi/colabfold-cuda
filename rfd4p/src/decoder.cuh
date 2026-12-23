@@ -19,7 +19,8 @@ namespace rfd4p {
 
 struct DecDims {
   int n = 0, D = 0, P = 0, C = 0, H = 0, nlayers = 0;
-  int nTypes = 147, nTokenTypes = 7, latent = 32, ttDim = 32, seqDim = 0, fdim = 0;
+  int nTypes = 147, nTokenTypes = 7, latent = 32, ttDim = 0, seqDim = 0, fdim = 0;
+  int ttCreator = -2, seqCreator = -2;  // -2: infer, -1: absent, >=0: explicit feat_creators index
   int pairF = 0, TRI = 0, triMultGate = 0, pairWrite = 1;
   bool useAttnPairBias = false, useTriMult = true, hasCondFeats = false;
   int normType = 1;  // 0: rmsnorm, 1: layernorm
@@ -45,13 +46,23 @@ inline float* prepareAePair(const std::string& root, const DecDims& d, const flo
   }
   const std::string pairW = aew(root, "pair_rep_factory.linear_out.weight");
   const bool hasPairFactory = hasW(pairW);
-  const bool hasPairBias = hasW(aew(root, "transformer_layers.0.mhba.mha.to_bias.weight"));
-  if (!d.useAttnPairBias && (d.P <= 0 || (!hasPairFactory && !hasPairBias))) return nullptr;
-  if (d.P <= 0 || !hasPairFactory || !hasPairBias || !pairFeats) {
+  bool anyPairBias = false;
+  bool allPairBias = d.nlayers > 0;
+  int missingBiasLayer = -1;
+  for (int i = 0; i < d.nlayers; ++i) {
+    const bool has = hasW(aew(root, "transformer_layers." + std::to_string(i) + ".mhba.mha.to_bias.weight"));
+    anyPairBias = anyPairBias || has;
+    if (!has) {
+      allPairBias = false;
+      if (missingBiasLayer < 0) missingBiasLayer = i;
+    }
+  }
+  if (!d.useAttnPairBias && (d.P <= 0 || (!hasPairFactory && !anyPairBias))) return nullptr;
+  if (d.P <= 0 || !hasPairFactory || !allPairBias || !pairFeats) {
     fprintf(stderr,
-            "rfd4p: %s pair track enabled (use_attn_pair_bias=%d, P=%d) requires pair features, "
-            "pair_rep_factory weights, and attention pair-bias weights\n",
-            root.c_str(), (int)d.useAttnPairBias, d.P);
+            "rfd4p: %s pair track enabled (use_attn_pair_bias=%d, P=%d, missing to_bias.weight at layer %d) "
+            "requires pair features, pair_rep_factory weights, and attention pair-bias weights on all %d layers\n",
+            root.c_str(), (int)d.useAttnPairBias, d.P, missingBiasLayer, d.nlayers);
     lfExit(1);
   }
   const size_t pairs = (size_t)d.n * d.n;
@@ -90,11 +101,17 @@ inline Dims aePairUpdateDims(const std::string& root, const DecDims& d) {
     const std::string layerPre = root + ".pair_update_layers." + std::to_string(i);
     if (!hasW(wn(layerPre + ".linear_x.weight"))) continue;
     const std::string triOutW = wn(layerPre + ".tri_mult_out.linear_a_p.weight");
+    const std::string triInW = wn(layerPre + ".tri_mult_in.linear_a_p.weight");
     if (pu.useTriMult && hasW(triOutW)) {
       if (pu.TRI <= 0 && pu.P > 0) pu.TRI = (int)(lenW(triOutW) / (size_t)pu.P);
       if (pu.TRI <= 0 || lenW(triOutW) != (size_t)pu.TRI * (size_t)pu.P) {
         fprintf(stderr, "rfd4p: %s invalid tri_mult_out shape (%zu vs %d x %d)\n",
                 layerPre.c_str(), lenW(triOutW), pu.TRI, pu.P);
+        lfExit(1);
+      }
+      if (hasW(triInW) && lenW(triInW) != (size_t)pu.TRI * (size_t)pu.P) {
+        fprintf(stderr, "rfd4p: %s invalid tri_mult_in shape (%zu vs %d x %d)\n",
+                layerPre.c_str(), lenW(triInW), pu.TRI, pu.P);
         lfExit(1);
       }
       pu.triInBiasMask[(size_t)i] =
@@ -105,13 +122,14 @@ inline Dims aePairUpdateDims(const std::string& root, const DecDims& d) {
 }
 
 // The decoder's input features, `[n, 3 + latent + ttDim + seqDim]` in `feats_seq` order: the CA position in
-// nanometres, the latent, the token type's embedding, and the conditioned residue type's - the last
-// left at zero for a token whose sequence is still `<M>`.
+// nanometres, the latent, and optional token-type / conditioned-residue embeddings placed at their
+// resolved feature offsets (with `<M>` == 0 left at zero for unconditioned sequence tokens).
 __global__ void decoderFeatsK(const float* __restrict__ caNm, const float* __restrict__ z,
                               const int* __restrict__ tokenType, const int* __restrict__ seq,
                               const float* __restrict__ typeEmb, const float* __restrict__ seqEmb,
                               const float* __restrict__ pad, float* __restrict__ feats, int n,
-                              int latent, int ttDim, int seqDim, int nTokenTypes, int nTypes, int fdim) {
+                              int latent, int ttOff, int ttDim, int seqOff, int seqDim,
+                              int nTokenTypes, int nTypes, int fdim) {
   const int i = blockIdx.x;
   if (i >= n) return;
   float* row = feats + (size_t)i * fdim;
@@ -125,11 +143,10 @@ __global__ void decoderFeatsK(const float* __restrict__ caNm, const float* __res
         v = caNm[i * 3 + c];
       } else if (c < 3 + latent) {
         v = z[(size_t)i * latent + (c - 3)];
-      } else if (c < 3 + latent + ttDim) {
-        if (typeEmb && tt >= 0 && tt < nTokenTypes) v = typeEmb[(size_t)tt * ttDim + (c - 3 - latent)];
-      } else if (seqEmb && sq > 0 && sq < nTypes) {     // 0 is `<M>`, the unconditioned token
-        const int col = c - 3 - latent - ttDim;
-        if (col < seqDim) v = seqEmb[(size_t)sq * seqDim + col];
+      } else if (typeEmb && ttDim > 0 && c >= ttOff && c < ttOff + ttDim) {
+        if (tt >= 0 && tt < nTokenTypes) v = typeEmb[(size_t)tt * ttDim + (c - ttOff)];
+      } else if (seqEmb && seqDim > 0 && c >= seqOff && c < seqOff + seqDim) {
+        if (sq > 0 && sq < nTypes) v = seqEmb[(size_t)sq * seqDim + (c - seqOff)];
       }
     }
     row[c] = v;
@@ -183,7 +200,13 @@ inline void aeLayer(const std::string& root, float* s, const float* gammaMha, co
   }
 
   const bool doQk = hasW(dwn(pre + ".mhba.mha.q_layer_norm.weight")) && hasW(dwn(pre + ".mhba.mha.k_layer_norm.weight"));
-  const bool doPair = pair != nullptr && d.P > 0 && hasW(dwn(pre + ".mhba.mha.to_bias.weight"));
+  const bool hasBiasW = hasW(dwn(pre + ".mhba.mha.to_bias.weight"));
+  if (d.useAttnPairBias && !hasBiasW) {
+    fprintf(stderr, "rfd4p: %s.%s missing required mhba.mha.to_bias.weight with use_attn_pair_bias=true\n",
+            root.c_str(), pre.c_str());
+    lfExit(1);
+  }
+  const bool doPair = pair != nullptr && d.P > 0 && hasBiasW;
   const size_t packed = n * (size_t)W_ * 4;
   const size_t biasFloats = (size_t)d.H * d.n * stride;
   if (F32_TF32 && flashGridHalfSupported(d.dimHead(), mask)) {
@@ -314,33 +337,7 @@ inline void decode(const DecDims& d, const float* caNm, const float* z, const in
   float* cond = aeConditioning("autoencoder.decoder", d.nlayers, C, D, "dec", d.normType);
   auto condAt = [&](int layer, int slot) { return cond + ((size_t)layer * 6 + slot) * D; };
 
-  const std::string ttEmbName = dwn("init_repr_factory.feat_creators.2.embedding.weight");
-  const std::string seqEmbName = dwn("init_repr_factory.feat_creators.3.embedding.weight");
   const std::string linOutName = dwn("init_repr_factory.linear_out.weight");
-  const bool hasTtEmb = hasW(ttEmbName);
-  const bool hasSeqEmb = hasW(seqEmbName);
-  int ttDim = 0;
-  if (hasTtEmb) {
-    if (d.nTokenTypes <= 0 || lenW(ttEmbName) % (size_t)d.nTokenTypes != 0) {
-      fprintf(stderr, "rfd4p: decoder token_type embedding length %zu not divisible by nTokenTypes=%d\n",
-              lenW(ttEmbName), d.nTokenTypes);
-      lfExit(1);
-    }
-    ttDim = (int)(lenW(ttEmbName) / (size_t)d.nTokenTypes);
-  }
-  int seqDim = 0;
-  if (hasSeqEmb) {
-    if (d.nTypes <= 0 || lenW(seqEmbName) % (size_t)d.nTypes != 0) {
-      fprintf(stderr, "rfd4p: decoder seq embedding length %zu not divisible by nTypes=%d\n",
-              lenW(seqEmbName), d.nTypes);
-      lfExit(1);
-    }
-    seqDim = (int)(lenW(seqEmbName) / (size_t)d.nTypes);
-    if (d.seqDim > 0 && d.seqDim != seqDim) {
-      fprintf(stderr, "rfd4p: decoder seqDim=%d disagrees with seq embedding width %d\n", d.seqDim, seqDim);
-      lfExit(1);
-    }
-  }
   const size_t linLen = lenW(linOutName);
   if (D <= 0 || linLen == 0 || linLen % (size_t)D != 0) {
     fprintf(stderr, "rfd4p: decoder init_repr_factory.linear_out.weight length %zu not divisible by D=%d\n",
@@ -348,6 +345,159 @@ inline void decode(const DecDims& d, const float* caNm, const float* z, const in
     lfExit(1);
   }
   const int weightInDim = (int)(linLen / (size_t)D);
+  const int remDim = weightInDim - 3 - d.latent;
+  if (remDim < 0) {
+    fprintf(stderr, "rfd4p: decoder linear_out cols %d smaller than 3+latent (%d)\n",
+            weightInDim, 3 + d.latent);
+    lfExit(1);
+  }
+
+  // Discover all decoder `init_repr_factory.feat_creators.<idx>.<subkey>.weight` tables and match
+  // each to `token_type` vs `cond_residue_type` by explicit creator metadata, weight name, or
+  // embedding shape against `linear_out` width (never hardcoding slot 2 == token_type).
+  struct DecCreator {
+    int idx;
+    std::string subkey;
+    std::string key;
+    size_t len;
+  };
+  const std::string creatorPrefix = dwn("init_repr_factory.feat_creators.");
+  const std::string weightSuffix = ".weight";
+  std::vector<DecCreator> creators;
+  for (const auto& [k, e] : M.index) {
+    if (e.kind == 'm' || k.size() <= creatorPrefix.size() + weightSuffix.size()) continue;
+    if (k.compare(0, creatorPrefix.size(), creatorPrefix) != 0) continue;
+    if (k.compare(k.size() - weightSuffix.size(), weightSuffix.size(), weightSuffix) != 0) continue;
+    const size_t dot = k.find('.', creatorPrefix.size());
+    if (dot == std::string::npos || dot == creatorPrefix.size()) continue;
+    bool allDigits = true;
+    for (size_t p = creatorPrefix.size(); p < dot; ++p) {
+      if (k[p] < '0' || k[p] > '9') { allDigits = false; break; }
+    }
+    if (!allDigits) continue;
+    const int idx = std::stoi(k.substr(creatorPrefix.size(), dot - creatorPrefix.size()));
+    const std::string sub = k.substr(dot + 1, k.size() - dot - 1 - weightSuffix.size());
+    creators.push_back({idx, sub, k, lenW(k)});
+  }
+  std::sort(creators.begin(), creators.end(), [](const DecCreator& a, const DecCreator& b) {
+    return a.idx != b.idx ? a.idx < b.idx : a.key < b.key;
+  });
+
+  const DecCreator* ttC = nullptr;
+  const DecCreator* seqC = nullptr;
+  const bool explicitRoles = (d.ttCreator >= -1 || d.seqCreator >= -1);
+  if (explicitRoles) {
+    for (const auto& c : creators) {
+      if (d.ttCreator >= 0 && c.idx == d.ttCreator) ttC = &c;
+      else if (d.seqCreator >= 0 && c.idx == d.seqCreator) seqC = &c;
+    }
+    if (d.ttCreator >= 0 && !ttC) {
+      fprintf(stderr, "rfd4p: decoder token_type creator slot %d has no embedding weight\n", d.ttCreator);
+      lfExit(1);
+    }
+    if (d.seqCreator >= 0 && !seqC) {
+      fprintf(stderr, "rfd4p: decoder seq creator slot %d has no embedding weight\n", d.seqCreator);
+      lfExit(1);
+    }
+  } else {
+    // First assign any explicitly named creator tables (e.g. token_type_embedding, residue_type_embedding).
+    std::vector<const DecCreator*> unnamed;
+    for (const auto& c : creators) {
+      if (c.subkey.find("token_type") != std::string::npos) {
+        ttC = &c;
+      } else if (c.subkey.find("residue") != std::string::npos || c.subkey.find("seq") != std::string::npos) {
+        seqC = &c;
+      } else {
+        unnamed.push_back(&c);
+      }
+    }
+    auto fitsTt = [&](const DecCreator* c, int expectDim) -> bool {
+      if (!c || d.nTokenTypes <= 0 || c->len % (size_t)d.nTokenTypes != 0) return false;
+      const int w = (int)(c->len / (size_t)d.nTokenTypes);
+      return w > 0 && (expectDim <= 0 || w == expectDim) && (d.ttDim <= 0 || w == d.ttDim);
+    };
+    auto fitsSeq = [&](const DecCreator* c, int expectDim) -> bool {
+      if (!c || d.nTypes <= 0 || c->len % (size_t)d.nTypes != 0) return false;
+      const int w = (int)(c->len / (size_t)d.nTypes);
+      return w > 0 && (expectDim <= 0 || w == expectDim) && (d.seqDim <= 0 || w == d.seqDim);
+    };
+    if (unnamed.size() == 2 && !ttC && !seqC) {
+      const DecCreator *a = unnamed[0], *b = unnamed[1];
+      const bool ab = fitsTt(a, 0) && fitsSeq(b, 0) &&
+                      (int)(a->len / (size_t)d.nTokenTypes) + (int)(b->len / (size_t)d.nTypes) == remDim;
+      const bool ba = fitsSeq(a, 0) && fitsTt(b, 0) &&
+                      (int)(a->len / (size_t)d.nTypes) + (int)(b->len / (size_t)d.nTokenTypes) == remDim;
+      if (ab) { ttC = a; seqC = b; }
+      else if (ba) { seqC = a; ttC = b; }
+      else {
+        fprintf(stderr,
+                "rfd4p: decoder input feature width mismatch: creator tables (slot %d len=%zu, slot %d len=%zu) "
+                "do not match nTokenTypes=%d, nTypes=%d, and remaining linear_out width %d\n",
+                a->idx, a->len, b->idx, b->len, d.nTokenTypes, d.nTypes, remDim);
+        lfExit(1);
+      }
+    } else if (unnamed.size() == 1) {
+      const DecCreator* c = unnamed[0];
+      const int knownW = (ttC && d.nTokenTypes > 0 ? (int)(ttC->len / (size_t)d.nTokenTypes) : 0) +
+                         (seqC && d.nTypes > 0 ? (int)(seqC->len / (size_t)d.nTypes) : 0);
+      const int needW = remDim - knownW;
+      const bool canTt = !ttC && fitsTt(c, needW);
+      const bool canSeq = !seqC && fitsSeq(c, needW);
+      if (canTt && !canSeq) {
+        ttC = c;
+      } else if (canSeq && !canTt) {
+        seqC = c;
+      } else if (canTt && canSeq) {
+        if (!tokenType && seq) seqC = c;
+        else if (tokenType && !seq) ttC = c;
+        else if (d.seqDim > 0 && d.seqDim == needW && d.ttDim != needW) seqC = c;
+        else if (d.ttDim > 0 && d.ttDim == needW && d.seqDim != needW) ttC = c;
+        else {
+          fprintf(stderr,
+                  "rfd4p: ambiguous decoder creator slot %d (len=%zu matches both nTokenTypes=%d and nTypes=%d "
+                  "for width %d); supply decoder.feats_seq or meta/decTtCreator,meta/decSeqCreator\n",
+                  c->idx, c->len, d.nTokenTypes, d.nTypes, needW);
+          lfExit(1);
+        }
+      } else {
+        fprintf(stderr,
+                "rfd4p: decoder input feature width mismatch: creator slot %d (len=%zu) does not match "
+                "nTokenTypes=%d or nTypes=%d for remaining linear_out width %d\n",
+                c->idx, c->len, d.nTokenTypes, d.nTypes, needW);
+        lfExit(1);
+      }
+    } else if (unnamed.size() > 2) {
+      fprintf(stderr, "rfd4p: unsupported decoder creator count (%zu unnamed tables)\n", unnamed.size());
+      lfExit(1);
+    }
+  }
+
+  int ttDim = 0;
+  if (ttC) {
+    if (d.nTokenTypes <= 0 || ttC->len % (size_t)d.nTokenTypes != 0) {
+      fprintf(stderr, "rfd4p: decoder token_type embedding length %zu not divisible by nTokenTypes=%d\n",
+              ttC->len, d.nTokenTypes);
+      lfExit(1);
+    }
+    ttDim = (int)(ttC->len / (size_t)d.nTokenTypes);
+    if (d.ttDim > 0 && d.ttDim != ttDim) {
+      fprintf(stderr, "rfd4p: decoder ttDim=%d disagrees with token_type embedding width %d\n", d.ttDim, ttDim);
+      lfExit(1);
+    }
+  }
+  int seqDim = 0;
+  if (seqC) {
+    if (d.nTypes <= 0 || seqC->len % (size_t)d.nTypes != 0) {
+      fprintf(stderr, "rfd4p: decoder seq embedding length %zu not divisible by nTypes=%d\n",
+              seqC->len, d.nTypes);
+      lfExit(1);
+    }
+    seqDim = (int)(seqC->len / (size_t)d.nTypes);
+    if (d.seqDim > 0 && d.seqDim != seqDim) {
+      fprintf(stderr, "rfd4p: decoder seqDim=%d disagrees with seq embedding width %d\n", d.seqDim, seqDim);
+      lfExit(1);
+    }
+  }
   const int fdim = 3 + d.latent + ttDim + seqDim;
   if (fdim != weightInDim) {
     fprintf(stderr,
@@ -355,11 +505,14 @@ inline void decode(const DecDims& d, const float* caNm, const float* z, const in
             d.latent, ttDim, seqDim, fdim, weightInDim);
     lfExit(1);
   }
+  const bool seqBeforeTt = (ttC && seqC && seqC->idx < ttC->idx);
+  const int ttOff = seqBeforeTt ? (3 + d.latent + seqDim) : (3 + d.latent);
+  const int seqOff = seqBeforeTt ? (3 + d.latent) : (3 + d.latent + ttDim);
   float* feats = scratch<float>("rfd4p.dec.feats", n * (size_t)fdim);
   decoderFeatsK<<<(unsigned)n, 256, 0, STREAM>>>(
-      caNm, z, tokenType, seq, hasTtEmb ? W(ttEmbName) : nullptr,
-      hasSeqEmb ? W(seqEmbName) : nullptr, attnMask, feats, d.n, d.latent,
-      ttDim, seqDim, d.nTokenTypes, d.nTypes, fdim);
+      caNm, z, tokenType, seq, ttC ? W(ttC->key) : nullptr,
+      seqC ? W(seqC->key) : nullptr, attnMask, feats, d.n, d.latent,
+      ttOff, ttDim, seqOff, seqDim, d.nTokenTypes, d.nTypes, fdim);
   emit("d/feats", feats, n * (size_t)fdim);
 
   float* s = scratch<float>("rfd4p.dec.s", n * D);

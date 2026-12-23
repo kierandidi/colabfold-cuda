@@ -89,13 +89,34 @@ inline void loadConfigMeta(const std::string& dir) {
       }
     }
     const Json cfgFile = Json::parse(cfgText);
-    const Json* unwrapped = cfgFile.get("config");
-    const Json* cfg = (unwrapped && unwrapped->t == Json::OBJ) ? unwrapped : &cfgFile;
-    const Json* nn = cfg->get("nn");
-    const Json* ae = cfg->get("autoencoder_config");
-    const Json* nnAe = ae ? ae->get("nn_ae") : cfg->get("nn_ae");
-    const Json* dec = nnAe ? nnAe->get("decoder") : cfg->get("decoder");
-    const Json* enc = nnAe ? nnAe->get("encoder") : cfg->get("encoder");
+    if (cfgFile.t != Json::OBJ) {
+      fprintf(stderr, "rfd4p: invalid config/manifest root (expected object)\n");
+      lfExit(1);
+    }
+    auto strictOptObj = [](const Json* o, const char* k, const char* field) -> const Json* {
+      const Json* v = o ? o->get(k) : nullptr;
+      if (!v || v->t == Json::NUL) return nullptr;
+      if (v->t != Json::OBJ) {
+        fprintf(stderr, "rfd4p: invalid %s (expected object or null)\n", field);
+        lfExit(1);
+      }
+      return v;
+    };
+    const Json* unwrapped = strictOptObj(&cfgFile, "config", "config");
+    const Json* cfg = unwrapped ? unwrapped : &cfgFile;
+    const Json* nn = strictOptObj(cfg, "nn", "nn");
+    const Json* ae = strictOptObj(cfg, "autoencoder_config", "autoencoder_config");
+    const Json* nnAe = ae ? strictOptObj(ae, "nn_ae", "autoencoder_config.nn_ae")
+                          : strictOptObj(cfg, "nn_ae", "nn_ae");
+    const Json* dec = nnAe ? strictOptObj(nnAe, "decoder", "nn_ae.decoder")
+                           : strictOptObj(cfg, "decoder", "decoder");
+    const Json* enc = nnAe ? strictOptObj(nnAe, "encoder", "nn_ae.encoder")
+                           : strictOptObj(cfg, "encoder", "encoder");
+    const Json* pfm = strictOptObj(cfg, "product_flowmatcher", "product_flowmatcher");
+    if (pfm) {
+      (void)strictOptObj(pfm, "local_latents", "product_flowmatcher.local_latents");
+      (void)strictOptObj(pfm, "bb_ca", "product_flowmatcher.bb_ca");
+    }
     if (!nn || !dec) { fprintf(stderr, "%s config/manifest has no nn/decoder\n", dir.c_str()); lfExit(1); }
     auto num = [](const Json* o, const char* k, double fallback) {
       const Json* v = o ? o->get(k) : nullptr;
@@ -144,14 +165,9 @@ inline void loadConfigMeta(const std::string& dir) {
       fprintf(stderr, "rfd4p: unknown output_parameterization '%s'\n", s.c_str());
       lfExit(1);
     };
-    const Json* readout = nn->get("sequence_readout");
-    const Json* recycle = nn->get("recycle");
-    const Json* outParamRaw = nn->get("output_parameterization");
-    if (outParamRaw && outParamRaw->t != Json::NUL && outParamRaw->t != Json::OBJ) {
-      fprintf(stderr, "rfd4p: invalid output_parameterization (expected object or null)\n");
-      lfExit(1);
-    }
-    const Json* outParam = (outParamRaw && outParamRaw->t == Json::OBJ) ? outParamRaw : nullptr;
+    const Json* readout = strictOptObj(nn, "sequence_readout", "nn.sequence_readout");
+    const Json* recycle = strictOptObj(nn, "recycle", "nn.recycle");
+    const Json* outParam = strictOptObj(nn, "output_parameterization", "output_parameterization");
     const double condDim = num(nn, "dim_cond", 256);
     const double recycleCondDim = std::max(1.0, num(recycle, "conditioning_dim", 1));
     int recycleCondOff = -1;
@@ -200,7 +216,7 @@ inline void loadConfigMeta(const std::string& dir) {
         {"meta/decNormType", normId(strictOptStr(dec, "norm_type", "layer_norm", "decoder.norm_type"))},
         {"meta/decUseAttnPairBias", flag(dec, "use_attn_pair_bias", 0)},
         {"meta/decUseQkln", flag(dec, "use_qkln", 0)},
-        {"meta/decTriMultC", num(dec, "tri_mult_c", 256)},
+        {"meta/decTriMultC", num(dec, "tri_mult_c", 0)},
         {"meta/decUseTriMult", flag(dec, "use_tri_mult", 1)},
         {"meta/decTriMultGate", gateId(str(dec, "tri_mult_gate", "sigmoid"))},
         {"meta/decPairWrite", pairWriteId(str(dec, "pair_write", "sum"))},
@@ -215,6 +231,29 @@ inline void loadConfigMeta(const std::string& dir) {
         {"meta/nTokenTypes", num(nnAe, "n_token_types", 7)},
     };
     for (const auto& [key, value] : meta) M.index[key] = Entry{'m', 0, 0, value, 0};
+    if (const Json* decFeats = dec->get("feats_seq"); decFeats && decFeats->t != Json::NUL) {
+      if (decFeats->t != Json::ARR) {
+        fprintf(stderr, "rfd4p: invalid decoder.feats_seq (expected array or null)\n");
+        lfExit(1);
+      }
+      int ttIdx = -1, seqIdx = -1;
+      for (size_t fi = 0; fi < decFeats->arr.size(); ++fi) {
+        if (decFeats->arr[fi].t != Json::STR) continue;
+        const std::string& fn = decFeats->arr[fi].str;
+        if (fn == "token_type") ttIdx = (int)fi;
+        else if (fn == "cond_residue_type" || fn == "condition_sequence" || fn == "cond_sequence" ||
+                 fn == "residue_type" || fn == "cond_seq" || fn == "seq_cond" ||
+                 fn == "seq_one_hot" || fn == "seq") seqIdx = (int)fi;
+      }
+      M.index["meta/decTtCreator"] = Entry{'m', 0, 0, (double)ttIdx, 0};
+      M.index["meta/decSeqCreator"] = Entry{'m', 0, 0, (double)seqIdx, 0};
+    }
+    if (const double v = num(dec, "token_type_emb_dim", 0); v > 0) {
+      M.index["meta/decTtDim"] = Entry{'m', 0, 0, v, 0};
+    }
+    if (const double v = num(dec, "seq_emb_dim", num(dec, "residue_type_emb_dim", 0)); v > 0) {
+      M.index["meta/decSeqDim"] = Entry{'m', 0, 0, v, 0};
+    }
     if (recycleCondOff >= 0 && !M.index.count("meta/recycleCondOff")) {
       M.index["meta/recycleCondOff"] = Entry{'m', 0, 0, (double)recycleCondOff, 0};
     }
@@ -228,7 +267,7 @@ inline void loadConfigMeta(const std::string& dir) {
           {"meta/encNormType", normId(strictOptStr(enc, "norm_type", "layer_norm", "encoder.norm_type"))},
           {"meta/encUseAttnPairBias", flag(enc, "use_attn_pair_bias", 0)},
           {"meta/encUseQkln", flag(enc, "use_qkln", 0)},
-          {"meta/encTriMultC", num(enc, "tri_mult_c", 256)},
+          {"meta/encTriMultC", num(enc, "tri_mult_c", 0)},
           {"meta/encUseTriMult", flag(enc, "use_tri_mult", 1)},
           {"meta/encTriMultGate", gateId(str(enc, "tri_mult_gate", "sigmoid"))},
           {"meta/encPairWrite", pairWriteId(str(enc, "pair_write", "sum"))},
@@ -250,16 +289,20 @@ inline void loadBlob(const std::string& dir) {
   loadConfigMeta(dir);
   M.loadBundle(dir, "", [&](const std::map<std::string, std::vector<long long>>& shapes) {
     std::vector<std::string> lines;
+    const std::string elSuffix = ".element_embedding.weight";
     for (const auto& [rec, shape] : shapes) {
       const size_t slash = rec.rfind('/');
       if (slash == std::string::npos || !rec.compare(0, 9, "__meta__/")) continue;
-      if (shape.size() == 2 && shape[1] > 0 && !rec.compare(0, 20, "autoencoder.encoder.") &&
-          rec.substr(slash + 1) == "element_embedding.weight" && !M.index.count("meta/encElDim")) {
+      const std::string fullName = rec.substr(0, slash) + "." + rec.substr(slash + 1);
+      if (shape.size() == 2 && shape[1] > 0 && !fullName.compare(0, 20, "autoencoder.encoder.") &&
+          fullName.size() > elSuffix.size() &&
+          !fullName.compare(fullName.size() - elSuffix.size(), elSuffix.size(), elSuffix) &&
+          !M.index.count("meta/encElDim")) {
         M.index["meta/encElDim"] = Entry{'m', 0, 0, (double)shape[1], 0};
       }
       long long n = 1;
       for (long long d : shape) n *= d;
-      lines.push_back("b w/" + rec.substr(0, slash) + "." + rec.substr(slash + 1) + " " + rec + " 0 " + std::to_string(n));
+      lines.push_back("b w/" + fullName + " " + rec + " 0 " + std::to_string(n));
     }
     return lines;
   });
