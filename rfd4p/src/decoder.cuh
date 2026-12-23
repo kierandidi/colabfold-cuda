@@ -385,6 +385,17 @@ inline void decode(const DecDims& d, const float* caNm, const float* z, const in
     return a.idx != b.idx ? a.idx < b.idx : a.key < b.key;
   });
 
+  if (d.caCreator < -1 || d.latCreator < -1 || d.ttCreator < -2 || d.seqCreator < -2) {
+    fprintf(stderr, "rfd4p: invalid decoder creator slot metadata (ca=%d lat=%d tt=%d seq=%d)\n",
+            d.caCreator, d.latCreator, d.ttCreator, d.seqCreator);
+    lfExit(1);
+  }
+  if (d.caOff < -1 || d.latOff < -1 || d.ttOff < -1 || d.seqOff < -1) {
+    fprintf(stderr, "rfd4p: invalid decoder feature offset metadata (ca=%d lat=%d tt=%d seq=%d)\n",
+            d.caOff, d.latOff, d.ttOff, d.seqOff);
+    lfExit(1);
+  }
+
   const DecCreator* ttC = nullptr;
   const DecCreator* seqC = nullptr;
   const bool ttLocked = (d.ttCreator >= -1);
@@ -421,6 +432,7 @@ inline void decode(const DecDims& d, const float* caNm, const float* z, const in
       lfExit(1);
     }
   }
+  std::vector<std::pair<const DecCreator*, const DecCreator*>> roleCandidates;
   if (!ttLocked || !seqLocked) {
     // Assign explicitly named tables first, then infer remaining unlocked role(s) from unclaimed slots.
     std::vector<const DecCreator*> unnamed;
@@ -452,15 +464,14 @@ inline void decode(const DecDims& d, const float* caNm, const float* z, const in
       const bool ba = fitsSeq(a, 0) && fitsTt(b, 0) &&
                       (int)(a->len / (size_t)d.nTypes) + (int)(b->len / (size_t)d.nTokenTypes) == remDim;
       if (ab && ba) {
-        fprintf(stderr,
-                "rfd4p: ambiguous decoder creator tables (slot %d len=%zu, slot %d len=%zu both match "
-                "nTokenTypes=%d and nTypes=%d for remaining linear_out width %d); supply decoder.feats_seq "
-                "or meta/decTtCreator,meta/decSeqCreator\n",
-                a->idx, a->len, b->idx, b->len, d.nTokenTypes, d.nTypes, remDim);
-        lfExit(1);
-      } else if (ab) { ttC = a; seqC = b; }
-      else if (ba) { seqC = a; ttC = b; }
-      else {
+        // Defer disambiguation to the joint creator + offset solver below.
+        roleCandidates.push_back({a, b});
+        roleCandidates.push_back({b, a});
+      } else if (ab) {
+        roleCandidates.push_back({a, b});
+      } else if (ba) {
+        roleCandidates.push_back({b, a});
+      } else {
         fprintf(stderr,
                 "rfd4p: decoder input feature width mismatch: creator tables (slot %d len=%zu, slot %d len=%zu) "
                 "do not match nTokenTypes=%d, nTypes=%d, and remaining linear_out width %d\n",
@@ -483,6 +494,8 @@ inline void decode(const DecDims& d, const float* caNm, const float* z, const in
         else if (tokenType && !seq) ttC = c;
         else if (d.seqDim > 0 && d.seqDim == needW && d.ttDim != needW) seqC = c;
         else if (d.ttDim > 0 && d.ttDim == needW && d.seqDim != needW) ttC = c;
+        else if (d.ttOff >= 0 && d.seqOff < 0) ttC = c;
+        else if (d.seqOff >= 0 && d.ttOff < 0) seqC = c;
         else {
           fprintf(stderr,
                   "rfd4p: ambiguous decoder creator slot %d (len=%zu matches both nTokenTypes=%d and nTypes=%d "
@@ -497,177 +510,289 @@ inline void decode(const DecDims& d, const float* caNm, const float* z, const in
                 c->idx, c->len, d.nTokenTypes, d.nTypes, needW);
         lfExit(1);
       }
+      roleCandidates.push_back({ttC, seqC});
     } else if (!unnamed.empty()) {
       fprintf(stderr, "rfd4p: unsupported or unmatched decoder creator count (%zu unnamed tables)\n", unnamed.size());
       lfExit(1);
-    }
-  }
-
-  int ttDim = 0;
-  if (ttC) {
-    if (d.nTokenTypes <= 0 || ttC->len % (size_t)d.nTokenTypes != 0) {
-      fprintf(stderr, "rfd4p: decoder token_type embedding length %zu not divisible by nTokenTypes=%d\n",
-              ttC->len, d.nTokenTypes);
-      lfExit(1);
-    }
-    ttDim = (int)(ttC->len / (size_t)d.nTokenTypes);
-    if (d.ttDim > 0 && d.ttDim != ttDim) {
-      fprintf(stderr, "rfd4p: decoder ttDim=%d disagrees with token_type embedding width %d\n", d.ttDim, ttDim);
-      lfExit(1);
-    }
-  }
-  int seqDim = 0;
-  if (seqC) {
-    if (d.nTypes <= 0 || seqC->len % (size_t)d.nTypes != 0) {
-      fprintf(stderr, "rfd4p: decoder seq embedding length %zu not divisible by nTypes=%d\n",
-              seqC->len, d.nTypes);
-      lfExit(1);
-    }
-    seqDim = (int)(seqC->len / (size_t)d.nTypes);
-    if (d.seqDim > 0 && d.seqDim != seqDim) {
-      fprintf(stderr, "rfd4p: decoder seqDim=%d disagrees with seq embedding width %d\n", d.seqDim, seqDim);
-      lfExit(1);
-    }
-  }
-  const int fdim = 3 + d.latent + ttDim + seqDim;
-  if (fdim != weightInDim) {
-    fprintf(stderr,
-            "rfd4p: decoder input feature width mismatch (creators 3+%d+%d+%d=%d vs linear_out cols %d)\n",
-            d.latent, ttDim, seqDim, fdim, weightInDim);
-    lfExit(1);
-  }
-
-  // Resolve dynamic column offsets for CA, latent, token_type, and cond_residue_type from explicit
-  // offsets (`meta/decCaOff`, `meta/decLatOff`, `meta/decTtOff`, `meta/decSeqOff`) or `feats_seq`/slot order.
-  const int ttIdx = ttC ? ttC->idx : -1;
-  const int seqIdx = seqC ? seqC->idx : -1;
-  struct DecBlock {
-    int kind;       // 0: ca, 1: lat, 2: tt, 3: seq
-    int knownSlot;  // >=0 if fixed by feats_seq or creator key index, -1 if inferred
-    int width;
-    int off;        // >=0 if explicitly supplied via meta/dec*Off, -1 otherwise
-  };
-  std::vector<DecBlock> featBlocks;
-  featBlocks.push_back({0, d.caCreator, 3, d.caOff});
-  if (d.latent > 0) featBlocks.push_back({1, d.latCreator, d.latent, d.latOff});
-  if (ttDim > 0) featBlocks.push_back({2, ttIdx, ttDim, d.ttOff});
-  if (seqDim > 0) featBlocks.push_back({3, seqIdx, seqDim, d.seqOff});
-
-  int maxKnownSlot = -1;
-  for (size_t i = 0; i < featBlocks.size(); ++i) {
-    if (featBlocks[i].knownSlot < 0) continue;
-    maxKnownSlot = std::max(maxKnownSlot, featBlocks[i].knownSlot);
-    for (size_t j = i + 1; j < featBlocks.size(); ++j) {
-      if (featBlocks[j].knownSlot == featBlocks[i].knownSlot) {
-        fprintf(stderr, "rfd4p: duplicate decoder creator slot %d across feature blocks %d and %d\n",
-                featBlocks[i].knownSlot, featBlocks[i].kind, featBlocks[j].kind);
-        lfExit(1);
-      }
-    }
-  }
-
-  int explicitCount = 0;
-  for (const auto& b : featBlocks) {
-    if (b.off >= 0) ++explicitCount;
-  }
-  const int K = (int)featBlocks.size();
-  if (explicitCount == 0) {
-    auto nextFreeSlot = [&](int a, int b, int c) {
-      for (int s = 0;; ++s) {
-        if (s != a && s != b && s != c) return s;
-      }
-    };
-    const int caSlot = d.caCreator >= 0 ? d.caCreator : nextFreeSlot(ttIdx, seqIdx, d.latCreator);
-    const int latSlot = d.latCreator >= 0 ? d.latCreator : nextFreeSlot(caSlot, ttIdx, seqIdx);
-    for (auto& b : featBlocks) {
-      if (b.kind == 0) b.knownSlot = caSlot;
-      else if (b.kind == 1) b.knownSlot = latSlot;
-    }
-    std::sort(featBlocks.begin(), featBlocks.end(), [](const DecBlock& a, const DecBlock& b) {
-      return a.knownSlot != b.knownSlot ? a.knownSlot < b.knownSlot : a.kind < b.kind;
-    });
-    int cur = 0;
-    for (auto& b : featBlocks) {
-      b.off = cur;
-      cur += b.width;
+    } else {
+      roleCandidates.push_back({ttC, seqC});
     }
   } else {
-    std::vector<std::pair<int, int>> used;
-    for (const auto& b : featBlocks) {
-      if (b.off < 0) continue;
-      bool ok = (b.off >= 0 && b.off + b.width <= fdim);
-      if (ok) {
-        for (const auto& [us, ue] : used) {
-          if (b.off < ue && us < b.off + b.width) { ok = false; break; }
-        }
-      }
-      if (!ok) {
-        fprintf(stderr, "rfd4p: decoder feature block %d explicit offset [%d, %d) out of range or overlapping (fdim=%d)\n",
-                b.kind, b.off, b.off + b.width, fdim);
-        lfExit(1);
-      }
-      used.push_back({b.off, b.off + b.width});
-    }
-    if (explicitCount < K) {
-      std::vector<int> perm(K);
-      for (int i = 0; i < K; ++i) perm[i] = i;
-      const bool exactSlots = (maxKnownSlot < K);
-      std::vector<std::vector<int>> matches;
-      do {
-        bool valid = true;
-        int cur = 0;
-        int posOf[4] = {-1, -1, -1, -1};
-        for (int p = 0; p < K; ++p) {
-          const DecBlock& b = featBlocks[(size_t)perm[p]];
-          posOf[perm[p]] = p;
-          if (b.off >= 0 && b.off != cur) { valid = false; break; }
-          if (exactSlots && b.knownSlot >= 0 && b.knownSlot != p) { valid = false; break; }
-          cur += b.width;
-        }
-        if (valid && !exactSlots) {
-          for (int i = 0; i < K && valid; ++i) {
-            if (featBlocks[(size_t)i].knownSlot < 0) continue;
-            for (int j = 0; j < K; ++j) {
-              if (featBlocks[(size_t)j].knownSlot < 0) continue;
-              if (featBlocks[(size_t)i].knownSlot < featBlocks[(size_t)j].knownSlot && posOf[i] >= posOf[j]) {
-                valid = false;
-                break;
-              }
-            }
-          }
-        }
-        if (valid) matches.push_back(perm);
-      } while (std::next_permutation(perm.begin(), perm.end()));
+    roleCandidates.push_back({ttC, seqC});
+  }
 
-      if (matches.empty()) {
-        fprintf(stderr,
-                "rfd4p: partial decoder feature offsets conflict with creator slot order or feature widths (fdim=%d); "
-                "supply decoder.feats_seq or full meta/decCaOff,meta/decLatOff,meta/decTtOff,meta/decSeqOff\n",
-                fdim);
-        lfExit(1);
+  struct LayoutSolution {
+    enum Status { OK, CONFLICT, AMBIGUOUS, INVALID_EXPLICIT, DUP_SLOT, BAD_DIM } status = CONFLICT;
+    const DecCreator* ttC = nullptr;
+    const DecCreator* seqC = nullptr;
+    int ttDim = 0, seqDim = 0, fdim = 0;
+    int caOff = 0, latOff = 0, ttOff = 0, seqOff = 0;
+    size_t matchCount = 0;
+    std::string err;
+  };
+  auto solveLayout = [&](const DecCreator* candTt, const DecCreator* candSeq, bool forceSlotCheck) -> LayoutSolution {
+    LayoutSolution sol;
+    sol.ttC = candTt;
+    sol.seqC = candSeq;
+    char msg[512];
+    if (candTt) {
+      if (d.nTokenTypes <= 0 || candTt->len % (size_t)d.nTokenTypes != 0) {
+        snprintf(msg, sizeof msg,
+                 "rfd4p: decoder token_type embedding length %zu not divisible by nTokenTypes=%d\n",
+                 candTt->len, d.nTokenTypes);
+        sol.status = LayoutSolution::BAD_DIM;
+        sol.err = msg;
+        return sol;
       }
-      if (matches.size() > 1) {
-        fprintf(stderr,
-                "rfd4p: ambiguous partial decoder feature offsets (%zu valid layouts for fdim=%d); "
-                "supply decoder.feats_seq or explicit meta/decCaOff,meta/decLatOff,meta/decTtOff,meta/decSeqOff\n",
-                matches.size(), fdim);
-        lfExit(1);
+      sol.ttDim = (int)(candTt->len / (size_t)d.nTokenTypes);
+      if (d.ttDim > 0 && d.ttDim != sol.ttDim) {
+        snprintf(msg, sizeof msg, "rfd4p: decoder ttDim=%d disagrees with token_type embedding width %d\n",
+                 d.ttDim, sol.ttDim);
+        sol.status = LayoutSolution::BAD_DIM;
+        sol.err = msg;
+        return sol;
       }
+    }
+    if (candSeq) {
+      if (d.nTypes <= 0 || candSeq->len % (size_t)d.nTypes != 0) {
+        snprintf(msg, sizeof msg,
+                 "rfd4p: decoder seq embedding length %zu not divisible by nTypes=%d\n",
+                 candSeq->len, d.nTypes);
+        sol.status = LayoutSolution::BAD_DIM;
+        sol.err = msg;
+        return sol;
+      }
+      sol.seqDim = (int)(candSeq->len / (size_t)d.nTypes);
+      if (d.seqDim > 0 && d.seqDim != sol.seqDim) {
+        snprintf(msg, sizeof msg, "rfd4p: decoder seqDim=%d disagrees with seq embedding width %d\n",
+                 d.seqDim, sol.seqDim);
+        sol.status = LayoutSolution::BAD_DIM;
+        sol.err = msg;
+        return sol;
+      }
+    }
+    sol.fdim = 3 + d.latent + sol.ttDim + sol.seqDim;
+    if (sol.fdim != weightInDim) {
+      snprintf(msg, sizeof msg,
+               "rfd4p: decoder input feature width mismatch (creators 3+%d+%d+%d=%d vs linear_out cols %d)\n",
+               d.latent, sol.ttDim, sol.seqDim, sol.fdim, weightInDim);
+      sol.status = LayoutSolution::BAD_DIM;
+      sol.err = msg;
+      return sol;
+    }
+
+    const int ttIdx = candTt ? candTt->idx : -1;
+    const int seqIdx = candSeq ? candSeq->idx : -1;
+    struct DecBlock {
+      int kind;       // 0: ca, 1: lat, 2: tt, 3: seq
+      int knownSlot;  // >=0 if fixed by feats_seq or creator key index, -1 if inferred
+      int width;
+      int off;        // >=0 if explicitly supplied via meta/dec*Off, -1 otherwise
+    };
+    std::vector<DecBlock> featBlocks;
+    featBlocks.push_back({0, d.caCreator, 3, d.caOff});
+    if (d.latent > 0) featBlocks.push_back({1, d.latCreator, d.latent, d.latOff});
+    if (sol.ttDim > 0) featBlocks.push_back({2, ttIdx, sol.ttDim, d.ttOff});
+    if (sol.seqDim > 0) featBlocks.push_back({3, seqIdx, sol.seqDim, d.seqOff});
+
+    int maxKnownSlot = -1;
+    for (size_t i = 0; i < featBlocks.size(); ++i) {
+      if (featBlocks[i].knownSlot < 0) continue;
+      maxKnownSlot = std::max(maxKnownSlot, featBlocks[i].knownSlot);
+      for (size_t j = i + 1; j < featBlocks.size(); ++j) {
+        if (featBlocks[j].knownSlot == featBlocks[i].knownSlot) {
+          snprintf(msg, sizeof msg,
+                   "rfd4p: duplicate decoder creator slot %d across feature blocks %d and %d\n",
+                   featBlocks[i].knownSlot, featBlocks[i].kind, featBlocks[j].kind);
+          sol.status = LayoutSolution::DUP_SLOT;
+          sol.err = msg;
+          return sol;
+        }
+      }
+    }
+
+    int explicitCount = 0;
+    for (const auto& b : featBlocks) {
+      if (b.off < -1) {
+        snprintf(msg, sizeof msg,
+                 "rfd4p: invalid decoder feature block %d offset %d (expected >= 0 or -1)\n",
+                 b.kind, b.off);
+        sol.status = LayoutSolution::INVALID_EXPLICIT;
+        sol.err = msg;
+        return sol;
+      }
+      if (b.off >= 0) ++explicitCount;
+    }
+    const int K = (int)featBlocks.size();
+    if (explicitCount == 0) {
+      auto nextFreeSlot = [&](int a, int b, int c) {
+        for (int s = 0;; ++s) {
+          if (s != a && s != b && s != c) return s;
+        }
+      };
+      const int caSlot = d.caCreator >= 0 ? d.caCreator : nextFreeSlot(ttIdx, seqIdx, d.latCreator);
+      const int latSlot = d.latCreator >= 0 ? d.latCreator : nextFreeSlot(caSlot, ttIdx, seqIdx);
+      for (auto& b : featBlocks) {
+        if (b.kind == 0) b.knownSlot = caSlot;
+        else if (b.kind == 1) b.knownSlot = latSlot;
+      }
+      std::sort(featBlocks.begin(), featBlocks.end(), [](const DecBlock& a, const DecBlock& b) {
+        return a.knownSlot != b.knownSlot ? a.knownSlot < b.knownSlot : a.kind < b.kind;
+      });
       int cur = 0;
-      for (int p = 0; p < K; ++p) {
-        DecBlock& b = featBlocks[(size_t)matches[0][p]];
+      for (auto& b : featBlocks) {
         b.off = cur;
         cur += b.width;
       }
+      sol.status = LayoutSolution::OK;
+      sol.matchCount = 1;
+    } else {
+      std::vector<std::pair<int, int>> used;
+      for (const auto& b : featBlocks) {
+        if (b.off < 0) continue;
+        bool ok = (b.off >= 0 && b.off + b.width <= sol.fdim);
+        if (ok) {
+          for (const auto& [us, ue] : used) {
+            if (b.off < ue && us < b.off + b.width) { ok = false; break; }
+          }
+        }
+        if (!ok) {
+          snprintf(msg, sizeof msg,
+                   "rfd4p: decoder feature block %d explicit offset [%d, %d) out of range or overlapping (fdim=%d)\n",
+                   b.kind, b.off, b.off + b.width, sol.fdim);
+          sol.status = LayoutSolution::INVALID_EXPLICIT;
+          sol.err = msg;
+          return sol;
+        }
+        used.push_back({b.off, b.off + b.width});
+      }
+      if (explicitCount == K && !forceSlotCheck) {
+        sol.status = LayoutSolution::OK;
+        sol.matchCount = 1;
+      } else {
+        // Solve over all K! (<= 24) permutations enforcing explicit offsets AND known creator slot constraints:
+        // - Dense slots (`maxKnownSlot < K`): exact bijection `knownSlot == p`.
+        // - Sparse slots (`maxKnownSlot >= K`): exact integer-slot feasibility `p <= knownSlot` (forcing
+        //   slot 0 -> position 0) and `knownSlot - prevSlot >= p - prevP` (enforcing strict slot order and
+        //   exact gap capacity between known slots).
+        std::vector<int> perm(K);
+        for (int i = 0; i < K; ++i) perm[i] = i;
+        const bool exactSlots = (maxKnownSlot < K);
+        std::vector<std::vector<int>> matches;
+        do {
+          bool valid = true;
+          int cur = 0;
+          int prevP = -1, prevS = -1;
+          for (int p = 0; p < K; ++p) {
+            const DecBlock& b = featBlocks[(size_t)perm[p]];
+            if (b.off >= 0 && b.off != cur) { valid = false; break; }
+            if (b.knownSlot >= 0) {
+              if (exactSlots) {
+                if (b.knownSlot != p) { valid = false; break; }
+              } else {
+                if (b.knownSlot < p) { valid = false; break; }
+                if (prevP >= 0 && (b.knownSlot - prevS) < (p - prevP)) { valid = false; break; }
+              }
+              prevP = p;
+              prevS = b.knownSlot;
+            }
+            cur += b.width;
+          }
+          if (valid) matches.push_back(perm);
+        } while (std::next_permutation(perm.begin(), perm.end()));
+
+        sol.matchCount = matches.size();
+        if (matches.empty()) {
+          snprintf(msg, sizeof msg,
+                   "rfd4p: partial decoder feature offsets conflict with creator slot order or feature widths (fdim=%d); "
+                   "supply decoder.feats_seq or full meta/decCaOff,meta/decLatOff,meta/decTtOff,meta/decSeqOff\n",
+                   sol.fdim);
+          sol.status = LayoutSolution::CONFLICT;
+          sol.err = msg;
+          return sol;
+        }
+        if (matches.size() > 1) {
+          snprintf(msg, sizeof msg,
+                   "rfd4p: ambiguous partial decoder feature offsets (%zu valid layouts for fdim=%d); "
+                   "supply decoder.feats_seq or explicit meta/decCaOff,meta/decLatOff,meta/decTtOff,meta/decSeqOff\n",
+                   matches.size(), sol.fdim);
+          sol.status = LayoutSolution::AMBIGUOUS;
+          sol.err = msg;
+          return sol;
+        }
+        int cur = 0;
+        for (int p = 0; p < K; ++p) {
+          DecBlock& b = featBlocks[(size_t)matches[0][p]];
+          b.off = cur;
+          cur += b.width;
+        }
+        sol.status = LayoutSolution::OK;
+      }
+    }
+    sol.caOff = 0;
+    sol.latOff = 3;
+    sol.ttOff = 3 + d.latent;
+    sol.seqOff = 3 + d.latent + sol.ttDim;
+    for (const auto& b : featBlocks) {
+      if (b.kind == 0) sol.caOff = b.off;
+      else if (b.kind == 1) sol.latOff = b.off;
+      else if (b.kind == 2) sol.ttOff = b.off;
+      else if (b.kind == 3) sol.seqOff = b.off;
+    }
+    return sol;
+  };
+
+  LayoutSolution chosen;
+  if (roleCandidates.size() == 1) {
+    chosen = solveLayout(roleCandidates[0].first, roleCandidates[0].second, false);
+    if (chosen.status != LayoutSolution::OK) {
+      fprintf(stderr, "%s", chosen.err.c_str());
+      lfExit(1);
+    }
+  } else {
+    size_t totalMatches = 0;
+    int okIdx = -1;
+    std::vector<LayoutSolution> sols;
+    sols.reserve(roleCandidates.size());
+    for (size_t ci = 0; ci < roleCandidates.size(); ++ci) {
+      sols.push_back(solveLayout(roleCandidates[ci].first, roleCandidates[ci].second, true));
+      totalMatches += sols.back().matchCount;
+      if (sols.back().status == LayoutSolution::OK) okIdx = (int)ci;
+    }
+    if (totalMatches == 1 && okIdx >= 0) {
+      chosen = sols[(size_t)okIdx];
+    } else if (totalMatches == 0) {
+      for (const auto& s : sols) {
+        if (s.status == LayoutSolution::INVALID_EXPLICIT || s.status == LayoutSolution::DUP_SLOT) {
+          fprintf(stderr, "%s", s.err.c_str());
+          lfExit(1);
+        }
+      }
+      const DecCreator *a = roleCandidates[0].first, *b = roleCandidates[0].second;
+      fprintf(stderr,
+              "rfd4p: decoder feature offsets conflict with all candidate creator table assignments "
+              "(slot %d len=%zu, slot %d len=%zu, fdim=%d)\n",
+              a->idx, a->len, b->idx, b->len, weightInDim);
+      lfExit(1);
+    } else {
+      const DecCreator *a = roleCandidates[0].first, *b = roleCandidates[0].second;
+      fprintf(stderr,
+              "rfd4p: ambiguous decoder creator tables (slot %d len=%zu, slot %d len=%zu both match "
+              "nTokenTypes=%d and nTypes=%d for remaining linear_out width %d; %zu valid layouts); "
+              "supply decoder.feats_seq or meta/decTtCreator,meta/decSeqCreator\n",
+              a->idx, a->len, b->idx, b->len, d.nTokenTypes, d.nTypes, remDim, totalMatches);
+      lfExit(1);
     }
   }
-  int caOff = 0, latOff = 3, ttOff = 3 + d.latent, seqOff = 3 + d.latent + ttDim;
-  for (const auto& b : featBlocks) {
-    if (b.kind == 0) caOff = b.off;
-    else if (b.kind == 1) latOff = b.off;
-    else if (b.kind == 2) ttOff = b.off;
-    else if (b.kind == 3) seqOff = b.off;
-  }
+  ttC = chosen.ttC;
+  seqC = chosen.seqC;
+  const int ttDim = chosen.ttDim;
+  const int seqDim = chosen.seqDim;
+  const int fdim = chosen.fdim;
+  const int caOff = chosen.caOff;
+  const int latOff = chosen.latOff;
+  const int ttOff = chosen.ttOff;
+  const int seqOff = chosen.seqOff;
   float* feats = scratch<float>("rfd4p.dec.feats", n * (size_t)fdim);
   decoderFeatsK<<<(unsigned)n, 256, 0, STREAM>>>(
       caNm, z, tokenType, seq, ttC ? W(ttC->key) : nullptr,

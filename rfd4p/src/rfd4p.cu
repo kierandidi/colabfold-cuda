@@ -28,6 +28,8 @@
 #include "../../cpp/featurise/run_flags.h"
 #include "bundle.cuh"
 #include <fstream>
+#include <climits>
+#include <cmath>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <chrono>
@@ -61,6 +63,18 @@ std::string oracleBinary(const std::string& oracle) {
   std::string dir = n > 0 ? std::string(self, (size_t)n) : std::string("./cf-rfd4p");
   dir = dir.substr(0, dir.rfind('/'));
   return dir + "/cf-" + oracle;
+}
+
+// Validate optional integer metadata before narrowing to int; reject NaN/Inf, fractional values,
+// out-of-range values, and negative values below `minValid` (preserving `-1` as the absent sentinel).
+int strictOptMetaInt(const char* key, int absentVal, int minValid) {
+  if (!M.has(key)) return absentVal;
+  const double v = M.meta(key);
+  if (!std::isfinite(v) || std::floor(v) != v || v < (double)minValid || v > (double)INT_MAX) {
+    fprintf(stderr, "rfd4p: invalid %s=%.6g (expected exact integer >= %d)\n", key, v, minValid);
+    lfExit(1);
+  }
+  return (int)v;
 }
 
 // Infer autoencoder block norm from transformer block weights (`node_norm.bias`), never from output heads.
@@ -402,14 +416,14 @@ int run(const Opts& o) {
     dd.latent = d.latent;
     dd.ttDim = (int)M.meta("meta/decTtDim", 0);
     dd.seqDim = (int)M.meta("meta/decSeqDim", 0);
-    dd.caCreator = M.has("meta/decCaCreator") ? (int)M.meta("meta/decCaCreator") : -1;
-    dd.latCreator = M.has("meta/decLatCreator") ? (int)M.meta("meta/decLatCreator") : -1;
-    dd.ttCreator = M.has("meta/decTtCreator") ? (int)M.meta("meta/decTtCreator") : -2;
-    dd.seqCreator = M.has("meta/decSeqCreator") ? (int)M.meta("meta/decSeqCreator") : -2;
-    dd.caOff = M.has("meta/decCaOff") ? (int)M.meta("meta/decCaOff") : -1;
-    dd.latOff = M.has("meta/decLatOff") ? (int)M.meta("meta/decLatOff") : -1;
-    dd.ttOff = M.has("meta/decTtOff") ? (int)M.meta("meta/decTtOff") : -1;
-    dd.seqOff = M.has("meta/decSeqOff") ? (int)M.meta("meta/decSeqOff") : -1;
+    dd.caCreator = strictOptMetaInt("meta/decCaCreator", -1, -1);
+    dd.latCreator = strictOptMetaInt("meta/decLatCreator", -1, -1);
+    dd.ttCreator = strictOptMetaInt("meta/decTtCreator", -2, -1);
+    dd.seqCreator = strictOptMetaInt("meta/decSeqCreator", -2, -1);
+    dd.caOff = strictOptMetaInt("meta/decCaOff", -1, -1);
+    dd.latOff = strictOptMetaInt("meta/decLatOff", -1, -1);
+    dd.ttOff = strictOptMetaInt("meta/decTtOff", -1, -1);
+    dd.seqOff = strictOptMetaInt("meta/decSeqOff", -1, -1);
     dd.fdim = (int)M.meta("meta/decFeatDim", 0);
     dd.pairF = (int)M.meta("meta/decPairFeatDim", 0);
     dd.TRI = (int)M.meta("meta/decTriMultC", 0);
@@ -808,14 +822,14 @@ int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t) {
     dd.latent = d.latent;
     dd.ttDim = (int)M.meta("meta/decTtDim", 0);
     dd.seqDim = (int)M.meta("meta/decSeqDim", 0);
-    dd.caCreator = M.has("meta/decCaCreator") ? (int)M.meta("meta/decCaCreator") : -1;
-    dd.latCreator = M.has("meta/decLatCreator") ? (int)M.meta("meta/decLatCreator") : -1;
-    dd.ttCreator = M.has("meta/decTtCreator") ? (int)M.meta("meta/decTtCreator") : -2;
-    dd.seqCreator = M.has("meta/decSeqCreator") ? (int)M.meta("meta/decSeqCreator") : -2;
-    dd.caOff = M.has("meta/decCaOff") ? (int)M.meta("meta/decCaOff") : -1;
-    dd.latOff = M.has("meta/decLatOff") ? (int)M.meta("meta/decLatOff") : -1;
-    dd.ttOff = M.has("meta/decTtOff") ? (int)M.meta("meta/decTtOff") : -1;
-    dd.seqOff = M.has("meta/decSeqOff") ? (int)M.meta("meta/decSeqOff") : -1;
+    dd.caCreator = strictOptMetaInt("meta/decCaCreator", -1, -1);
+    dd.latCreator = strictOptMetaInt("meta/decLatCreator", -1, -1);
+    dd.ttCreator = strictOptMetaInt("meta/decTtCreator", -2, -1);
+    dd.seqCreator = strictOptMetaInt("meta/decSeqCreator", -2, -1);
+    dd.caOff = strictOptMetaInt("meta/decCaOff", -1, -1);
+    dd.latOff = strictOptMetaInt("meta/decLatOff", -1, -1);
+    dd.ttOff = strictOptMetaInt("meta/decTtOff", -1, -1);
+    dd.seqOff = strictOptMetaInt("meta/decSeqOff", -1, -1);
     dd.fdim = (int)M.meta("meta/decFeatDim", 0);
     dd.pairF = (int)M.meta("meta/decPairFeatDim", 0);
     dd.TRI = (int)M.meta("meta/decTriMultC", 0);

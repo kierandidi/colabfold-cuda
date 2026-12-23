@@ -2068,3 +2068,112 @@ def test_gpu_rfd4p_decoder_partial_offsets_respect_slot_order_and_reject_ambigui
     )
     assert r.returncode != 0, "expected fail-fast on ambiguous partial decoder feature offsets"
     assert "ambiguous" in r.stderr.lower(), r.stderr[-400:]
+
+    # Sparse slot indices (ttSlot=0, seqSlot=4 with 4 active blocks): slot 0 MUST stay at position 0.
+    # [tt:12 (0..12), latent:8 (12..20), CA:3 (20..23), seq:10 (23..33)] with only meta/decCaOff=20 succeeds.
+    sparse_perm = list(range(11, 23)) + list(range(3, 11)) + list(range(0, 3)) + list(range(23, 33))
+    sp_in, sp_w = _build_synthetic_decoder_case(
+        tmp_path / "sparse_ok",
+        tt_creator_slot=0,
+        seq_creator_slot=4,
+        lin_out_col_perm=sparse_perm,
+        meta_extra={"meta/decCaOff": 20},
+    )
+    sp_out = tmp_path / "dump_sparse_ok"
+    r = subprocess.run(
+        [str(exe), str(sp_in), f"--weights={sp_w}", "--f32", f"--dump-sample={sp_out}"],
+        cwd=tmp_path, capture_output=True, text=True, timeout=60,
+    )
+    assert r.returncode == 0, f"sparse slot partial offset failed: {r.stderr[-400:]}"
+    sp_logits = _read_f32(sp_out / "dlogits.f32")
+    max_d = max(abs(a - b) for a, b in zip(ref_logits, sp_logits))
+    assert max_d < 1e-5, f"sparse slot layout drifted from canonical: max|d|={max_d}"
+
+    # Sparse slot conflict: ttSlot=0 cannot accept caOff=0, latOff=3 even when seqSlot=4 >= 4.
+    sp_bad_in, sp_bad_w = _build_synthetic_decoder_case(
+        tmp_path / "sparse_conflict",
+        tt_creator_slot=0,
+        seq_creator_slot=4,
+        meta_extra={"meta/decCaOff": 0, "meta/decLatOff": 3},
+    )
+    r = subprocess.run(
+        [str(exe), str(sp_bad_in), f"--weights={sp_bad_w}", "--f32"],
+        cwd=tmp_path, capture_output=True, text=True, timeout=60,
+    )
+    assert r.returncode != 0, "expected fail-fast when sparse ttSlot=0 conflicts with caOff=0, latOff=3"
+    assert "conflict" in r.stderr.lower(), r.stderr[-400:]
+
+
+@pytest.mark.skipif(not GPU_ENABLED, reason="set COLABFOLD_GPU_TESTS=1 for GPU verification")
+def test_gpu_rfd4p_decoder_joint_creator_offset_disambiguation_and_meta_validation(tmp_path: Path) -> None:
+    """Two ambiguous creator tables disambiguate via meta/dec*Off, and invalid float/negative meta fails fast."""
+    exe = ROOT / "cf-rfd4p"
+    if not exe.exists():
+        pytest.skip("cf-rfd4p not built")
+
+    # Two 48-element unnamed tables at slots 1 & 3, ntt=6 (ttDim=8), nres=8 (seqDim=6), latent=8, fdim=25.
+    # Canonical order: ca [0..3), lat [3..11), tt [11..19), seq [19..25).
+    # Target order: lat [0..8), tt [8..16), ca [16..19), seq [19..25) -> uniquely forces slot 1 = tt.
+    perm = list(range(3, 11)) + list(range(11, 19)) + list(range(0, 3)) + list(range(19, 25))
+    outs: dict[str, list[float]] = {}
+    for tag, extra in (
+        ("explicit_roles", {"meta/decTtCreator": 1, "meta/decSeqCreator": 3, "meta/decTtOff": 8}),
+        ("joint_offset_only", {"meta/decTtOff": 8}),
+    ):
+        in_dir, w_dir = _build_synthetic_decoder_case(
+            tmp_path / tag,
+            tt_creator_slot=1,
+            seq_creator_slot=3,
+            ntt=6,
+            nres=8,
+            ttdim=8,
+            seqdim=6,
+            lin_out_col_perm=perm,
+            meta_extra=extra,
+        )
+        out_dir = tmp_path / f"dump_{tag}"
+        r = subprocess.run(
+            [str(exe), str(in_dir), f"--weights={w_dir}", "--f32", f"--dump-sample={out_dir}"],
+            cwd=tmp_path, capture_output=True, text=True, timeout=60,
+        )
+        assert r.returncode == 0, f"{tag} failed: {r.stderr[-400:]}"
+        outs[tag] = _read_f32(out_dir / "dlogits.f32")
+        assert all(math.isfinite(v) for v in outs[tag])
+    assert max(abs(a - b) for a, b in zip(outs["explicit_roles"], outs["joint_offset_only"])) < 1e-5
+
+    # Joint offset solver still rejects conflicting (ttOff=5) and truly ambiguous (ttOff=17) offsets.
+    for tag, tt_off, needle in (("joint_conflict", 5, "conflict"), ("joint_ambig", 17, "ambiguous")):
+        bad_in, bad_w = _build_synthetic_decoder_case(
+            tmp_path / tag,
+            tt_creator_slot=1,
+            seq_creator_slot=3,
+            ntt=6,
+            nres=8,
+            ttdim=8,
+            seqdim=6,
+            meta_extra={"meta/decTtOff": tt_off},
+        )
+        r = subprocess.run(
+            [str(exe), str(bad_in), f"--weights={bad_w}", "--f32"],
+            cwd=tmp_path, capture_output=True, text=True, timeout=60,
+        )
+        assert r.returncode != 0, f"{tag}: expected fail-fast"
+        assert needle in r.stderr.lower(), r.stderr[-400:]
+
+    # Reject fractional and negative (below -1 sentinel) meta/dec*Off and meta/dec*Creator values.
+    for tag, key, bad_val in (
+        ("frac_ca_off", "meta/decCaOff", 20.5),
+        ("neg2_ca_off", "meta/decCaOff", -2),
+        ("frac_tt_creator", "meta/decTtCreator", 1.5),
+        ("neg2_tt_creator", "meta/decTtCreator", -2),
+    ):
+        bad_in, bad_w = _build_synthetic_decoder_case(
+            tmp_path / tag,
+            meta_extra={key: bad_val},
+        )
+        r = subprocess.run(
+            [str(exe), str(bad_in), f"--weights={bad_w}", "--f32"],
+            cwd=tmp_path, capture_output=True, text=True, timeout=60,
+        )
+        assert r.returncode != 0, f"{tag}: expected fail-fast for {key}={bad_val}"
+        assert key.lower() in r.stderr.lower(), r.stderr[-400:]
