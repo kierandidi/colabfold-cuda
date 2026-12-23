@@ -530,7 +530,7 @@ inline void decode(const DecDims& d, const float* caNm, const float* z, const in
     size_t matchCount = 0;
     std::string err;
   };
-  auto solveLayout = [&](const DecCreator* candTt, const DecCreator* candSeq, bool forceSlotCheck) -> LayoutSolution {
+  auto solveLayout = [&](const DecCreator* candTt, const DecCreator* candSeq) -> LayoutSolution {
     LayoutSolution sol;
     sol.ttC = candTt;
     sol.seqC = candSeq;
@@ -666,68 +666,63 @@ inline void decode(const DecDims& d, const float* caNm, const float* z, const in
         }
         used.push_back({b.off, b.off + b.width});
       }
-      if (explicitCount == K && !forceSlotCheck) {
-        sol.status = LayoutSolution::OK;
-        sol.matchCount = 1;
-      } else {
-        // Solve over all K! (<= 24) permutations enforcing explicit offsets AND known creator slot constraints:
-        // - Dense slots (`maxKnownSlot < K`): exact bijection `knownSlot == p`.
-        // - Sparse slots (`maxKnownSlot >= K`): exact integer-slot feasibility `p <= knownSlot` (forcing
-        //   slot 0 -> position 0) and `knownSlot - prevSlot >= p - prevP` (enforcing strict slot order and
-        //   exact gap capacity between known slots).
-        std::vector<int> perm(K);
-        for (int i = 0; i < K; ++i) perm[i] = i;
-        const bool exactSlots = (maxKnownSlot < K);
-        std::vector<std::vector<int>> matches;
-        do {
-          bool valid = true;
-          int cur = 0;
-          int prevP = -1, prevS = -1;
-          for (int p = 0; p < K; ++p) {
-            const DecBlock& b = featBlocks[(size_t)perm[p]];
-            if (b.off >= 0 && b.off != cur) { valid = false; break; }
-            if (b.knownSlot >= 0) {
-              if (exactSlots) {
-                if (b.knownSlot != p) { valid = false; break; }
-              } else {
-                if (b.knownSlot < p) { valid = false; break; }
-                if (prevP >= 0 && (b.knownSlot - prevS) < (p - prevP)) { valid = false; break; }
-              }
-              prevP = p;
-              prevS = b.knownSlot;
-            }
-            cur += b.width;
-          }
-          if (valid) matches.push_back(perm);
-        } while (std::next_permutation(perm.begin(), perm.end()));
-
-        sol.matchCount = matches.size();
-        if (matches.empty()) {
-          snprintf(msg, sizeof msg,
-                   "rfd4p: partial decoder feature offsets conflict with creator slot order or feature widths (fdim=%d); "
-                   "supply decoder.feats_seq or full meta/decCaOff,meta/decLatOff,meta/decTtOff,meta/decSeqOff\n",
-                   sol.fdim);
-          sol.status = LayoutSolution::CONFLICT;
-          sol.err = msg;
-          return sol;
-        }
-        if (matches.size() > 1) {
-          snprintf(msg, sizeof msg,
-                   "rfd4p: ambiguous partial decoder feature offsets (%zu valid layouts for fdim=%d); "
-                   "supply decoder.feats_seq or explicit meta/decCaOff,meta/decLatOff,meta/decTtOff,meta/decSeqOff\n",
-                   matches.size(), sol.fdim);
-          sol.status = LayoutSolution::AMBIGUOUS;
-          sol.err = msg;
-          return sol;
-        }
+      // Solve over all K! (<= 24) permutations enforcing explicit offsets AND known creator slot constraints:
+      // - Dense slots (`maxKnownSlot < K`): exact bijection `knownSlot == p`.
+      // - Sparse slots (`maxKnownSlot >= K`): exact integer-slot feasibility `p <= knownSlot` (forcing
+      //   slot 0 -> position 0) and `knownSlot - prevSlot >= p - prevP` (enforcing strict slot order and
+      //   exact gap capacity between known slots).
+      std::vector<int> perm(K);
+      for (int i = 0; i < K; ++i) perm[i] = i;
+      const bool exactSlots = (maxKnownSlot < K);
+      std::vector<std::vector<int>> matches;
+      do {
+        bool valid = true;
         int cur = 0;
+        int prevP = -1, prevS = -1;
         for (int p = 0; p < K; ++p) {
-          DecBlock& b = featBlocks[(size_t)matches[0][p]];
-          b.off = cur;
+          const DecBlock& b = featBlocks[(size_t)perm[p]];
+          if (b.off >= 0 && b.off != cur) { valid = false; break; }
+          if (b.knownSlot >= 0) {
+            if (exactSlots) {
+              if (b.knownSlot != p) { valid = false; break; }
+            } else {
+              if (b.knownSlot < p) { valid = false; break; }
+              if (prevP >= 0 && (b.knownSlot - prevS) < (p - prevP)) { valid = false; break; }
+            }
+            prevP = p;
+            prevS = b.knownSlot;
+          }
           cur += b.width;
         }
-        sol.status = LayoutSolution::OK;
+        if (valid) matches.push_back(perm);
+      } while (std::next_permutation(perm.begin(), perm.end()));
+
+      sol.matchCount = matches.size();
+      if (matches.empty()) {
+        snprintf(msg, sizeof msg,
+                 "rfd4p: decoder feature offsets conflict with creator slot order or feature widths (fdim=%d); "
+                 "supply consistent decoder.feats_seq and meta/dec*Off\n",
+                 sol.fdim);
+        sol.status = LayoutSolution::CONFLICT;
+        sol.err = msg;
+        return sol;
       }
+      if (matches.size() > 1) {
+        snprintf(msg, sizeof msg,
+                 "rfd4p: ambiguous partial decoder feature offsets (%zu valid layouts for fdim=%d); "
+                 "supply decoder.feats_seq or explicit meta/decCaOff,meta/decLatOff,meta/decTtOff,meta/decSeqOff\n",
+                 matches.size(), sol.fdim);
+        sol.status = LayoutSolution::AMBIGUOUS;
+        sol.err = msg;
+        return sol;
+      }
+      int cur = 0;
+      for (int p = 0; p < K; ++p) {
+        DecBlock& b = featBlocks[(size_t)matches[0][p]];
+        b.off = cur;
+        cur += b.width;
+      }
+      sol.status = LayoutSolution::OK;
     }
     sol.caOff = 0;
     sol.latOff = 3;
@@ -744,7 +739,7 @@ inline void decode(const DecDims& d, const float* caNm, const float* z, const in
 
   LayoutSolution chosen;
   if (roleCandidates.size() == 1) {
-    chosen = solveLayout(roleCandidates[0].first, roleCandidates[0].second, false);
+    chosen = solveLayout(roleCandidates[0].first, roleCandidates[0].second);
     if (chosen.status != LayoutSolution::OK) {
       fprintf(stderr, "%s", chosen.err.c_str());
       lfExit(1);
@@ -755,7 +750,7 @@ inline void decode(const DecDims& d, const float* caNm, const float* z, const in
     std::vector<LayoutSolution> sols;
     sols.reserve(roleCandidates.size());
     for (size_t ci = 0; ci < roleCandidates.size(); ++ci) {
-      sols.push_back(solveLayout(roleCandidates[ci].first, roleCandidates[ci].second, true));
+      sols.push_back(solveLayout(roleCandidates[ci].first, roleCandidates[ci].second));
       totalMatches += sols.back().matchCount;
       if (sols.back().status == LayoutSolution::OK) okIdx = (int)ci;
     }

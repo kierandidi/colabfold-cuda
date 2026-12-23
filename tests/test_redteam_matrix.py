@@ -2089,19 +2089,23 @@ def test_gpu_rfd4p_decoder_partial_offsets_respect_slot_order_and_reject_ambigui
     max_d = max(abs(a - b) for a, b in zip(ref_logits, sp_logits))
     assert max_d < 1e-5, f"sparse slot layout drifted from canonical: max|d|={max_d}"
 
-    # Sparse slot conflict: ttSlot=0 cannot accept caOff=0, latOff=3 even when seqSlot=4 >= 4.
-    sp_bad_in, sp_bad_w = _build_synthetic_decoder_case(
-        tmp_path / "sparse_conflict",
-        tt_creator_slot=0,
-        seq_creator_slot=4,
-        meta_extra={"meta/decCaOff": 0, "meta/decLatOff": 3},
-    )
-    r = subprocess.run(
-        [str(exe), str(sp_bad_in), f"--weights={sp_bad_w}", "--f32"],
-        cwd=tmp_path, capture_output=True, text=True, timeout=60,
-    )
-    assert r.returncode != 0, "expected fail-fast when sparse ttSlot=0 conflicts with caOff=0, latOff=3"
-    assert "conflict" in r.stderr.lower(), r.stderr[-400:]
+    # Sparse slot conflict: ttSlot=0 cannot accept caOff=0, latOff=3 (partial OR full explicit offsets).
+    for tag, bad_meta in (
+        ("sparse_conflict", {"meta/decCaOff": 0, "meta/decLatOff": 3}),
+        ("sparse_conflict_all4", {"meta/decCaOff": 0, "meta/decLatOff": 3, "meta/decTtOff": 11, "meta/decSeqOff": 23}),
+    ):
+        sp_bad_in, sp_bad_w = _build_synthetic_decoder_case(
+            tmp_path / tag,
+            tt_creator_slot=0,
+            seq_creator_slot=4,
+            meta_extra=bad_meta,
+        )
+        r = subprocess.run(
+            [str(exe), str(sp_bad_in), f"--weights={sp_bad_w}", "--f32"],
+            cwd=tmp_path, capture_output=True, text=True, timeout=60,
+        )
+        assert r.returncode != 0, f"{tag}: expected fail-fast when sparse ttSlot=0 conflicts with {bad_meta}"
+        assert "conflict" in r.stderr.lower(), r.stderr[-400:]
 
 
 @pytest.mark.skipif(not GPU_ENABLED, reason="set COLABFOLD_GPU_TESTS=1 for GPU verification")
