@@ -1996,3 +1996,75 @@ def test_gpu_rfd4p_decoder_ambiguous_two_creators_and_partial_lock(tmp_path: Pat
 
     assert outs["only_seq"] == outs["both"], "locking only meta/decSeqCreator did not infer token_type creator"
     assert outs["only_tt"] == outs["both"], "locking only meta/decTtCreator did not infer seq creator"
+
+
+@pytest.mark.skipif(not GPU_ENABLED, reason="set COLABFOLD_GPU_TESTS=1 for GPU verification")
+def test_gpu_rfd4p_decoder_partial_offsets_respect_slot_order_and_reject_ambiguity(tmp_path: Path) -> None:
+    """Partial meta/dec*Off resolves remaining blocks in exact creator slot order and rejects ambiguity/conflicts."""
+    exe = ROOT / "cf-rfd4p"
+    if not exe.exists():
+        pytest.skip("cf-rfd4p not built")
+
+    # Canonical column order: ca [0..3), latent [3..11), token_type [11..23), seq [23..33).
+    ref_in, ref_w = _build_synthetic_decoder_case(tmp_path / "canon")
+    ref_out = tmp_path / "dump_canon"
+    r = subprocess.run(
+        [str(exe), str(ref_in), f"--weights={ref_w}", "--f32", f"--dump-sample={ref_out}"],
+        cwd=tmp_path, capture_output=True, text=True, timeout=60,
+    )
+    assert r.returncode == 0, f"canonical decoder failed: {r.stderr[-400:]}"
+    ref_logits = _read_f32(ref_out / "dlogits.f32")
+
+    # Target order: [latent:8 (0..8), token_type:12 (8..20), CA:3 (20..23), seq:10 (23..33)]
+    # with ttSlot=1, seqSlot=3, and ONLY meta/decCaOff=20 supplied (no meta/decLatOff).
+    perm = list(range(3, 11)) + list(range(11, 23)) + list(range(0, 3)) + list(range(23, 33))
+    outs: dict[str, list[float]] = {}
+    for tag, extra in (
+        ("partial_ca_only", {"meta/decCaOff": 20}),
+        ("ca_and_lat", {"meta/decCaOff": 20, "meta/decLatOff": 0}),
+    ):
+        in_dir, w_dir = _build_synthetic_decoder_case(
+            tmp_path / tag,
+            tt_creator_slot=1,
+            seq_creator_slot=3,
+            lin_out_col_perm=perm,
+            meta_extra=extra,
+        )
+        out_dir = tmp_path / f"dump_{tag}"
+        r = subprocess.run(
+            [str(exe), str(in_dir), f"--weights={w_dir}", "--f32", f"--dump-sample={out_dir}"],
+            cwd=tmp_path, capture_output=True, text=True, timeout=60,
+        )
+        assert r.returncode == 0, f"{tag} failed: {r.stderr[-400:]}"
+        outs[tag] = _read_f32(out_dir / "dlogits.f32")
+        max_d = max(abs(a - b) for a, b in zip(ref_logits, outs[tag]))
+        assert max_d < 1e-5, f"{tag} drifted from canonical: max|d|={max_d}"
+    assert outs["partial_ca_only"] == outs["ca_and_lat"]
+
+    # Partial offset conflicting with creator slot order (ttSlot=1 cannot start at offset 0).
+    bad_conflict_in, bad_conflict_w = _build_synthetic_decoder_case(
+        tmp_path / "conflict_off",
+        tt_creator_slot=1,
+        seq_creator_slot=3,
+        meta_extra={"meta/decTtOff": 0},
+    )
+    r = subprocess.run(
+        [str(exe), str(bad_conflict_in), f"--weights={bad_conflict_w}", "--f32"],
+        cwd=tmp_path, capture_output=True, text=True, timeout=60,
+    )
+    assert r.returncode != 0, "expected fail-fast on partial offset conflicting with creator slot order"
+    assert "conflict" in r.stderr.lower(), r.stderr[-400:]
+
+    # Partial offset leaving remaining blocks ambiguous (ttSlot=2, seqSlot=3, only seqOff=23 leaves ca vs lat free).
+    bad_amb_in, bad_amb_w = _build_synthetic_decoder_case(
+        tmp_path / "ambig_off",
+        tt_creator_slot=2,
+        seq_creator_slot=3,
+        meta_extra={"meta/decSeqOff": 23},
+    )
+    r = subprocess.run(
+        [str(exe), str(bad_amb_in), f"--weights={bad_amb_w}", "--f32"],
+        cwd=tmp_path, capture_output=True, text=True, timeout=60,
+    )
+    assert r.returncode != 0, "expected fail-fast on ambiguous partial decoder feature offsets"
+    assert "ambiguous" in r.stderr.lower(), r.stderr[-400:]

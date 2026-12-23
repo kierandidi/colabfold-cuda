@@ -541,37 +541,51 @@ inline void decode(const DecDims& d, const float* caNm, const float* z, const in
   // offsets (`meta/decCaOff`, `meta/decLatOff`, `meta/decTtOff`, `meta/decSeqOff`) or `feats_seq`/slot order.
   const int ttIdx = ttC ? ttC->idx : -1;
   const int seqIdx = seqC ? seqC->idx : -1;
-  auto nextFreeSlot = [&](int a, int b, int c) {
-    for (int s = 0;; ++s) {
-      if (s != a && s != b && s != c) return s;
-    }
-  };
-  const int caIdx = d.caCreator >= 0 ? d.caCreator : nextFreeSlot(ttIdx, seqIdx, d.latCreator);
-  const int latIdx = d.latCreator >= 0 ? d.latCreator : nextFreeSlot(caIdx, ttIdx, seqIdx);
   struct DecBlock {
-    int kind;   // 0: ca, 1: lat, 2: tt, 3: seq
-    int slot;
+    int kind;       // 0: ca, 1: lat, 2: tt, 3: seq
+    int knownSlot;  // >=0 if fixed by feats_seq or creator key index, -1 if inferred
     int width;
-    int off;    // <0 until assigned
+    int off;        // >=0 if explicitly supplied via meta/dec*Off, -1 otherwise
   };
   std::vector<DecBlock> featBlocks;
-  featBlocks.push_back({0, caIdx, 3, d.caOff});
-  if (d.latent > 0) featBlocks.push_back({1, latIdx, d.latent, d.latOff});
+  featBlocks.push_back({0, d.caCreator, 3, d.caOff});
+  if (d.latent > 0) featBlocks.push_back({1, d.latCreator, d.latent, d.latOff});
   if (ttDim > 0) featBlocks.push_back({2, ttIdx, ttDim, d.ttOff});
   if (seqDim > 0) featBlocks.push_back({3, seqIdx, seqDim, d.seqOff});
-  std::sort(featBlocks.begin(), featBlocks.end(), [](const DecBlock& a, const DecBlock& b) {
-    return a.slot != b.slot ? a.slot < b.slot : a.kind < b.kind;
-  });
-  for (size_t i = 1; i < featBlocks.size(); ++i) {
-    if (featBlocks[i].slot == featBlocks[i - 1].slot) {
-      fprintf(stderr, "rfd4p: duplicate decoder creator slot %d across feature blocks %d and %d\n",
-              featBlocks[i].slot, featBlocks[i - 1].kind, featBlocks[i].kind);
-      lfExit(1);
+
+  int maxKnownSlot = -1;
+  for (size_t i = 0; i < featBlocks.size(); ++i) {
+    if (featBlocks[i].knownSlot < 0) continue;
+    maxKnownSlot = std::max(maxKnownSlot, featBlocks[i].knownSlot);
+    for (size_t j = i + 1; j < featBlocks.size(); ++j) {
+      if (featBlocks[j].knownSlot == featBlocks[i].knownSlot) {
+        fprintf(stderr, "rfd4p: duplicate decoder creator slot %d across feature blocks %d and %d\n",
+                featBlocks[i].knownSlot, featBlocks[i].kind, featBlocks[j].kind);
+        lfExit(1);
+      }
     }
   }
-  bool anyExplicitOff = false;
-  for (const auto& b : featBlocks) anyExplicitOff = anyExplicitOff || (b.off >= 0);
-  if (!anyExplicitOff) {
+
+  int explicitCount = 0;
+  for (const auto& b : featBlocks) {
+    if (b.off >= 0) ++explicitCount;
+  }
+  const int K = (int)featBlocks.size();
+  if (explicitCount == 0) {
+    auto nextFreeSlot = [&](int a, int b, int c) {
+      for (int s = 0;; ++s) {
+        if (s != a && s != b && s != c) return s;
+      }
+    };
+    const int caSlot = d.caCreator >= 0 ? d.caCreator : nextFreeSlot(ttIdx, seqIdx, d.latCreator);
+    const int latSlot = d.latCreator >= 0 ? d.latCreator : nextFreeSlot(caSlot, ttIdx, seqIdx);
+    for (auto& b : featBlocks) {
+      if (b.kind == 0) b.knownSlot = caSlot;
+      else if (b.kind == 1) b.knownSlot = latSlot;
+    }
+    std::sort(featBlocks.begin(), featBlocks.end(), [](const DecBlock& a, const DecBlock& b) {
+      return a.knownSlot != b.knownSlot ? a.knownSlot < b.knownSlot : a.kind < b.kind;
+    });
     int cur = 0;
     for (auto& b : featBlocks) {
       b.off = cur;
@@ -579,45 +593,71 @@ inline void decode(const DecDims& d, const float* caNm, const float* z, const in
     }
   } else {
     std::vector<std::pair<int, int>> used;
-    auto fitsInterval = [&](int s, int w) -> bool {
-      if (s < 0 || s + w > fdim) return false;
-      for (const auto& [us, ue] : used) {
-        if (s < ue && us < s + w) return false;
-      }
-      return true;
-    };
     for (const auto& b : featBlocks) {
       if (b.off < 0) continue;
-      if (!fitsInterval(b.off, b.width)) {
+      bool ok = (b.off >= 0 && b.off + b.width <= fdim);
+      if (ok) {
+        for (const auto& [us, ue] : used) {
+          if (b.off < ue && us < b.off + b.width) { ok = false; break; }
+        }
+      }
+      if (!ok) {
         fprintf(stderr, "rfd4p: decoder feature block %d explicit offset [%d, %d) out of range or overlapping (fdim=%d)\n",
                 b.kind, b.off, b.off + b.width, fdim);
         lfExit(1);
       }
       used.push_back({b.off, b.off + b.width});
     }
-    for (auto& b : featBlocks) {
-      if (b.off >= 0) continue;
-      std::sort(used.begin(), used.end());
-      int cand = 0;
-      bool placed = false;
-      for (const auto& [us, ue] : used) {
-        if (cand + b.width <= us) {
-          b.off = cand;
-          used.push_back({b.off, b.off + b.width});
-          placed = true;
-          break;
+    if (explicitCount < K) {
+      std::vector<int> perm(K);
+      for (int i = 0; i < K; ++i) perm[i] = i;
+      const bool exactSlots = (maxKnownSlot < K);
+      std::vector<std::vector<int>> matches;
+      do {
+        bool valid = true;
+        int cur = 0;
+        int posOf[4] = {-1, -1, -1, -1};
+        for (int p = 0; p < K; ++p) {
+          const DecBlock& b = featBlocks[(size_t)perm[p]];
+          posOf[perm[p]] = p;
+          if (b.off >= 0 && b.off != cur) { valid = false; break; }
+          if (exactSlots && b.knownSlot >= 0 && b.knownSlot != p) { valid = false; break; }
+          cur += b.width;
         }
-        cand = std::max(cand, ue);
-      }
-      if (!placed && cand + b.width <= fdim) {
-        b.off = cand;
-        used.push_back({b.off, b.off + b.width});
-        placed = true;
-      }
-      if (!placed) {
-        fprintf(stderr, "rfd4p: decoder feature block %d (width %d) cannot be placed without overlap in fdim=%d\n",
-                b.kind, b.width, fdim);
+        if (valid && !exactSlots) {
+          for (int i = 0; i < K && valid; ++i) {
+            if (featBlocks[(size_t)i].knownSlot < 0) continue;
+            for (int j = 0; j < K; ++j) {
+              if (featBlocks[(size_t)j].knownSlot < 0) continue;
+              if (featBlocks[(size_t)i].knownSlot < featBlocks[(size_t)j].knownSlot && posOf[i] >= posOf[j]) {
+                valid = false;
+                break;
+              }
+            }
+          }
+        }
+        if (valid) matches.push_back(perm);
+      } while (std::next_permutation(perm.begin(), perm.end()));
+
+      if (matches.empty()) {
+        fprintf(stderr,
+                "rfd4p: partial decoder feature offsets conflict with creator slot order or feature widths (fdim=%d); "
+                "supply decoder.feats_seq or full meta/decCaOff,meta/decLatOff,meta/decTtOff,meta/decSeqOff\n",
+                fdim);
         lfExit(1);
+      }
+      if (matches.size() > 1) {
+        fprintf(stderr,
+                "rfd4p: ambiguous partial decoder feature offsets (%zu valid layouts for fdim=%d); "
+                "supply decoder.feats_seq or explicit meta/decCaOff,meta/decLatOff,meta/decTtOff,meta/decSeqOff\n",
+                matches.size(), fdim);
+        lfExit(1);
+      }
+      int cur = 0;
+      for (int p = 0; p < K; ++p) {
+        DecBlock& b = featBlocks[(size_t)matches[0][p]];
+        b.off = cur;
+        cur += b.width;
       }
     }
   }
