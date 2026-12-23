@@ -178,18 +178,22 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
   bool check = !oracle.empty() && !warm;
   int states = e.layers + 1;
   float *hidden = nullptr, *lmZ = nullptr, *sInputs = nullptr, *zi = nullptr, *z = nullptr;
+  bool zOwned = false;
   float *ziRows = nullptr, *ziCols = nullptr, *sTok = nullptr, *xd = nullptr;
   struct FreeAll {
     float **a, **b, **c, **d, **e, **f, **g, **h, **i;
+    bool* eOwned;
     ~FreeAll() {
       bool any = false;
-      for (float** p : {a, b, c, d, e, f, g, h, i}) any |= (*p != nullptr);
+      for (float** p : {a, b, c, d, f, g, h, i}) any |= (*p != nullptr);
+      any |= (*eOwned && *e != nullptr);
       if (any) cudaStreamSynchronize(STREAM);
-      for (float** p : {a, b, c, d, e, f, g, h, i}) {
+      for (float** p : {a, b, c, d, f, g, h, i}) {
         if (*p) { cudaFree(*p); *p = nullptr; }
       }
+      if (*eOwned && *e) { cudaFree(*e); *e = nullptr; *eOwned = false; }
     }
-  } freeAll{&hidden, &lmZ, &sInputs, &zi, &z, &ziRows, &ziCols, &sTok, &xd};
+  } freeAll{&hidden, &lmZ, &sInputs, &zi, &z, &ziRows, &ziCols, &sTok, &xd, &zOwned};
   hidden = check ? dalloc((size_t)T * states * e.model) : nullptr;
   // on a card short of room z_init is streamed (ZINIT_STREAM): the language model's pair is never made whole
   const bool parcae = parcaeRecycle();           // (the released models keep the language model's pair: their loop reads it)
@@ -397,6 +401,7 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
   // (1,000 residues 51.4 -> 33.0 s). 5CAJ 0.015 A from the f32 pair's fold, 2.055 against 2.053 A from its crystal.
   if (split) EF2_Z16 = true;            // (the sharded trunk's pair is bf16, and rank 0's whole one after it)
   z = split ? nullptr : EF2_Z16 ? reinterpret_cast<float*>(dallocT<__nv_bfloat16>((size_t)T * T * C)) : dalloc((size_t)T * T * C);
+  zOwned = !split;
   bool tight = (size_t)T * T * C * 4 > ((size_t)128 << 20);
   if (tight) releaseScratch();
   t0 = std::chrono::steady_clock::now();
@@ -413,6 +418,7 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
     mem("before the sharded trunk"); mg::segmentReport("before the sharded trunk");
     EF2_MG_SINPUTS = sInputs; EF2_MG_SI = Si;      // (the full model's alignment encoder: mgtrunk.cuh)
     z = shardedTrunkEf2(T, C, passes, seed, opts);         // (this rank's rows, bf16, indexed by the global pair: EF2_ZS)
+    zOwned = false;
     if (world > 1) say("trunk across %d GPUs\n", world);
   } else foldingTrunk(T, C, zi, z, passes, check, lmZ, seed, lmHost, check,
                       opts.lmDropout);   // (an oracle check: zero start, no dropout)
@@ -544,12 +550,12 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
   // (a bf16 trunk pair waits in host memory through the sampler, which never reads it: the confidence head takes it
   // back, widened)
   bool shareKept = false; __nv_bfloat16* z16Kept = nullptr;
-  if (EF2_ZS) { shareKept = parkShareEf2(T, C); z = nullptr; }      // (each rank its share, in its own host memory, or kept)
+  if (EF2_ZS) { shareKept = parkShareEf2(T, C); z = nullptr; zOwned = false; }      // (each rank its share, in its own host memory, or kept)
   else if (EF2_Z16) {
     // (kept on the device where there is the room for it and five pairs more beside it - the head's residual and its
     // triangle's operands, gate and product - else parked: pinning 4.5 GB was 3.1 s of a 2,964-token fold on 40 GB)
     if (roomFor(5 * (size_t)T * T * C * 2)) z16Kept = reinterpret_cast<__nv_bfloat16*>(z);
-    else parkToHost(z, (size_t)T * T * C * 2);
+    else { parkToHost(z, (size_t)T * T * C * 2); zOwned = false; }
   }
   mem("denoiser built");
   if (check && M.has("o/step0/x_noisy")) {
@@ -700,7 +706,8 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
   say("-> %s\n", out.c_str());
   // everything given back, so a warm-up leaves the real fold the card it had
   CK(cudaStreamSynchronize(STREAM));
-  for (float** p : {&z, &sInputs, &xd, &hidden}) if (*p) { CK(cudaFree(*p)); *p = nullptr; }
+  if (zOwned && z) { CK(cudaFree(z)); z = nullptr; zOwned = false; }
+  for (float** p : {&sInputs, &xd, &hidden}) if (*p) { CK(cudaFree(*p)); *p = nullptr; }
   if (tight) releaseScratch();
   return 0;
 }
@@ -712,7 +719,7 @@ static bool DETACH = false;
 static int inputsWindowFlag(const char* f) {
   if (strncmp(f, "--inputs-window=", 16)) return 0;
   int w = 0;
-  if (!strictIntFlag("--inputs-window", f + 16, w, 0)) return -1;
+  if (!strictIntFlag("--inputs-window", f + 16, w, 0, 100000)) return -1;
   INPUTS_HALF_WINDOW = w > 0 ? w / 2 : 1 << 30;
   return 1;
 }
@@ -745,11 +752,11 @@ static int foldMain(int argc, char** argv) {
     else if (!strcmp(argv[i], "--detach-output")) DETACH = true;
     else if (!strncmp(argv[i], "--frames=", 9)) FRAMES_DIR = argv[i] + 9;   // stream the trunk's contacts and the sampler's frames
     else if (!strncmp(argv[i], "--seed=", 7)) { if (!lf::seedFlag(argv[i] + 7, seed)) return 1; seedGiven = true; }
-    else if (!strncmp(argv[i], "--steps=", 8)) { if (!strictIntFlag("--steps", argv[i] + 8, sampler.steps, 1)) return 1; stepsGiven = true; }
+    else if (!strncmp(argv[i], "--steps=", 8)) { if (!strictIntFlag("--steps", argv[i] + 8, sampler.steps, 1, 100000)) return 1; stepsGiven = true; }
     else if (!strncmp(argv[i], "--samples=", 10)) { if (!samplesFlag(argv[i] + 10, samples)) return 1; }
     else if (!strcmp(argv[i], "--defaults")) defaults = true;         // biohub's fold(): 21 passes (RUN_DEFAULT_PASSES)
     else if (!strncmp(argv[i], "--passes=", 9)) {                     // the trunk's passes (the bundle's when absent)
-      if (!strictIntFlag("--passes", argv[i] + 9, passes, 1)) return 1;
+      if (!strictIntFlag("--passes", argv[i] + 9, passes, 1, 1000)) return 1;
     }
     else if (int r = options.flag(argv[i])) { if (r < 0) return 1; }
     else if (int r = samplerFlag(argv[i], sampler)) { if (r < 0) return 1; }                         // --schedule=, --update=, --no-churn (sampler.cuh)
@@ -877,12 +884,12 @@ static int foldMain(int argc, char** argv) {
       for (auto& f : flags) {
         if (!f.compare(0, 6, "--out=")) j.out = f.substr(6);
         else if (!f.compare(0, 7, "--seed=")) { if (!lf::seedFlag(f.c_str() + 7, j.seed)) return 1; j.seedGiven = true; }
-        else if (!f.compare(0, 8, "--steps=")) { if (!strictIntFlag("--steps", f.c_str() + 8, j.sampler.steps, 1)) return 1; j.stepsGiven = true; }
+        else if (!f.compare(0, 8, "--steps=")) { if (!strictIntFlag("--steps", f.c_str() + 8, j.sampler.steps, 1, 100000)) return 1; j.stepsGiven = true; }
         else if (!f.compare(0, 10, "--samples=")) { if (!samplesFlag(f.c_str() + 10, j.samples)) return 1; }
         else if (f == "--defaults") jobDefaults = true;
         else if (!f.compare(0, 9, "--passes=")) {
           jobPasses = true;
-          if (!strictIntFlag("--passes", f.c_str() + 9, j.passes, 1)) return 1;
+          if (!strictIntFlag("--passes", f.c_str() + 9, j.passes, 1, 1000)) return 1;
         }
         else if (int r = j.options.flag(f)) { if (r < 0) return 1; }
         else if (int r = samplerFlag(f.c_str(), j.sampler)) { if (r < 0) return 1; }

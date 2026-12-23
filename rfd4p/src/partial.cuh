@@ -34,9 +34,21 @@ namespace rfd4p {
 // without the model and the port replays it rather than running Box-Muller through a `log` it has
 // no bit-exact copy of.
 
+inline void requireNoise(size_t at, size_t need, size_t noiseLen, const char* what) {
+  if (need > noiseLen || at > noiseLen - need) {
+    lfFailJob(std::string("rfd4p: noise buffer too small for ") + what + " (need " +
+              std::to_string(need) + " at offset " + std::to_string(at) + ", have " +
+              std::to_string(noiseLen) + ")");
+  }
+}
+
 /** `zero_com_bb_noise`: n * 3 normals, zero-centred over the emitting tokens. */
-inline std::vector<float> zeroComBbNoise(const float* noise, int n, const float* emitBb) {
-  std::vector<float> bb(noise, noise + (size_t)n * 3);
+inline std::vector<float> zeroComBbNoise(const float* noise, size_t noiseLen, size_t& at, int n,
+                                         const float* emitBb) {
+  const size_t need = (size_t)n * 3;
+  requireNoise(at, need, noiseLen, "backbone noise");
+  std::vector<float> bb(noise + at, noise + at + need);
+  at += need;
   double mean[3] = {0, 0, 0};
   int live = 0;
   for (int i = 0; i < n; ++i) {
@@ -69,8 +81,9 @@ inline std::vector<int> offsetGroups(int n, const float* emitBb, const int* coor
 /** `interpolate`'s per-molecule offset: three normals a group, scaled, on the offsettable tokens. */
 inline void applyPerGroupOffset(std::vector<float>& x, int n, const float* emitBb,
                                 const int* coordCond, const int* moleculeIid,
-                                const std::vector<int>& groups, const float* noise, size_t& at,
-                                float scale) {
+                                const std::vector<int>& groups, const float* noise, size_t noiseLen,
+                                size_t& at, float scale) {
+  requireNoise(at, groups.size() * 3, noiseLen, "per-group offset");
   for (int g : groups) {
     const float off[3] = {noise[at], noise[at + 1], noise[at + 2]};
     at += 3;
@@ -93,10 +106,9 @@ inline std::vector<float> noisedTargetBackbone(const std::vector<float>& target,
                                                const float* emitBb, const int* coordCond,
                                                const int* moleculeIid,
                                                const std::vector<int>& groups, const float* noise,
-                                               size_t& at, float scale) {
-  std::vector<float> x0 = zeroComBbNoise(noise + at, n, emitBb);
-  at += (size_t)n * 3;
-  applyPerGroupOffset(x0, n, emitBb, coordCond, moleculeIid, groups, noise, at, scale);
+                                               size_t noiseLen, size_t& at, float scale) {
+  std::vector<float> x0 = zeroComBbNoise(noise, noiseLen, at, n, emitBb);
+  applyPerGroupOffset(x0, n, emitBb, coordCond, moleculeIid, groups, noise, noiseLen, at, scale);
   std::vector<float> xt((size_t)n * 3, 0.f);
   const float tf = (float)t, oneMinus = (float)(1.0 - tf);
   for (int i = 0; i < n; ++i) {
@@ -119,21 +131,22 @@ struct Corrupted {
 inline Corrupted corruptBatch(const std::vector<float>& x1Bb, const std::vector<float>& x1Ll,
                               const PartialT& t, int n, int latent, const float* emitBb,
                               const float* emitLl, const int* coordCond, const int* moleculeIid,
-                              const std::vector<int>& groups, const float* noise, size_t& at,
-                              float scale) {
+                              const std::vector<int>& groups, const float* noise, size_t noiseLen,
+                              size_t& at, float scale) {
   std::vector<float> cleanBb = x1Bb, cleanLl = x1Ll;
   for (int i = 0; i < n; ++i) {
     if (!emitBb[i]) cleanBb[i * 3] = cleanBb[i * 3 + 1] = cleanBb[i * 3 + 2] = 0.f;
     if (!emitLl[i]) for (int k = 0; k < latent; ++k) cleanLl[(size_t)i * latent + k] = 0.f;
   }
-  std::vector<float> x0Bb = zeroComBbNoise(noise + at, n, emitBb);
-  at += (size_t)n * 3;
-  std::vector<float> x0Ll(noise + at, noise + at + (size_t)n * latent);
-  at += (size_t)n * latent;
+  std::vector<float> x0Bb = zeroComBbNoise(noise, noiseLen, at, n, emitBb);
+  const size_t llNeed = (size_t)n * latent;
+  requireNoise(at, llNeed, noiseLen, "corruptBatch latent noise");
+  std::vector<float> x0Ll(noise + at, noise + at + llNeed);
+  at += llNeed;
   for (int i = 0; i < n; ++i) {
     if (!emitLl[i]) for (int k = 0; k < latent; ++k) x0Ll[(size_t)i * latent + k] = 0.f;
   }
-  applyPerGroupOffset(x0Bb, n, emitBb, coordCond, moleculeIid, groups, noise, at, scale);
+  applyPerGroupOffset(x0Bb, n, emitBb, coordCond, moleculeIid, groups, noise, noiseLen, at, scale);
 
   Corrupted out;
   out.bb.assign((size_t)n * 3, 0.f);

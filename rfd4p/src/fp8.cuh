@@ -23,7 +23,14 @@ using F8 = __nv_fp8_e4m3;
 // Every pair live (the token mask all ones) - set once a design, read by the transition's in-place residual.
 inline bool PAIRS_ALL_LIVE = false;
 
-inline bool transitionFp8() { return fp8Tensor(); }     // (--no-fp8: off with every other FP8 form)
+inline bool transitionFp8() {
+  if (fp8Tensor()) return true;
+  static const bool forced = [] {
+    const char* e = getenv("LF_FORCE_RFD4P_FP8");
+    return e && e[0] && strcmp(e, "0") != 0 && ccOf() >= 89;
+  }();
+  return forced && !proc().noFp8 && !proc().f32;
+}     // (--no-fp8: off with every other FP8 form; LF_FORCE_RFD4P_FP8=1 enables testing on Hopper)
 
 // D (m x n, column-major, ld m) = epi(alpha * A^T B + beta * C + bias); A k x m and B k x n e4m3 (ld k); C typed `ct`
 // (ld m), a separate buffer from D unless their types agree. A plan a shape, cached.
@@ -117,11 +124,15 @@ inline W8 weight8(const std::string& name) {
   std::vector<float> h(n);
   CK(cudaMemcpy(h.data(), W(name), n * sizeof(float), cudaMemcpyDeviceToHost));
   float amax = 0.f;
-  for (float v : h) if (std::isfinite(v)) amax = std::max(amax, std::fabs(v));
+  for (size_t i = 0; i < n; ++i) {
+    if (!std::isfinite(h[i]))
+      lfFailJob("rfd4p: non-finite weight in " + name + " at index " + std::to_string(i));
+    amax = std::max(amax, std::fabs(h[i]));
+  }
   const float s = amax > 0.f ? 448.f / amax : 1.f;
   std::vector<F8> q(n);
   for (size_t i = 0; i < n; ++i) {
-    const float scaled = std::isfinite(h[i]) ? std::max(-448.f, std::min(448.f, h[i] * s)) : 0.f;
+    const float scaled = std::max(-448.f, std::min(448.f, h[i] * s));
     q[i] = F8(scaled);
   }
   F8* d;
@@ -147,7 +158,11 @@ inline const T* biasAs(const std::string& name) {
   std::vector<float> h(n);
   CK(cudaMemcpy(h.data(), W(name), n * sizeof(float), cudaMemcpyDeviceToHost));
   std::vector<T> q(n);
-  for (size_t i = 0; i < n; ++i) q[i] = (T)h[i];
+  for (size_t i = 0; i < n; ++i) {
+    if (!std::isfinite(h[i]))
+      lfFailJob("rfd4p: non-finite bias in " + name + " at index " + std::to_string(i));
+    q[i] = (T)h[i];
+  }
   T* d;
   CK(cudaMalloc(&d, n * sizeof(T)));
   CK(cudaMemcpy(d, q.data(), n * sizeof(T), cudaMemcpyHostToDevice));

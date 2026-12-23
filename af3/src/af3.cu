@@ -185,8 +185,8 @@ static int foldMain(int argc, char** argv) {
     else if (!strcmp(argv[i], "--fold")) {}    // (accepted: every fold folds - the worker, the gates and the standalone pass it)
     else if (!strcmp(argv[i], "--profile")) profile = true;
     else if (!strcmp(argv[i], "--chai-second-order")) CHAI_SECOND_ORDER = true;     // chai-lab's two calls a step
-    else if (!strncmp(argv[i], "--steps=", 8)) { if (!strictIntFlag("--steps", argv[i] + 8, steps, 1)) return 1; }
-    else if (!strncmp(argv[i], "--recycles=", 11)) { if (!strictIntFlag("--recycles", argv[i] + 11, recycles, 0)) return 1; }
+    else if (!strncmp(argv[i], "--steps=", 8)) { if (!strictIntFlag("--steps", argv[i] + 8, steps, 1, 100000)) return 1; }
+    else if (!strncmp(argv[i], "--recycles=", 11)) { if (!strictIntFlag("--recycles", argv[i] + 11, recycles, 0, 1000)) return 1; }
     else if (!strncmp(argv[i], "--memory=", 9)) { if (!strictDoubleFlag("--memory", argv[i] + 9, memoryGB, 0.0, true)) return 1; }   // GB this process may hold (common.cuh, memBudget)
     else if (!strncmp(argv[i], "--recycle-tolerance=", 20)) { if (!strictDoubleFlag("--recycle-tolerance", argv[i] + 20, recycleTolerance, 0.0, false)) return 1; }   // angstroms; 0 off
     else if (!strncmp(argv[i], "--samples=", 10)) { if (!samplesFlag(argv[i] + 10, samples)) return 1; }
@@ -1399,6 +1399,10 @@ static int foldMain(int argc, char** argv) {
   // at 5 recycles, 200 steps and 3 samples - then the head on that pass's best-ipTM sample, <out>_affinity.json. A cold
   // fold and a served job both come here, and every setting the pass changes is put back for the server's next job
   auto foldWithAffinity = [&]() -> int {
+    struct FirstXGuard {
+      std::vector<float>& fx;
+      ~FirstXGuard() { fx.clear(); }
+    } firstXGuard{affinityFirstX};
     const int seg = (int)M.segs.size();
     if (int code = runInput(0)) return code;
     if (affinityFirstX.empty()) { fprintf(stderr, "--affinity: the fold kept no structure\n"); return 1; }
@@ -1415,32 +1419,57 @@ static int foldMain(int argc, char** argv) {
     freeTrunk(t);
     CHIRALITY = Chirality{};
     forgetEntries(M.unload(seg));
-    const int recycles0 = recycles, steps0 = steps, samples0 = samples;
-    const auto seeds0 = seedsArg;
-    const std::string frames0 = framesDir;
-    const bool embeddings0 = saveEmbeddings, distogram0 = saveDistogram;
-    const bool fast0 = fast, diff0 = DIFF_HALF, atom0 = ATOM_HALF, conf0 = CONF_HALF, tf320 = F32_TF32;
-    inputs = {first, again}; outs = {firstOut, "/dev/null"};
-    recycles = 5; steps = 200; samples = 3; seedsArg.clear(); affinityPass = true;
-    framesDir.clear(); saveEmbeddings = saveDistogram = false;     // (the pass streams and saves nothing)
-    // ...in float32, whatever the fold's precision: the head reads the trunk's pair, and the fast trunk's (bf16 pair,
-    // f16 products) moved it ~5% from genuine Boltz-2's where the float32 trunk's is ~1% - streptavidin-biotin over six
-    // conformer draws, log10 IC50 -0.50..-0.63 float32 against -0.27..+0.70 fast; genuine -0.51..-0.59 over six draws,
-    // and its own bf16 and float32 agree (the pass is 256 tokens at most: a few seconds)
-    fast = DIFF_HALF = ATOM_HALF = CONF_HALF = F32_TF32 = false;
-    printf("affinity: Boltz-2's second pass, %d recycles, %d steps, %d samples\n", recycles, steps, samples);
-    const int seg2 = (int)M.segs.size();
-    const int code = runInput(1);
-    CK(cudaDeviceSynchronize());
-    freeTrunk(t);
-    CHIRALITY = Chirality{};
-    forgetEntries(M.unload(seg2));
-    recycles = recycles0; steps = steps0; samples = samples0; seedsArg = seeds0; framesDir = frames0;
-    saveEmbeddings = embeddings0; saveDistogram = distogram0;
-    fast = fast0; DIFF_HALF = diff0; ATOM_HALF = atom0; CONF_HALF = conf0; F32_TF32 = tf320;
-    inputs = {first}; outs = {firstOut}; out = firstOut;
-    const bool done = affinityDone;
-    affinityPass = affinityDone = false; affinityX.clear(); affinityIptm = 0;
+    int code = 1;
+    bool done = false;
+    {
+      const int seg2 = (int)M.segs.size();
+      const int recycles0 = recycles, steps0 = steps, samples0 = samples;
+      const auto seeds0 = seedsArg;
+      const std::string frames0 = framesDir;
+      const bool embeddings0 = saveEmbeddings, distogram0 = saveDistogram;
+      const bool fast0 = fast, diff0 = DIFF_HALF, atom0 = ATOM_HALF, conf0 = CONF_HALF, tf320 = F32_TF32;
+      struct AffinityGuard {
+        int seg2;
+        int &recycles, &steps, &samples;
+        std::vector<uint64_t> &seedsArg;
+        std::string &framesDir, &out;
+        std::vector<std::string> &inputs, &outs;
+        bool &saveEmbeddings, &saveDistogram, &fast;
+        bool &affinityPass, &affinityDone;
+        std::vector<float> &affinityX;
+        double &affinityIptm;
+        Trunk &t;
+        int recycles0, steps0, samples0;
+        std::vector<uint64_t> seeds0;
+        std::string frames0, first, firstOut;
+        bool embeddings0, distogram0, fast0, diff0, atom0, conf0, tf320;
+        ~AffinityGuard() {
+          cudaDeviceSynchronize();
+          freeTrunk(t);
+          CHIRALITY = Chirality{};
+          if (seg2 >= 0 && (size_t)seg2 < M.segs.size()) forgetEntries(M.unload(seg2));
+          recycles = recycles0; steps = steps0; samples = samples0; seedsArg = seeds0; framesDir = frames0;
+          saveEmbeddings = embeddings0; saveDistogram = distogram0;
+          fast = fast0; DIFF_HALF = diff0; ATOM_HALF = atom0; CONF_HALF = conf0; F32_TF32 = tf320;
+          inputs = {first}; outs = {firstOut}; out = firstOut;
+          affinityPass = affinityDone = false; affinityX.clear(); affinityIptm = 0;
+        }
+      } affinityGuard{seg2, recycles, steps, samples, seedsArg, framesDir, out, inputs, outs,
+                      saveEmbeddings, saveDistogram, fast, affinityPass, affinityDone, affinityX,
+                      affinityIptm, t, recycles0, steps0, samples0, seeds0, frames0, first, firstOut,
+                      embeddings0, distogram0, fast0, diff0, atom0, conf0, tf320};
+      inputs = {first, again}; outs = {firstOut, "/dev/null"};
+      recycles = 5; steps = 200; samples = 3; seedsArg.clear(); affinityPass = true;
+      framesDir.clear(); saveEmbeddings = saveDistogram = false;     // (the pass streams and saves nothing)
+      // ...in float32, whatever the fold's precision: the head reads the trunk's pair, and the fast trunk's (bf16 pair,
+      // f16 products) moved it ~5% from genuine Boltz-2's where the float32 trunk's is ~1% - streptavidin-biotin over six
+      // conformer draws, log10 IC50 -0.50..-0.63 float32 against -0.27..+0.70 fast; genuine -0.51..-0.59 over six draws,
+      // and its own bf16 and float32 agree (the pass is 256 tokens at most: a few seconds)
+      fast = DIFF_HALF = ATOM_HALF = CONF_HALF = F32_TF32 = false;
+      printf("affinity: Boltz-2's second pass, %d recycles, %d steps, %d samples\n", recycles, steps, samples);
+      code = runInput(1);
+      done = affinityDone;
+    }
     if (code) return code;
     if (!done) { fprintf(stderr, "--affinity: the pass gave no affinity\n"); return 1; }
     const std::string ext = cifPath(firstOut) ? ".cif" : ".pdb";
@@ -1484,11 +1513,11 @@ static int foldMain(int argc, char** argv) {
       for (auto& f : flags) {
         if (!f.compare(0, 6, "--out=")) out = f.substr(6);
         else if (!f.compare(0, 10, "--samples=")) { if (!samplesFlag(f.c_str() + 10, samples)) return 1; setS = true; }
-        else if (!f.compare(0, 8, "--steps=")) { if (!strictIntFlag("--steps", f.c_str() + 8, steps, 1)) return 1; setSteps = true; }
+        else if (!f.compare(0, 8, "--steps=")) { if (!strictIntFlag("--steps", f.c_str() + 8, steps, 1, 100000)) return 1; setSteps = true; }
         else if (int r = diffusionFlag(f.c_str(), diffusion)) { if (r < 0) return 1; }
         else if (!f.compare(0, 12, "--sigma-max=")) { if (!strictDoubleFlag("--sigma-max", f.c_str() + 12, SAMPLER_SIGMA_MAX, 0.0, true)) return 1; }
         else if (!f.compare(0, 9, "--frames=")) framesDir = f.substr(9);
-        else if (!f.compare(0, 11, "--recycles=")) { if (!strictIntFlag("--recycles", f.c_str() + 11, recycles, 0)) return 1; setR = true; }
+        else if (!f.compare(0, 11, "--recycles=")) { if (!strictIntFlag("--recycles", f.c_str() + 11, recycles, 0, 1000)) return 1; setR = true; }
         else if (!f.compare(0, 7, "--seed=")) { if (!seedFlag(f.c_str() + 7, seed)) return 1; jobSeed = true; }
         else if (!f.compare(0, 8, "--seeds=")) { if (!uniqueSeedsFlag(f.c_str() + 8, seedsArg)) return 1; jobSeeds = true; }
         else if (f == "--af3-defaults") jobDefaults = true;

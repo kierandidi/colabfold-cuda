@@ -368,7 +368,7 @@ inline int diffusionFlag(const char* f, DiffusionOptions& o) {
     std::string lhs = colon ? std::string(arg, (size_t)(colon - arg)) : std::string();
     const char* rhs = colon ? colon + 1 : "";
     if (!colon || !strictDoubleFlag("--schedule-split", lhs.c_str(), o.splitAt, 0.0, true) ||
-        !strictIntFlag("--schedule-split", rhs, o.splitAbove, 1)) {
+        !strictIntFlag("--schedule-split", rhs, o.splitAbove, 1, 100000)) {
       fprintf(stderr, "--schedule-split=<A>:<steps above>, not %s\n", arg); return -1;
     }
     o.geometric = true; o.given = true; return 1;
@@ -416,7 +416,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
   // then a 0 (boltz), 2 AF3's with the last 0 (protenix, OpenDDE), 3 AF3's then a 0 (IntelliFold, one more step)
   const int tail = M.has(S + "scheduleTail") ? (int)M.meta(S + "scheduleTail") : 0;
   const bool realign = M.flag("trunk.dialect.realignSampler");
-  std::vector<double> levels(steps + 1);
+  std::vector<double> levels((size_t)steps + 1);
   if (SAMPLER_SIGMA_MAX > 0) sigmaMax = SAMPLER_SIGMA_MAX;
   if (M.flag("trunk.dialect.chaiSampler")) {
     if (opt.multistep || opt.splitAt > 0)
@@ -434,7 +434,9 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
     levels[k] = opt.geometric ? 16 * std::exp(std::log(sigmaMax) + (double)k / steps * (std::log(sigmaMin) - std::log(sigmaMax)))
                               : noiseSchedule((double)k / steps, 16, sigmaMin, sigmaMax, rho);
   if (opt.splitAt > 0) {      // two geometric segments, in A: 16 sigmaMax -> splitAt in splitAbove steps, then -> 16 sigmaMin
-    if (opt.splitAbove >= steps) { fprintf(stderr, "--schedule-split: %d steps above, of %d\n", opt.splitAbove, steps); lfExit(1); }
+    if (opt.splitAbove >= steps) {
+      lfFailJob("--schedule-split: " + std::to_string(opt.splitAbove) + " steps above, of " + std::to_string(steps));
+    }
     const double top = std::log(16 * sigmaMax), mid = std::log(opt.splitAt), bottom = std::log(16 * sigmaMin);
     for (int k = 0; k <= steps; ++k)
       levels[k] = std::exp(k <= opt.splitAbove ? top + (double)k / opt.splitAbove * (mid - top)
@@ -442,8 +444,8 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
   }
   if (tail != 0) {
     if (opt.splitAt > 0) {
-      fprintf(stderr, "this model's schedule ends its own way (scheduleTail %d): --schedule-split counts AlphaFold 3's "
-                      "endpoints\n", tail); lfExit(1);
+      lfFailJob("this model's schedule ends its own way (scheduleTail " + std::to_string(tail) +
+                "): --schedule-split counts AlphaFold 3's endpoints");
     }
     // (its points on whichever schedule the fold runs - Karras, or the geometric default - then its own ending)
     const int points = tail == 1 ? steps : steps + 1;

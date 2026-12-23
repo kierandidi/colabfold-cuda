@@ -981,6 +981,35 @@ __global__ void flashGridF32(const float* __restrict__ qkvg, const float* __rest
   }
 }
 
+__global__ void flashGridF32Generic(const float* __restrict__ qkvg, const float* __restrict__ bias, int biasStride,
+                                    const float* __restrict__ mask, float* __restrict__ out, int n, int heads, int D,
+                                    size_t r0, bool tr, float scale) {
+  size_t b = blockIdx.y; int h = (int)(b % heads); size_t rl = b / heads, r = r0 + rl;
+  const int Wd = heads * D, W4 = 4 * Wd;
+  const float* base = qkvg + rl * (size_t)n * W4 + h * D;
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  const float* qi = base + (size_t)i * W4;
+  const float* brow = bias + ((size_t)h * n + i) * biasStride;
+  float* op = out + (rl * n + i) * Wd + h * D;
+  for (int e = 0; e < D; ++e) op[e] = 0.f;
+  float m = -INFINITY, l = 0.f;
+  for (int j = 0; j < n; ++j) {
+    const float* kj = base + (size_t)j * W4 + Wd;
+    const float* vj = kj + Wd;
+    float dot = 0.f;
+    for (int e = 0; e < D; ++e) dot += qi[e] * kj[e];
+    float mj = (!mask || mask[tr ? ((size_t)j * n + r) : (r * n + j)] > 0 ? 0.f : -1e9f);
+    float v = dot * scale + brow[j] + mj;
+    float mNew = fmaxf(m, v), c = expf(m - mNew), p = expf(v - mNew);
+    l = l * c + p;
+    for (int e = 0; e < D; ++e) op[e] = op[e] * c + p * vj[e];
+    m = mNew;
+  }
+  const float* gp = qi + 3 * Wd;
+  for (int e = 0; e < D; ++e) op[e] = op[e] / l * (1.f / (1.f + expf(-gp[e])));
+}
+
 // TWO query tiles a warp (32 rows, BQ = 32 x WARPS), f16 scores, unmasked, dense rows, cp.async double-buffered:
 // every K and V fragment a warp loads from shared memory feeds both tiles' MMAs. With heads 32 wide the one-tile
 // kernel reads ~10 bytes of shared memory a score (K and V 8, the bias 2) against 64 multiply-adds - bound by
@@ -2057,6 +2086,9 @@ inline bool flashGrid2RDirect(const half* qkvg, const half* bias, int stride, co
   }
   return false;
 }
+inline bool flashGridHalfSupported(int D, const float* mask) {
+  return D == 16 || D == 32 || D == 48 || D == 64 || (D == 8 && flashNarrow(mask));
+}
 template <class T>
 void flashGrid(const T* qkvg, const T* bias, int stride, const float* mask, T* out, int n, int heads,
                int D, size_t r0, size_t rows, bool tr, float scale, const float* qBias = nullptr) {
@@ -2075,13 +2107,16 @@ void flashGrid(const T* qkvg, const T* bias, int stride, const float* mask, T* o
       flashGrid2RRun<8, 2, 64, 2, 2, false, false, half, true>(qkvg, bias, stride, out, n, heads, rows, scale, qBias);
     }
     else if (D == 64) flashGridHalfLaunch<64>(qkvg, bias, stride, mask, out, n, heads, r0, rows, tr, scale, qBias);
-    else { fprintf(stderr, "flashGrid: no f16 kernel for head width %d\n", D); lfExit(1); }
+    else lfFailJob("flashGrid: no f16 kernel for head width " + std::to_string(D));
   } else {
     dim3 g((n + 63) / 64, (unsigned)(rows * heads));
     if (D == 32) flashGridF32<32><<<g, 64, 0, STREAM>>>(qkvg, bias, stride, mask, out, n, heads, r0, tr, scale);
     else if (D == 16) flashGridF32<16><<<g, 64, 0, STREAM>>>(qkvg, bias, stride, mask, out, n, heads, r0, tr, scale);
     else if (D == 24) flashGridF32<24><<<g, 64, 0, STREAM>>>(qkvg, bias, stride, mask, out, n, heads, r0, tr, scale);
+    else if (D == 48) flashGridF32<48><<<g, 64, 0, STREAM>>>(qkvg, bias, stride, mask, out, n, heads, r0, tr, scale);
     else if (D == 64) flashGridF32<64><<<g, 64, 0, STREAM>>>(qkvg, bias, stride, mask, out, n, heads, r0, tr, scale);
-    else { fprintf(stderr, "flashGrid: no f32 kernel for head width %d\n", D); lfExit(1); }
+    else if (D == 8) flashGridF32<8><<<g, 64, 0, STREAM>>>(qkvg, bias, stride, mask, out, n, heads, r0, tr, scale);
+    else if (D > 0) flashGridF32Generic<<<g, 64, 0, STREAM>>>(qkvg, bias, stride, mask, out, n, heads, D, r0, tr, scale);
+    else lfFailJob("flashGrid: invalid head width " + std::to_string(D));
   }
 }

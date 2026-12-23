@@ -110,7 +110,10 @@ inline bool strictIntFlag(const char* name, const char* v, int& out, int minVal,
   int val = 0;
   auto r = len ? std::from_chars(v, v + len, val) : std::from_chars_result{v, std::errc::invalid_argument};
   if (r.ec != std::errc() || r.ptr != v + len || val < minVal || val > maxVal) {
-    fprintf(stderr, "%s takes an integer >= %d, not %s\n", name, minVal, v ? v : "");
+    if (maxVal < INT_MAX)
+      fprintf(stderr, "%s takes an integer in [%d, %d], not %s\n", name, minVal, maxVal, v ? v : "");
+    else
+      fprintf(stderr, "%s takes an integer >= %d, not %s\n", name, minVal, v ? v : "");
     return false;
   }
   out = val;
@@ -1986,6 +1989,9 @@ template <class T> T* scratchNamed(const std::string& name, size_t n, bool fatal
     }
     have = n * sizeof(T);
     ++MEM_GEN;
+    static const bool poisonScratch =
+        getenv("LF_POISON_SCRATCH") != nullptr && getenv("LF_POISON_SCRATCH")[0] != '\0';
+    if (poisonScratch && have > 0) CK(cudaMemsetAsync(p, 0xFF, have, STREAM));
   }
   return (T*)p;
 }
@@ -2907,9 +2913,16 @@ inline void bestRotation(const std::vector<double>& moving, const std::vector<do
 // intermediate result is a picture, and the fold never waits for one.
 struct AsyncTap {
   struct Slot { char* dev = nullptr; char* host = nullptr; size_t cap = 0; cudaEvent_t ready{}, copied{}; bool busy = false; };
-  struct Job { int slot; std::vector<size_t> offsets; std::function<void(const char*, const std::vector<size_t>&)> done; FILE* log = nullptr; };
+  struct Job {
+    int slot;
+    std::vector<size_t> offsets;
+    std::function<void(const char*, const std::vector<size_t>&)> done;
+    FILE* log = nullptr;
+    std::string donePath;
+  };
   std::vector<Slot> slots; cudaStream_t copy = nullptr;
   std::mutex mu; std::condition_variable cv; std::deque<Job> queue; bool stopping = false; int pending = 0;
+  std::exception_ptr error;
   std::thread writer; int dropped = 0;
   // at least `count` slots of at least `bytes` each (allocating, so: before a fold)
   void reserve(int count, size_t bytes) {
@@ -2931,6 +2944,18 @@ struct AsyncTap {
   }
   bool offer(const std::vector<std::pair<const void*, size_t>>& parts,
              std::function<void(const char*, const std::vector<size_t>&)> done) {
+    {
+      std::exception_ptr err;
+      {
+        std::unique_lock<std::mutex> lock(mu);
+        if (error) {
+          cv.wait(lock, [this] { return pending == 0; });
+          err = error;
+          error = nullptr;
+        }
+      }
+      if (err) std::rethrow_exception(err);
+    }
     size_t total = 0; std::vector<size_t> offsets;
     for (auto& p : parts) { offsets.push_back(total); total += (p.second + 255) / 256 * 256; }
     int k = -1;
@@ -2944,7 +2969,7 @@ struct AsyncTap {
     CK(cudaStreamWaitEvent(copy, sl.ready, 0));
     CK(cudaMemcpyAsync(sl.host, sl.dev, total, cudaMemcpyDeviceToHost, copy));
     CK(cudaEventRecord(sl.copied, copy));
-    { std::lock_guard<std::mutex> lock(mu); queue.push_back({k, offsets, std::move(done), lfio::log}); }   // (the offering thread's log)
+    { std::lock_guard<std::mutex> lock(mu); queue.push_back({k, offsets, std::move(done), lfio::log, lfdone::path}); }   // (the offering thread's log)
     cv.notify_one();
     return true;
   }
@@ -2962,20 +2987,44 @@ struct AsyncTap {
   }
   // every offered job handed over (the end of a fold, before its outputs are declared written)
   void drain() {
-    std::unique_lock<std::mutex> lock(mu);
-    cv.wait(lock, [this] { return pending == 0; });
+    std::exception_ptr err;
+    {
+      std::unique_lock<std::mutex> lock(mu);
+      cv.wait(lock, [this] { return pending == 0; });
+      err = error;
+      error = nullptr;
+    }
+    if (err) std::rethrow_exception(err);
   }
   void loop() {
     for (;;) {
       Job job;
+      bool skip = false;
       { std::unique_lock<std::mutex> lock(mu); cv.wait(lock, [this] { return stopping || !queue.empty(); });
-        if (queue.empty()) return; job = std::move(queue.front()); queue.pop_front(); }
+        if (queue.empty()) return;
+        job = std::move(queue.front()); queue.pop_front();
+        skip = (error != nullptr); }
       Slot& sl = slots[job.slot];
-      CK(cudaEventSynchronize(sl.copied));                // (this thread waits; the fold does not)
-      lfio::log = job.log;                                 // (its lines in the job's log: --multi's threads each have one)
-      job.done(sl.host, job.offsets);
-      lfio::log = nullptr;
-      { std::lock_guard<std::mutex> lock(mu); sl.busy = false; --pending; }
+      std::exception_ptr caught;
+      if (!skip) {
+        cudaError_t se = cudaEventSynchronize(sl.copied);     // (this thread waits; the fold does not)
+        if (se != cudaSuccess) {
+          caught = std::make_exception_ptr(JobFailure(std::string("AsyncTap CUDA error: ") + cudaGetErrorString(se)));
+        } else {
+          lfio::log = job.log;                                // (its lines in the job's log: --multi's threads each have one)
+          lfdone::path = job.donePath;
+          try {
+            job.done(sl.host, job.offsets);
+          } catch (...) {
+            caught = std::current_exception();
+          }
+          lfio::log = nullptr;
+          lfdone::path.clear();
+        }
+      }
+      { std::lock_guard<std::mutex> lock(mu);
+        if (caught && !error) error = caught;
+        sl.busy = false; --pending; }
       cv.notify_all();
     }
   }

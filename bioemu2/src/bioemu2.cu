@@ -535,7 +535,7 @@ static int foldInput(const Opts& given) {
 static int flagInto(const std::string& f, Opts& o) {
   if (!f.compare(0, 6, "--out=")) o.out = f.substr(6);
   else if (!f.compare(0, 7, "--seed=")) { if (!lf::seedFlag(f.c_str() + 7, o.seed)) return -1; o.seedGiven = true; }
-  else if (!f.compare(0, 8, "--steps=")) { if (!strictIntFlag("--steps", f.c_str() + 8, o.steps, 2)) return -1; }
+  else if (!f.compare(0, 8, "--steps=")) { if (!strictIntFlag("--steps", f.c_str() + 8, o.steps, 2, 100000)) return -1; }
   else if (!f.compare(0, 10, "--samples=")) {
     if (f == "--samples=0") o.samples = 0;
     else if (!lf::samplesFlag(f.c_str() + 10, o.samples)) return -1;
@@ -543,7 +543,7 @@ static int flagInto(const std::string& f, Opts& o) {
   }
   else if (f == "--defaults") o.defaults = true;    // the vendor's `bioemu2` CLI where unset (optsValid)
   else if (!f.compare(0, 13, "--step-scale=")) { if (!strictDoubleFlag("--step-scale", f.c_str() + 13, o.stepScale, 0.0, true)) return -1; }
-  else if (!f.compare(0, 9, "--passes=")) { if (!strictIntFlag("--passes", f.c_str() + 9, o.passes, 1)) return -1; }
+  else if (!f.compare(0, 9, "--passes=")) { if (!strictIntFlag("--passes", f.c_str() + 9, o.passes, 1, 1000)) return -1; }
   else if (!f.compare(0, 10, "--sampler=")) o.sampler = f.substr(10);
   else if (!f.compare(0, 13, "--potentials=")) o.potentials = f.substr(13);
   // (the worker's protocol asks every port to stream what it has: BioEmu2 has no intermediate result, so nothing is

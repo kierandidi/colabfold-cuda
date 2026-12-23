@@ -494,6 +494,32 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
   CK(cudaMemset(prevRow, 0, (size_t)L * 256 * 4)); CK(cudaMemset(tight ? t.pair : prevPair, 0, pairs * 128 * 4));
   CK(cudaMemset(prevPos, 0, (size_t)L * 37 * 3 * 4));
   float* single = dalloc((size_t)L * 384);
+  cudaGraphExec_t graph = nullptr;
+  // the fold's own buffers (scratch is kept for the next fold, by name): a served process folds many
+  bool released = false;
+  auto release = [&] {
+    if (released) return;
+    released = true;
+    const bool unwinding = std::uncaught_exceptions() > 0;
+    if (unwinding) cudaStreamSynchronize(STREAM);
+    for (float** p : {&t.msa, &t.extra, &t.pair, &t.pairMask, &prevRow, &prevPair, &prevPos, &single}) {
+      if (*p) {
+        const cudaError_t e = lfFree(*p);
+        *p = nullptr;
+        if (!unwinding) CK(e);
+      }
+    }
+    if (graph) {
+      const cudaError_t e = cudaGraphExecDestroy(graph);
+      graph = nullptr;
+      if (!unwinding) CK(e);
+    }
+    SLOT_CAPTURED.clear();      // (no graph holds them now: a later fold short of room may give them back)
+  };
+  struct ReleaseGuard {
+    decltype(release)& fn;
+    ~ReleaseGuard() { fn(); }
+  } releaseGuard{release};
   // --frames: the pass tap (see FRAMES_DIR) - host copies of what a pass's PDB needs, taken once
   std::vector<int> hAatype, hRi, hAsym; int hFirstAsym = 0;
   std::vector<double> passReference; double passCentre[3] = {};
@@ -675,7 +701,6 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
       checkOracle("distogram logits", dg, pairs * 64, "o/full/distogram_logits");
     }
   };
-  cudaGraphExec_t graph = nullptr;
   // every pass after the first replays one graph of the pass's ~1,500-1,700 kernels: a replay closes the gaps between
   // launches, ~2 ms a pass at any length (A100: 68 residues 63.8 -> 57.7 ms over 4 passes, 261 301.5 -> 294.3). The
   // graph is captured right after pass 0 is LAUNCHED, while the GPU runs it - capturing is ~5 ms of host time and
@@ -845,12 +870,6 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
   CK(cudaStreamSynchronize(STREAM));
   double foldMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tf).count();
   if (tapPasses) TAP().shrink((size_t)64 << 20);   // (every pass's line and files out before the fold says it is done)
-  // the fold's own buffers (scratch is kept for the next fold, by name): a served process folds many
-  auto release = [&] {
-    for (float* p : {t.msa, t.extra, t.pair, t.pairMask, prevRow, prevPair, prevPos, single}) CK(lfFree(p));
-    if (graph) CK(cudaGraphExecDestroy(graph));
-    SLOT_CAPTURED.clear();      // (no graph holds them now: a later fold short of room may give them back)
-  };
   if (embeddingsOnly && !warm) { release(); return 0; }
   if (warm) {
     if (!AF2_TIGHT && paeLogits) {
@@ -1023,7 +1042,7 @@ static int foldMain(int argc, char** argv) {
     else if (!strcmp(argv[i], "--save-distogram")) saveDistogram = true;
     else if (!strcmp(argv[i], "--embeddings-only")) saveEmbeddings = embeddingsOnly = true;
     else if (!strncmp(argv[i], "--out=", 6)) out = argv[i] + 6;
-    else if (!strncmp(argv[i], "--recycles=", 11)) { if (!strictIntFlag("--recycles", argv[i] + 11, recycles, 0)) return 1; }
+    else if (!strncmp(argv[i], "--recycles=", 11)) { if (!strictIntFlag("--recycles", argv[i] + 11, recycles, 0, 1000)) return 1; }
     else if (!strcmp(argv[i], "--use-dropout")) dropout.enabled = true;
     else if (!strncmp(argv[i], "--seed=", 7)) { if (!dropout.setSeed(argv[i] + 7)) return 1; }
     else if (!strcmp(argv[i], "--profile")) profile = true;
@@ -1106,7 +1125,7 @@ static int foldMain(int argc, char** argv) {
       std::string jobOut = "fold.pdb"; int jobRecycles = -1; TOLERANCE = tolerance0; RAW_CONFIDENCES = raw0; RELAX = relax0; saveDistogram = distogram0; FRAMES_DIR.clear();
       for (auto& f : flags) {
         if (!f.compare(0, 6, "--out=")) jobOut = f.substr(6);
-        else if (!f.compare(0, 11, "--recycles=")) { if (!strictIntFlag("--recycles", f.c_str() + 11, jobRecycles, 0)) return 1; }
+        else if (!f.compare(0, 11, "--recycles=")) { if (!strictIntFlag("--recycles", f.c_str() + 11, jobRecycles, 0, 1000)) return 1; }
         else if (!f.compare(0, 12, "--tolerance=")) { if (!strictDoubleFlag("--tolerance", f.c_str() + 12, TOLERANCE, 0.0, false)) return 1; }
         else if (!f.compare(0, 9, "--frames=")) FRAMES_DIR = f.substr(9);
         else if (f == "--use-dropout") jobDropout.enabled = true;

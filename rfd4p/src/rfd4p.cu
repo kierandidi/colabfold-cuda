@@ -119,9 +119,13 @@ int run(const Opts& o) {
   if (d.P > 0) {
     d.hasPairUpdate.resize((size_t)d.nlayers, 0);
     d.hasPairToSingle.resize((size_t)d.nlayers, 0);
+    const bool pairUpdateAllLayers = M.meta("meta/pairUpdateAllLayers", 0) != 0;
     for (int i = 0; i < d.nlayers; ++i) {
+      const bool scheduled =
+          d.updatePairRepr &&
+          (pairUpdateAllLayers || (i < d.nlayers - 1 && d.everyN > 0 && i % d.everyN == 0));
       d.hasPairUpdate[i] =
-          (d.updatePairRepr && hasW(rfd4p::wn("nn.pair_update_layers." + std::to_string(i) + ".linear_x.weight")))
+          (scheduled && hasW(rfd4p::wn("nn.pair_update_layers." + std::to_string(i) + ".linear_x.weight")))
               ? 1
               : 0;
       d.hasPairToSingle[i] =
@@ -304,6 +308,34 @@ int run(const Opts& o) {
   }
   CK(cudaStreamSynchronize(STREAM));
 
+  if (!o.dumpSample.empty()) {
+    mkdir(o.dumpSample.c_str(), 0755);
+    auto dumpF32 = [&](const char* name, const std::vector<float>& vals) -> bool {
+      const std::string full = o.dumpSample + "/" + name;
+      FILE* f = fopen(full.c_str(), "wb");
+      const bool ok = f && fwrite(vals.data(), sizeof(float), vals.size(), f) == vals.size();
+      if (f) fclose(f);
+      if (!ok) fprintf(stderr, "cannot write %s\n", full.c_str());
+      return ok;
+    };
+    if (!dumpF32("bbCa.f32", download(t.bbCa, n * 3)) ||
+        !dumpF32("localLatents.f32", download(t.localLatents, n * d.latent)) ||
+        !dumpF32("s.f32", download(t.s, n * d.D))) {
+      return 1;
+    }
+    if (d.P > 0 && t.z) {
+      std::vector<float> zf(pairs * (size_t)d.P);
+      if (o.fast) {
+        std::vector<half> zh(pairs * (size_t)d.P);
+        CK(cudaMemcpy(zh.data(), t.z, zh.size() * sizeof(half), cudaMemcpyDeviceToHost));
+        for (size_t i = 0; i < zh.size(); ++i) zf[i] = __half2float(zh[i]);
+      } else {
+        CK(cudaMemcpy(zf.data(), t.z, zf.size() * sizeof(float), cudaMemcpyDeviceToHost));
+      }
+      if (!dumpF32("z.f32", zf)) return 1;
+    }
+  }
+
   if (!o.oracle.empty()) {
     finishChecks();
     printf("worst stage %s at relRMS %.2e; %d stage%s failed (trunk %.0e, decoder %.0e)\n",
@@ -425,10 +457,7 @@ int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t) {
     float* zLat = scratch<float>("rfd4p.gen.z", (size_t)n * latent);
     // The reparameterisation's own draw comes FIRST in the stream, because `encodeLatentsCpu` is
     // handed the generator's rng before `corrupt_batch` touches it.
-    if (at + (size_t)n * latent > noise.size()) {
-      fprintf(stderr, "rfd4p: noise buffer too small for encoder reparameterisation\n");
-      return 1;
-    }
+    rfd4p::requireNoise(at, (size_t)n * latent, noise.size(), "encoder reparameterisation");
     float* encEps = scratch<float>("rfd4p.gen.enceps", (size_t)n * latent);
     CK(cudaMemcpyAsync(encEps, noise.data() + at, (size_t)n * latent * sizeof(float),
                        cudaMemcpyHostToDevice, STREAM));
@@ -467,7 +496,7 @@ int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t) {
     pt.localLatents = M.meta("meta/partialTLl", 0);
     const rfd4p::Corrupted c =
         rfd4p::corruptBatch(x1Bb, z, pt, n, latent, emitBb.data(), emitLl.data(), coordCond,
-                            moleculeIid, groups, noise.data(), at, scale);
+                            moleculeIid, groups, noise.data(), noise.size(), at, scale);
     bb = c.bb;
     ll = c.ll;
     if (inverseFolding) {
@@ -481,17 +510,18 @@ int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t) {
                                                                         (int)M.meta("meta/fullNsteps", 0),
                                                                         sampler).ts[0],
                                        n, emitBb.data(), coordCond, moleculeIid, groups,
-                                       noise.data(), at, scale);
+                                       noise.data(), noise.size(), at, scale);
     }
   } else {
     // `sample_noise` for both modalities: standard normal on the emitting tokens, the backbone
     // centred and then offset once a molecule - all of it replayed from the exporter's own draws.
-    bb = rfd4p::zeroComBbNoise(noise.data(), n, emitBb.data());
-    at = (size_t)n * 3;
+    bb = rfd4p::zeroComBbNoise(noise.data(), noise.size(), at, n, emitBb.data());
     rfd4p::applyPerGroupOffset(bb, n, emitBb.data(), coordCond, moleculeIid, groups, noise.data(),
-                               at, scale);
-    ll.assign(noise.begin() + at, noise.begin() + at + (size_t)n * latent);
-    at += (size_t)n * latent;
+                               noise.size(), at, scale);
+    const size_t llNeed = (size_t)n * latent;
+    rfd4p::requireNoise(at, llNeed, noise.size(), "initial latent noise");
+    ll.assign(noise.begin() + at, noise.begin() + at + llNeed);
+    at += llNeed;
     for (int i = 0; i < n; ++i) {
       if (!emitLl[i]) for (int k = 0; k < latent; ++k) ll[(size_t)i * latent + k] = 0.f;
     }
@@ -509,11 +539,14 @@ int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t) {
   float* epsBuf = scratch<float>("gen.eps", (size_t)n * std::max(3, latent));
   // The features are the exporter's, with the two state blocks overwritten each step.
   float* seqF = scratch<float>("gen.seq", (size_t)n * d.seqF);
-  float* pairF = scratch<float>("gen.pair", (size_t)n * n * pairDim);
+  const bool hasPair = d.P > 0 && pairDim > 0;
+  float* pairF = hasPair ? scratch<float>("gen.pair", (size_t)n * n * pairDim) : nullptr;
   CK(cudaMemcpyAsync(seqF, Fdev("in/seq"), (size_t)n * d.seqF * sizeof(float),
                      cudaMemcpyDeviceToDevice, STREAM));
-  CK(cudaMemcpyAsync(pairF, Fdev("g/pairNoDist"), (size_t)n * n * pairDim * sizeof(float),
-                     cudaMemcpyDeviceToDevice, STREAM));
+  if (hasPair) {
+    CK(cudaMemcpyAsync(pairF, Fdev("g/pairNoDist"), (size_t)n * n * pairDim * sizeof(float),
+                       cudaMemcpyDeviceToDevice, STREAM));
+  }
 
   // 🔴 A SECOND DESIGN IS THE WARM ONE, which is how PyTorch's own warm number is taken (its first
   // pays for torch.compile). Ours pays for cuBLAS's heuristic picks, the lazy f16 weight mirrors
@@ -561,18 +594,34 @@ int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t) {
     const int nTokenTypes = d.nTokenTypes;
     const size_t allowedLen = M.len("g/allowedTypes");
     const size_t expectedAllowed = (size_t)nTokenTypes * (size_t)nTypes;
-    if (!t.logits || allowedLen < expectedAllowed) {
+    if (!t.logits || nTypes <= 0 || nTokenTypes <= 0 || allowedLen < expectedAllowed) {
       fprintf(stderr, "rfd4p: missing sequence logits or allowedTypes table (%zu < %zu)\n",
               allowedLen, expectedAllowed);
+      return 1;
+    }
+    if (M.len("in/tokenType") < (size_t)n || M.len("g/condSeq") < (size_t)n ||
+        M.len("g/coordGroup") < (size_t)n * 37 || M.len("g/atom37Legal") < (size_t)nTypes * 37) {
+      fprintf(stderr, "rfd4p: incomplete generation metadata tensors for n=%d nTypes=%d\n", n, nTypes);
       return 1;
     }
     const std::vector<float> logits = download(t.logits, (size_t)n * nTypes);
     const std::vector<int> allowed(M.i("g/allowedTypes"), M.i("g/allowedTypes") + expectedAllowed);
     const int* tokenType = M.i("in/tokenType");
+    for (int i = 0; i < n; ++i) {
+      if (tokenType[i] < 0 || tokenType[i] >= nTokenTypes) {
+        fprintf(stderr, "rfd4p: tokenType[%d]=%d out of range [0, %d)\n", i, tokenType[i], nTokenTypes);
+        return 1;
+      }
+      if (tokenType[i] > 6) {
+        fprintf(stderr, "rfd4p: tokenType[%d]=%d exceeds postprocess limit 6 (nTokenTypes=%d)\n",
+                i, tokenType[i], nTokenTypes);
+        return 1;
+      }
+    }
     std::vector<int> seq(M.i("g/condSeq"), M.i("g/condSeq") + n);
     for (int i = 0; i < n; ++i) {
       if (!emitLl[i] || seq[i] != 0) continue;
-      const int tt = std::max(0, std::min(nTokenTypes - 1, tokenType[i]));
+      const int tt = tokenType[i];
       int best = 0;
       float bestV = -3.4028234663852886e38f;
       for (int r = 0; r < nTypes; ++r) {
@@ -827,7 +876,7 @@ int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t) {
         run.binary = oracleBinary(o.refold);
         run.dir = base + "_refold";
         run.name = slash == std::string::npos ? base : base.substr(slash + 1);
-        run.seed = (uint32_t)(o.seed + design);
+        run.seed = (uint32_t)((uint64_t)o.seed + (uint64_t)design);
         run.components = rfd4p::oracle::readComponents(o.gen + "/input-components.cif");
         run.keepRaw = !o.dumpSample.empty();   // a run dumped for a checker keeps what the checker reads
         try {
@@ -862,12 +911,24 @@ int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t) {
 
   // With two or more coordinate groups, `g/crdPerm` gives the groups new labels at every step.
   const int crdOff = (int)M.meta("meta/crdOff", -1);
+  const int nCrd = M.has("g/crdUniq") ? (int)M.len("g/crdUniq") : 0;
+  std::vector<int> crdPerm;
+  if (nCrd > 0 && M.has("g/crdPerm")) {
+    crdPerm.assign(M.i("g/crdPerm"), M.i("g/crdPerm") + M.len("g/crdPerm"));
+  }
   auto relabelGroups = [&](int step) {
-    const int count = (int)M.len("g/crdUniq");
-    const int *group = M.i("g/coordGroup"), *ids = M.i("g/crdUniq"), *perm = M.i("g/crdPerm") + step * count;
+    if (nCrd <= 0) return;
+    if ((size_t)(step + 1) * (size_t)nCrd > crdPerm.size()) {
+      lfFailJob("rfd4p: g/crdPerm too small for step " + std::to_string(step));
+    }
+    const int *group = M.i("g/coordGroup"), *ids = M.i("g/crdUniq"), *perm = crdPerm.data() + (size_t)step * nCrd;
     std::vector<float> labels((size_t)n * 37, -1.f);
     for (size_t k = 0; k < labels.size(); ++k) {
-      if (group[k] != -1) labels[k] = (float)perm[std::find(ids, ids + count, group[k]) - ids];
+      if (group[k] != -1) {
+        const int* it = std::find(ids, ids + nCrd, group[k]);
+        if (it == ids + nCrd) lfFailJob("rfd4p: coordGroup id missing from g/crdUniq");
+        labels[k] = (float)perm[it - ids];
+      }
     }
     CK(cudaMemcpy2DAsync(seqF + crdOff, d.seqF * sizeof(float), labels.data(), 37 * sizeof(float),
                          37 * sizeof(float), n, cudaMemcpyHostToDevice, STREAM));
@@ -878,19 +939,55 @@ int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t) {
   at = noiseStart;
   passes = 0;
   if (design) {
-    // 🔴 A FRESH STREAM, NOT THE SAME ONE AGAIN. The port's Box-Muller is bit-identical to the
-    // page's now, so a later design can DRAW rather than replay - seeded `seed + design`, which
-    // is how a campaign gets variety out of one process with the weights already up. Design 1
-    // keeps the exporter's recorded stream so the trajectory gate still compares two sides that
-    // drew the same numbers.
-    noise.resize(noiseFloats);
-    rfd4p::Rng g2((uint64_t)(o.seed + design));
-    g2.randn(noise.data(), noise.size());
+    // 🔴 A FRESH STREAM, NOT THE SAME ONE AGAIN. Match featurise.cpp's exact interleaved draw order:
+    // separate Box-Muller `randn` calls (odd counts discard the unused second normal) and per-step
+    // `randperm` draws before each step's modality noise, seeded `(uint64_t)seed + (uint64_t)design`.
+    noise.clear();
+    noise.reserve(noiseFloats);
+    crdPerm.clear();
+    if (nCrd > 0) crdPerm.reserve((size_t)steps * nCrd);
+    rfd4p::Rng g2((uint64_t)o.seed + (uint64_t)design);
+    auto take = [&](size_t count) {
+      const size_t pos = noise.size();
+      noise.resize(pos + count);
+      g2.randn(noise.data() + pos, count);
+    };
+    if (partial || inverseFolding) {
+      take((size_t)n * latent);
+      take((size_t)n * 3);
+      take((size_t)n * latent);
+      for (size_t k = 0; k < groups.size(); ++k) take(3);
+      if (inverseFolding) {
+        take((size_t)n * 3);
+        for (size_t k = 0; k < groups.size(); ++k) take(3);
+      }
+    } else {
+      take((size_t)n * 3);
+      for (size_t k = 0; k < groups.size(); ++k) take(3);
+      take((size_t)n * latent);
+    }
+    for (int s2 = 0; s2 < steps; ++s2) {
+      if (nCrd > 0) {
+        const std::vector<int> perm = g2.randperm(nCrd);
+        crdPerm.insert(crdPerm.end(), perm.begin(), perm.end());
+      }
+      for (int dm = 0; dm < 2; ++dm) {
+        if (stochastic[s2 * 2 + dm]) take((size_t)n * (dm ? latent : 3));
+      }
+      if (inverseFolding && s2 < steps - 1) {
+        take((size_t)n * 3);
+        for (size_t k = 0; k < groups.size(); ++k) take(3);
+      }
+    }
     if (int rc = startState(partial || inverseFolding)) return rc;
     CK(cudaMemcpyAsync(xBb, bb.data(), bb.size() * sizeof(float), cudaMemcpyHostToDevice, STREAM));
     CK(cudaMemcpyAsync(xLl, ll.data(), ll.size() * sizeof(float), cudaMemcpyHostToDevice, STREAM));
     CK(cudaMemcpyAsync(seqF, Fdev("in/seq"), (size_t)n * d.seqF * sizeof(float),
                        cudaMemcpyDeviceToDevice, STREAM));
+    if (hasPair) {
+      CK(cudaMemcpyAsync(pairF, Fdev("g/pairNoDist"), (size_t)n * n * pairDim * sizeof(float),
+                         cudaMemcpyDeviceToDevice, STREAM));
+    }
   }
   CK(cudaStreamSynchronize(STREAM));
   const auto t0 = std::chrono::steady_clock::now();
@@ -921,10 +1018,12 @@ int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t) {
       rfd4p::alignChirality(Fdev("g/chir"), Idev("g/chiralFrames"), Idev("g/chiralOwners"), xBb,
                             Fdev("in/mask"), seqF, n, chiralF, d.seqF, chirOff);
     }
-    rfd4p::pairDistBinsK<<<blocks((size_t)n * n), 256, 0, STREAM>>>(
-        pairF, xBb, Fdev("in/mask"), n, pairDim, (int)M.meta("meta/distDim"),
-        (float)M.meta("meta/distMin"),
-        (float)M.meta("meta/distMax"));
+    if (hasPair) {
+      rfd4p::pairDistBinsK<<<blocks((size_t)n * n), 256, 0, STREAM>>>(
+          pairF, xBb, Fdev("in/mask"), n, pairDim, (int)M.meta("meta/distDim"),
+          (float)M.meta("meta/distMin"),
+          (float)M.meta("meta/distMax"));
+    }
     // The loop's INPUT, before anything in the loop can have moved it: the replayed noise against
     // the reference's own draw, and the features this port assembles from it against the ones the
     // reference builds from scratch.
@@ -935,14 +1034,17 @@ int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t) {
       checkOracle("gen/x0Bb", xBb, (size_t)n * 3, "gen/x0Bb");
       checkOracle("gen/x0Ll", xLl, (size_t)n * latent, "gen/x0Ll");
       checkOracle("gen/f0Seq", seqF, (size_t)n * d.seqF, "gen/f0Seq");
-      checkOracle("gen/f0Pair", pairF, (size_t)n * n * pairDim, "gen/f0Pair");
+      if (hasPair) checkOracle("gen/f0Pair", pairF, (size_t)n * n * pairDim, "gen/f0Pair");
       checkOracle("gen/f0Cond", Fdev("g/cond"), (size_t)n * condDim, "gen/f0Cond");
       checkOracle("gen/f0Cond1", Fdev("g/cond1"), (size_t)n * condDim, "gen/f0Cond1");
-      checkOracle("gen/f0PairCond", Fdev("g/pairCond"), (size_t)d.pairCondF, "gen/f0PairCond");
+      if (hasPair && d.pairCondF > 0)
+        checkOracle("gen/f0PairCond", Fdev("g/pairCond"), (size_t)d.pairCondF, "gen/f0PairCond");
     }
+    const float* pairCondStep =
+        (hasPair && d.pairCondF > 0) ? (Fdev("g/pairCond") + (size_t)s * d.pairCondF) : nullptr;
     rfd4p::forward(t, seqF, Fdev("g/cond") + (size_t)s * n * condDim,
-                   Fdev("g/cond1") + (size_t)s * n * condDim, pairF,
-                   Fdev("g/pairCond") + (size_t)s * d.pairCondF, depths[s], s == steps - 1);
+                   Fdev("g/cond1") + (size_t)s * n * condDim, pairF, pairCondStep,
+                   depths[s], s == steps - 1);
     passes += depths[s];
     rfd4p::maskEmitK<<<blocks((size_t)n * 3), 256, 0, STREAM>>>(t.bbCa, emitBbDev, n, 3);
     rfd4p::maskEmitK<<<blocks((size_t)n * latent), 256, 0, STREAM>>>(t.localLatents, emitLlDev, n, latent);
@@ -954,10 +1056,7 @@ int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t) {
       const size_t count = (size_t)n * dim;
       const float* eps = nullptr;
       if (stochastic[s * 2 + dm]) {
-        if (at + count > noise.size()) {
-          fprintf(stderr, "rfd4p: noise buffer exhausted at step %d\n", s);
-          return 1;
-        }
+        rfd4p::requireNoise(at, count, noise.size(), "stochastic simulation step");
         CK(cudaMemcpyAsync(epsBuf, noise.data() + at, count * sizeof(float),
                            cudaMemcpyHostToDevice, STREAM));
         at += count;
@@ -975,8 +1074,8 @@ int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t) {
           s == steps - 1
               ? targetBb
               : rfd4p::noisedTargetBackbone(targetBb, schedBb.ts[s + 1], n, emitBb.data(),
-                                            coordCond, moleculeIid, groups, noise.data(), at,
-                                            scale);
+                                            coordCond, moleculeIid, groups, noise.data(),
+                                            noise.size(), at, scale);
       CK(cudaMemcpyAsync(xBb, next.data(), next.size() * sizeof(float), cudaMemcpyHostToDevice,
                          STREAM));
       CK(cudaMemcpyAsync(x1Bb, targetBb.data(), targetBb.size() * sizeof(float),
@@ -1011,12 +1110,7 @@ int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t) {
 }
 
 static bool designsFlag(const char* arg, int& count) {
-  const char* end = arg + strlen(arg);
-  int value = 0;
-  auto r = std::from_chars(arg, end, value);
-  if (r.ec == std::errc{} && r.ptr == end && value > 0) { count = value; return true; }
-  fprintf(stderr, "--designs requires a positive integer\n");
-  return false;
+  return strictIntFlag("--designs", arg, count, 1, 100000);
 }
 
 int foldMain(int argc, char** argv) {

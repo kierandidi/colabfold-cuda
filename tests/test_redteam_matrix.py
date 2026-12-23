@@ -1,12 +1,15 @@
 """Parametrized Round-4 red-team and RFD4P regression matrix for colabfold-cuda.
 
 Tier-0 tests run on CPU (static invariants always; CLI refusal matrix whenever ./cf-*
-binaries are built). Tier-1 GPU tests run when COLABFOLD_GPU_TESTS=1 and
-COLABFOLD_WEIGHTS_DIR points to a directory containing ported model weights.
+binaries are built). Tier-1 GPU tests run when COLABFOLD_GPU_TESTS=1; synthetic RFD4P
+GPU tests need only ./cf-rfd4p, while --serve and multi-design tests also use weights
+under COLABFOLD_WEIGHTS_DIR.
 """
 from __future__ import annotations
 
+import array
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -39,9 +42,10 @@ def _read(rel: str) -> str:
         ("rfd4p/src/lt16.cuh", ["cublasLtMatmulDescDestroy"]),
         ("rfd4p/src/chirality.cuh", ["MAX_CHIRAL_SLOTS"]),
         ("rfd4p/src/pairbias.cuh", ["FORGET_HOOKS"]),
-        ("rfd4p/src/trunk.cuh", ["eps"]),
-        ("rfd4p/src/decoder.cuh", ["dimHead"]),
+        ("rfd4p/src/trunk.cuh", ["eps", "flashGridHalfSupported"]),
+        ("rfd4p/src/decoder.cuh", ["dimHead", "flashGridHalfSupported"]),
         ("rfd4p/src/encoder.cuh", ["dimHead"]),
+        ("rfd4p/src/fp8.cuh", ["non-finite weight", "non-finite bias"]),
     ],
 )
 def test_static_hardening_and_generality_markers(rel: str, required: list[str]) -> None:
@@ -57,9 +61,15 @@ def test_serve_jobs_catches_job_failure() -> None:
 
 
 def test_ef2_small_models_keep_200_step_default() -> None:
-    text = _read("ef2/src/ef2.cu")
-    assert "200" in text
-    assert not re.search(r"lm600m.*steps\s*=\s*(?!200)\d+", text)
+    sampler_hdr = _read("ef2/src/sampler.cuh")
+    assert re.search(r"struct\s+SamplerSettings\s*\{\s*int\s+steps\s*=\s*200\s*;", sampler_hdr), (
+        "ef2/src/sampler.cuh must default SamplerSettings::steps to 200"
+    )
+    ef2_src = _read("ef2/src/ef2.cu")
+    assert "SamplerSettings sampler;" in ef2_src
+    # Only warm-up (w.sampler.steps = 2) should overwrite steps directly; no model-size cap.
+    step_writes = re.findall(r"\b(\w+)\.sampler\.steps\s*=", ef2_src)
+    assert all(var == "w" for var in step_writes), f"unexpected sampler.steps overrides: {step_writes}"
 
 
 @pytest.mark.parametrize(
@@ -77,52 +87,90 @@ def test_rfd4p_no_hardcoded_head_dim_32(rel: str, forbidden: str) -> None:
 
 # ------------------------------------------------------------------ Tier-0: CLI refusal matrix
 
-_INVALID_FLAGS: dict[str, tuple[bool, tuple[str, ...]]] = {
-    "cf-af3": (True, (
+def _flag_token(flag: str) -> str:
+    return flag.split("=", 1)[0]
+
+
+_INVALID_FLAGS: dict[str, tuple[str, ...]] = {
+    "cf-af3": (
         "--step-scale=nan", "--step-scale=-1", "--step-scale=0", "--step-scale=1.5abc",
         "--sigma-max=0", "--sigma-max=-5", "--sigma-max=nan", "--sigma-max=inf",
         "--recycle-tolerance=nan", "--recycle-tolerance=-0.1",
-        "--schedule-split=nan:2", "--schedule-split=10:0", "--schedule-split=10:2x",
-        "--steps=0", "--steps=-3", "--steps=5abc", "--recycles=-1", "--recycles=2x",
+        "--schedule-split=nan:2", "--schedule-split=10:0", "--schedule-split=10:2x", "--schedule-split=10:2147483647",
+        "--steps=0", "--steps=-3", "--steps=5abc", "--steps=2147483647",
+        "--recycles=-1", "--recycles=2x", "--recycles=2147483647",
         "--samples=0", "--samples=-2", "--memory=0", "--memory=nan",
         "--motif-until=nan", "--motif-until=-1", "--multistep-below=nan", "--multistep-below=-1",
-    )),
-    "cf-af2": (True, ("--recycles=-1", "--recycles=3x", "--tolerance=-0.5", "--tolerance=nan", "--tolerance=inf")),
-    "cf-ef2": (True, (
-        "--steps=0", "--steps=-1", "--steps=5abc", "--passes=0", "--passes=-2", "--passes=2x",
+    ),
+    "cf-af2": (
+        "--recycles=-1", "--recycles=3x", "--recycles=2147483647",
+        "--tolerance=-0.5", "--tolerance=nan", "--tolerance=inf",
+    ),
+    "cf-ef2": (
+        "--steps=0", "--steps=-1", "--steps=5abc", "--steps=2147483647",
+        "--passes=0", "--passes=-2", "--passes=2x", "--passes=2147483647",
         "--samples=0", "--samples=65", "--seed=-1", "--seed=7x",
-        "--inputs-window=-1", "--inputs-window=4x", "--msa-draw=bogus",
-    )),
-    "cf-bioemu2": (True, (
-        "--steps=1", "--steps=0", "--steps=-2", "--steps=5abc", "--samples=-1", "--samples=2x",
+        "--inputs-window=-1", "--inputs-window=4x", "--inputs-window=2147483647",
+        "--msa-draw=bogus",
+    ),
+    "cf-bioemu2": (
+        "--steps=1", "--steps=0", "--steps=-2", "--steps=5abc", "--steps=2147483647",
+        "--samples=-1", "--samples=2x",
         "--step-scale=0", "--step-scale=-1", "--step-scale=nan", "--step-scale=inf",
-        "--passes=0", "--passes=-1", "--seed=-1", "--seed=1x",
-    )),
-    "cf-rfd4p": (False, (
-        "--designs=0", "--designs=-1", "--designs=2x", "--seed=-1", "--seed=1x",
-        "--recycles=0", "--recycles=-1", "--repeat=-1",
-    )),
+        "--passes=0", "--passes=-1", "--passes=2147483647",
+        "--seed=-1", "--seed=1x",
+    ),
+    "cf-rfd4p": (
+        "--designs=0", "--designs=-1", "--designs=2x", "--designs=2147483647",
+        "--seed=-1", "--seed=1x",
+    ),
 }
 
-CLI_INVALID_CASES = [
-    (binary, (["dummy_in", flag] if needs_pos else [flag]))
-    for binary, (needs_pos, flags) in _INVALID_FLAGS.items()
+CLI_INVALID_CASES: list[tuple[str, list[str], str]] = [
+    (binary, ["dummy_in", flag], _flag_token(flag))
+    for binary, flags in _INVALID_FLAGS.items()
     for flag in flags
+] + [
+    ("cf-rfd4p", ["--job=dummy.json", "--designs=0"], "--designs"),
+    ("cf-rfd4p", ["--job=dummy.json", "--designs=2147483647"], "--designs"),
+    ("cf-rfd4p", ["--job=dummy.json", "--seed=-1"], "--seed"),
 ]
 
 
 @pytest.mark.parametrize(
-    ("binary", "args"),
+    ("binary", "args", "expected_flag"),
     CLI_INVALID_CASES,
-    ids=[f"{b}:{a[-1]}" for b, a in CLI_INVALID_CASES],
+    ids=[f"{b}:{a[0]}:{a[-1]}" for b, a, _ in CLI_INVALID_CASES],
 )
-def test_cli_rejects_malformed_flags(binary: str, args: list[str], tmp_path: Path) -> None:
+def test_cli_rejects_malformed_flags(binary: str, args: list[str], expected_flag: str, tmp_path: Path) -> None:
     exe = ROOT / binary
     if not exe.exists():
         pytest.skip(f"{binary} not built in {ROOT}")
     proc = subprocess.run([str(exe), *args], cwd=tmp_path, capture_output=True, text=True, timeout=30)
     assert proc.returncode > 0, f"{binary} {args} exited {proc.returncode}: {proc.stderr}"
-    assert proc.stderr.strip(), f"{binary} {args} produced empty stderr"
+    err = proc.stderr.strip()
+    assert err, f"{binary} {args} produced empty stderr"
+    assert "usage:" not in err.lower(), f"{binary} {args} hit usage fallback instead of flag parser: {err}"
+    assert expected_flag in err or expected_flag.lstrip("-") in err.lower(), (
+        f"{binary} {args} stderr did not mention {expected_flag}: {err}"
+    )
+
+
+def test_rfd4p_valid_flags_control(tmp_path: Path) -> None:
+    exe = ROOT / "cf-rfd4p"
+    if not exe.exists():
+        pytest.skip("cf-rfd4p not built")
+    proc = subprocess.run(
+        [str(exe), "dummy_in", "--designs=2", "--seed=7"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode > 0
+    assert "--weights=<dir> is required" in proc.stderr, (
+        f"valid RFD4P flags should reach --weights check, got: {proc.stderr}"
+    )
 
 
 # ------------------------------------------------------------------ Tier-1: GPU --serve & smoke tests
@@ -139,8 +187,18 @@ def _wait_serving(proc: subprocess.Popen[str], log_path: Path, timeout_s: float 
     raise AssertionError(f"server timed out waiting for serving: {log_path.read_text(errors='replace')[-400:]}")
 
 
-def _submit_serve_job(proc: subprocess.Popen[str], serve_dir: Path, name: str, input_dir: Path, flags: list[str], timeout_s: float = 180.0) -> tuple[int, str, bool]:
-    tmp, job, done, log = serve_dir / f"{name}.tmp", serve_dir / f"{name}.job", serve_dir / f"{name}.done", serve_dir / f"{name}.log"
+def _submit_serve_job(
+    proc: subprocess.Popen[str],
+    serve_dir: Path,
+    name: str,
+    input_dir: Path,
+    flags: list[str],
+    timeout_s: float = 180.0,
+) -> tuple[int, str, bool]:
+    tmp = serve_dir / f"{name}.tmp"
+    job = serve_dir / f"{name}.job"
+    done = serve_dir / f"{name}.done"
+    log = serve_dir / f"{name}.log"
     tmp.write_text("\n".join([str(input_dir), *flags]) + "\n", encoding="utf-8")
     tmp.rename(job)
     deadline = time.monotonic() + timeout_s
@@ -161,15 +219,15 @@ def _find_weights(*candidates: str) -> Path | None:
 
 @pytest.mark.skipif(not GPU_ENABLED, reason="set COLABFOLD_GPU_TESTS=1 for GPU verification")
 @pytest.mark.parametrize(
-    ("port", "binary", "bad_flags"),
+    ("port", "binary", "bad_flag_sets"),
     [
-        ("af3", "cf-af3", ["--step-scale=nan"]),
-        ("af2", "cf-af2", ["--tolerance=nan"]),
-        ("ef2", "cf-ef2", ["--steps=5abc"]),
-        ("bioemu2", "cf-bioemu2", ["--step-scale=nan"]),
+        ("af3", "cf-af3", [["--step-scale=nan"], ["--steps=4", "--schedule-split=10:4"]]),
+        ("af2", "cf-af2", [["--tolerance=nan"]]),
+        ("ef2", "cf-ef2", [["--steps=5abc"]]),
+        ("bioemu2", "cf-bioemu2", [["--step-scale=nan"]]),
     ],
 )
-def test_gpu_serve_survives_bad_job(port: str, binary: str, bad_flags: list[str], tmp_path: Path) -> None:
+def test_gpu_serve_survives_bad_job(port: str, binary: str, bad_flag_sets: list[list[str]], tmp_path: Path) -> None:
     exe, feat_bin = ROOT / binary, ROOT / "cpp/featurise/featurise"
     if not exe.exists() or not feat_bin.exists():
         pytest.skip(f"{binary} or cpp/featurise/featurise not built")
@@ -223,8 +281,11 @@ def test_gpu_serve_survives_bad_job(port: str, binary: str, bad_flags: list[str]
             rc1, log1, alive1 = _submit_serve_job(server, serve_dir, "01_ok", feat_dir, [f"--out={out1}"])
             assert rc1 == 0 and alive1 and out1.exists() and out1.stat().st_size > 0, log1
 
-            rc_bad, _, alive_bad = _submit_serve_job(server, serve_dir, "02_badflag", feat_dir, [*bad_flags, f"--out={tmp_path / 'bad.pdb'}"])
-            assert rc_bad != 0 and alive_bad, f"{binary} server died on bad flag"
+            for idx, bad_flags in enumerate(bad_flag_sets):
+                rc_bad, _, alive_bad = _submit_serve_job(
+                    server, serve_dir, f"02_bad_{idx}", feat_dir, [*bad_flags, f"--out={tmp_path / f'bad_{idx}.pdb'}"]
+                )
+                assert rc_bad != 0 and alive_bad, f"{binary} server died on bad job {bad_flags}"
 
             rc_miss, _, alive_miss = _submit_serve_job(server, serve_dir, "03_missing", tmp_path / "no_such_dir", [f"--out={tmp_path / 'miss.pdb'}"])
             assert rc_miss != 0 and alive_miss, f"{binary} server died on missing input dir"
@@ -243,43 +304,59 @@ def test_gpu_serve_survives_bad_job(port: str, binary: str, bad_flags: list[str]
                     server.wait()
 
 
-@pytest.mark.skipif(not GPU_ENABLED, reason="set COLABFOLD_GPU_TESTS=1 for GPU verification")
-@pytest.mark.parametrize(
-    ("name", "D", "H", "P", "norm_type", "tri_gate", "pair_write", "use_qkln", "opt_heads", "biases"),
-    [
-        ("std_h32_rms_sig_had", 64, 2, 64, 0, 0, 0, 1, True, False),
-        ("gen_h64_ln_silu_sum", 128, 2, 64, 1, 1, 1, 0, False, True),
-        ("single_only_h64_ln", 128, 2, 0, 1, 0, 0, 0, False, True),
-    ],
-)
-def test_gpu_rfd4p_synthetic_generality(
-    name: str, D: int, H: int, P: int, norm_type: int, tri_gate: int, pair_write: int,
-    use_qkln: int, opt_heads: bool, biases: bool, tmp_path: Path,
-) -> None:
-    exe = ROOT / "cf-rfd4p"
-    if not exe.exists():
-        pytest.skip("cf-rfd4p not built")
-    import array
+# ------------------------------------------------------------------ Tier-1: synthetic RFD4P GPU tests
 
-    def write_bundle(folder: Path, meta: dict[str, float], tensors: dict[str, list[float]]) -> None:
-        folder.mkdir(parents=True, exist_ok=True)
-        idx_lines = [f"m {k} {v}\n" for k, v in meta.items()]
-        words = array.array("f")
-        for k, vals in tensors.items():
-            off = len(words)
-            words.extend(vals)
-            idx_lines.append(f"t {k} {off} {len(vals)}\n")
-        (folder / "model.idx").write_text("".join(idx_lines), encoding="utf-8")
-        (folder / "model.bin").write_bytes(words.tobytes())
+def _write_bundle(folder: Path, meta: dict[str, float], tensors: dict[str, list[float]]) -> None:
+    folder.mkdir(parents=True, exist_ok=True)
+    idx_lines = [f"m {k} {v}\n" for k, v in meta.items()]
+    words = array.array("f")
+    for k, vals in tensors.items():
+        off = len(words)
+        words.extend(vals)
+        idx_lines.append(f"t {k} {off} {len(vals)}\n")
+    (folder / "model.idx").write_text("".join(idx_lines), encoding="utf-8")
+    (folder / "model.bin").write_bytes(words.tobytes())
 
-    n, C, PC, TRI, F, LAT, CLS = 8, 32, (32 if P else 0), (32 if P else 0), 16, 8, 16
+
+def _read_f32(path: Path) -> list[float]:
+    arr = array.array("f")
+    arr.frombytes(path.read_bytes())
+    return list(arr)
+
+
+def _rel_rms(a: list[float], b: list[float]) -> float:
+    assert len(a) == len(b) and len(a) > 0
+    num = sum((x - y) ** 2 for x, y in zip(a, b))
+    den = sum(y * y for y in b)
+    return math.sqrt(num / max(den, 1e-12))
+
+
+def _build_synthetic_rfd4p(
+    base_dir: Path,
+    *,
+    n: int = 8,
+    D: int = 64,
+    H: int = 2,
+    P: int = 64,
+    nlayers: int = 2,
+    every_n: int = 1,
+    norm_type: int = 0,
+    tri_gate: int = 0,
+    pair_write: int = 0,
+    use_qkln: int = 1,
+    opt_heads: bool = True,
+    biases: bool = False,
+    pair_layers: tuple[int, ...] | None = None,
+    weight_overrides: dict[str, list[float]] | None = None,
+) -> tuple[Path, Path]:
+    C, PC, TRI, F, LAT, CLS = 32, (32 if P else 0), (32 if P else 0), 16, 8, 16
     ones = lambda k: [1.0] * k
-    small = lambda k: [0.01 * ((i % 7) - 3) for i in range(k)]
+    small = lambda k: [0.02 * ((i % 7) - 3) + 0.005 for i in range(k)]
 
     in_meta = {
         "meta/n": n, "meta/tokenDim": D, "meta/pairDim": P, "meta/condDim": C,
-        "meta/pairCondDim": PC, "meta/triMultC": TRI, "meta/nheads": H, "meta/nlayers": 2,
-        "meta/updatePairEveryN": 1, "meta/useTriMult": int(P > 0), "meta/updatePairRepr": int(P > 0),
+        "meta/pairCondDim": PC, "meta/triMultC": TRI, "meta/nheads": H, "meta/nlayers": nlayers,
+        "meta/updatePairEveryN": every_n, "meta/useTriMult": int(P > 0), "meta/updatePairRepr": int(P > 0),
         "meta/seqReadoutClasses": CLS, "meta/latentDim": LAT, "meta/nTokenTypes": 7,
         "meta/normType": norm_type, "meta/triMultGate": tri_gate, "meta/pairWrite": pair_write,
         "meta/useQkln": use_qkln, "meta/seqFeatDim": F, "meta/condFeatDim": F,
@@ -319,7 +396,9 @@ def test_gpu_rfd4p_synthetic_generality(
         wt["w/nn.sequence_readout.1.weight"] = small(CLS * D)
         wt["w/nn.insertion_q_proj.weight"] = small(D * D)
         wt["w/nn.insertion_k_proj.weight"] = small(D * D)
-    for i in range(2):
+
+    active_pair_layers = set(range(nlayers) if pair_layers is None else pair_layers)
+    for i in range(nlayers):
         lp = f"w/nn.transformer_layers.{i}"
         for sub in ("mhba.adaln", "transition.adaln"):
             wt[f"{lp}.{sub}.norm_cond.weight"] = ones(C)
@@ -347,7 +426,7 @@ def test_gpu_rfd4p_synthetic_generality(
             if P:
                 wt[f"{lp}.mhba.mha.pair_norm.bias"] = small(P)
                 wt[f"{lp}.mhba.mha.to_bias.bias"] = small(H)
-        if P:
+        if P and i in active_pair_layers:
             pp = f"w/nn.pair_update_layers.{i}"
             wt[f"{pp}.layer_norm_in.weight"] = ones(D)
             wt[f"{pp}.linear_x.weight"] = small(2 * P * D)
@@ -372,13 +451,151 @@ def test_gpu_rfd4p_synthetic_generality(
                 wt[f"{pp}.transition_out.linear_1.bias"] = small(2 * P)
                 wt[f"{pp}.transition_out.linear_2.bias"] = small(P)
 
-    in_dir, w_dir = tmp_path / f"{name}_in", tmp_path / f"{name}_w"
-    write_bundle(in_dir, in_meta, in_t)
-    write_bundle(w_dir, {}, wt)
-    for mode_flags in (["--f32"], []):
-        r = subprocess.run([str(exe), str(in_dir), f"--weights={w_dir}", *mode_flags],
-                           cwd=tmp_path, capture_output=True, text=True, timeout=60)
+    if weight_overrides:
+        wt.update(weight_overrides)
+
+    in_dir, w_dir = base_dir / "in", base_dir / "w"
+    _write_bundle(in_dir, in_meta, in_t)
+    _write_bundle(w_dir, {}, wt)
+    return in_dir, w_dir
+
+
+def _assert_finite_nondegenerate(dump_dir: Path, has_pair: bool) -> dict[str, list[float]]:
+    names = ["bbCa.f32", "localLatents.f32", "s.f32"] + (["z.f32"] if has_pair else [])
+    out: dict[str, list[float]] = {}
+    for fname in names:
+        vals = _read_f32(dump_dir / fname)
+        assert vals, f"{fname} is empty"
+        assert all(math.isfinite(v) for v in vals), f"{fname} contains non-finite values"
+        assert max(abs(v) for v in vals) > 1e-6, f"{fname} is degenerate (all near zero)"
+        out[fname] = vals
+    return out
+
+
+@pytest.mark.skipif(not GPU_ENABLED, reason="set COLABFOLD_GPU_TESTS=1 for GPU verification")
+@pytest.mark.parametrize(
+    ("name", "n", "D", "H", "P", "norm_type", "tri_gate", "pair_write", "use_qkln", "opt_heads", "biases"),
+    [
+        ("std_h32_rms_sig_had", 8, 64, 2, 64, 0, 0, 0, 1, True, False),
+        ("gen_h64_ln_silu_sum", 8, 128, 2, 64, 1, 1, 1, 0, False, True),
+        ("single_only_h64_ln", 8, 128, 2, 0, 1, 0, 0, 0, False, True),
+        ("odd_padded_h24_fallback", 9, 48, 2, 256, 0, 0, 0, 1, False, False),
+        ("head48_f32_and_fast", 8, 96, 2, 64, 1, 0, 0, 1, False, True),
+    ],
+)
+def test_gpu_rfd4p_synthetic_generality(
+    name: str, n: int, D: int, H: int, P: int, norm_type: int, tri_gate: int, pair_write: int,
+    use_qkln: int, opt_heads: bool, biases: bool, tmp_path: Path,
+) -> None:
+    exe = ROOT / "cf-rfd4p"
+    if not exe.exists():
+        pytest.skip("cf-rfd4p not built")
+
+    in_dir, w_dir = _build_synthetic_rfd4p(
+        tmp_path / name,
+        n=n, D=D, H=H, P=P, norm_type=norm_type, tri_gate=tri_gate,
+        pair_write=pair_write, use_qkln=use_qkln, opt_heads=opt_heads, biases=biases,
+    )
+    dumps: dict[str, dict[str, list[float]]] = {}
+    for tag, mode_flags in (("f32", ["--f32"]), ("fast", [])):
+        dpath = tmp_path / f"{name}_{tag}"
+        r = subprocess.run(
+            [str(exe), str(in_dir), f"--weights={w_dir}", f"--dump-sample={dpath}", *mode_flags],
+            cwd=tmp_path, capture_output=True, text=True, timeout=60,
+        )
         assert r.returncode == 0, f"{name} {mode_flags} failed: {r.stderr[-400:]}"
+        dumps[tag] = _assert_finite_nondegenerate(dpath, has_pair=(P > 0))
+
+    for fname in dumps["f32"]:
+        rr = _rel_rms(dumps["fast"][fname], dumps["f32"][fname])
+        assert rr < 5e-2, f"{name} {fname} fast vs f32 relRMS too large: {rr:.3e}"
+
+    if n % 2 == 1 and P > 0:
+        dpath_poison = tmp_path / f"{name}_poison"
+        env = {**os.environ, "LF_POISON_SCRATCH": "1"}
+        r = subprocess.run(
+            [str(exe), str(in_dir), f"--weights={w_dir}", f"--dump-sample={dpath_poison}"],
+            cwd=tmp_path, env=env, capture_output=True, text=True, timeout=60,
+        )
+        assert r.returncode == 0, f"{name} poisoned scratch failed: {r.stderr[-400:]}"
+        poisoned = _assert_finite_nondegenerate(dpath_poison, has_pair=True)
+        for fname in poisoned:
+            rr = _rel_rms(poisoned[fname], dumps["fast"][fname])
+            assert rr < 1e-4, f"{name} poisoned scratch leaked into {fname}: relRMS={rr:.3e}"
+
+
+@pytest.mark.skipif(not GPU_ENABLED, reason="set COLABFOLD_GPU_TESTS=1 for GPU verification")
+def test_gpu_rfd4p_schedule_every_n_excludes_unscheduled_layers(tmp_path: Path) -> None:
+    exe = ROOT / "cf-rfd4p"
+    if not exe.exists():
+        pytest.skip("cf-rfd4p not built")
+
+    # nlayers=3, every_n=2 => ONLY layer 0 should run pairUpdate (layer 1 skipped by everyN, layer 2 is final layer).
+    in_a, w_a = _build_synthetic_rfd4p(tmp_path / "only0", n=8, D=64, H=2, P=64, nlayers=3, every_n=2, pair_layers=(0,))
+    in_b, w_b = _build_synthetic_rfd4p(
+        tmp_path / "all3", n=8, D=64, H=2, P=64, nlayers=3, every_n=2, pair_layers=(0, 1, 2),
+        weight_overrides={
+            "w/nn.pair_update_layers.1.linear_x.weight": [10.0] * (2 * 64 * 64),
+            "w/nn.pair_update_layers.2.linear_x.weight": [10.0] * (2 * 64 * 64),
+        },
+    )
+    dump_a, dump_b = tmp_path / "dump_only0", tmp_path / "dump_all3"
+    for in_d, w_d, out_d in ((in_a, w_a, dump_a), (in_b, w_b, dump_b)):
+        r = subprocess.run(
+            [str(exe), str(in_d), f"--weights={w_d}", "--f32", f"--dump-sample={out_d}"],
+            cwd=tmp_path, capture_output=True, text=True, timeout=60,
+        )
+        assert r.returncode == 0, r.stderr[-400:]
+
+    vals_a = _assert_finite_nondegenerate(dump_a, has_pair=True)
+    vals_b = _assert_finite_nondegenerate(dump_b, has_pair=True)
+    for fname in vals_a:
+        assert vals_a[fname] == vals_b[fname], f"unscheduled pair update layers affected {fname}"
+
+
+@pytest.mark.skipif(not GPU_ENABLED, reason="set COLABFOLD_GPU_TESTS=1 for GPU verification")
+@pytest.mark.parametrize(
+    ("bad_key", "bad_val"),
+    [
+        ("w/nn.pair_update_layers.0.transition_out.linear_1.weight", float("nan")),
+        ("w/nn.pair_update_layers.0.transition_out.linear_1.bias", float("inf")),
+    ],
+)
+def test_gpu_rfd4p_rejects_nonfinite_fp8_weights(bad_key: str, bad_val: float, tmp_path: Path) -> None:
+    exe = ROOT / "cf-rfd4p"
+    if not exe.exists():
+        pytest.skip("cf-rfd4p not built")
+
+    P = 64
+    bad_len = 2 * P * P if bad_key.endswith(".weight") else 2 * P
+    bad_arr = [0.01] * bad_len
+    bad_arr[0] = bad_val
+    in_dir, w_dir = _build_synthetic_rfd4p(
+        tmp_path / "nonfin", n=8, D=64, H=2, P=P, biases=True, weight_overrides={bad_key: bad_arr},
+    )
+    env = {**os.environ, "LF_FORCE_RFD4P_FP8": "1"}
+    r = subprocess.run(
+        [str(exe), str(in_dir), f"--weights={w_dir}"],
+        cwd=tmp_path, env=env, capture_output=True, text=True, timeout=60,
+    )
+    assert r.returncode != 0, f"expected non-zero exit for non-finite {bad_key}, got rc=0"
+    assert "non-finite" in r.stderr.lower(), f"expected non-finite diagnostic, got: {r.stderr[-400:]}"
+
+
+@pytest.mark.skipif(not GPU_ENABLED, reason="set COLABFOLD_GPU_TESTS=1 for GPU verification")
+def test_gpu_rfd4p_fp8_finite_control(tmp_path: Path) -> None:
+    exe = ROOT / "cf-rfd4p"
+    if not exe.exists():
+        pytest.skip("cf-rfd4p not built")
+    in_dir, w_dir = _build_synthetic_rfd4p(tmp_path / "fp8_ok", n=8, D=64, H=2, P=64, biases=True)
+    out_dir = tmp_path / "fp8_dump"
+    env = {**os.environ, "LF_FORCE_RFD4P_FP8": "1"}
+    r = subprocess.run(
+        [str(exe), str(in_dir), f"--weights={w_dir}", f"--dump-sample={out_dir}"],
+        cwd=tmp_path, env=env, capture_output=True, text=True, timeout=60,
+    )
+    assert r.returncode == 0, f"finite FP8 control failed: {r.stderr[-400:]}"
+    _assert_finite_nondegenerate(out_dir, has_pair=True)
 
 
 @pytest.mark.skipif(not GPU_ENABLED, reason="set COLABFOLD_GPU_TESTS=1 for GPU verification")
@@ -397,5 +614,6 @@ def test_gpu_rfd4p_multidesign_smoke(tmp_path: Path) -> None:
         timeout=300,
     )
     assert r.returncode == 0, r.stderr[-500:]
-    created = list(tmp_path.glob("design*.pdb")) + list(tmp_path.glob("design*.cif"))
+    created = sorted(list(tmp_path.glob("design*.pdb")) + list(tmp_path.glob("design*.cif")))
     assert len(created) >= 2 and all(p.stat().st_size > 0 for p in created), created
+    assert created[0].read_bytes() != created[1].read_bytes(), "design 1 and design 2 produced identical outputs"

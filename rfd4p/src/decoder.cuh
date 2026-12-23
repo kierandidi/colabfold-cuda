@@ -115,7 +115,7 @@ inline void aeLayer(const std::string& root, float* s, const float* gammaMha, co
   const bool doPair = pair != nullptr && d.P > 0 && hasW(dwn(pre + ".mhba.mha.to_bias.weight"));
   const size_t packed = n * (size_t)W_ * 4;
   const size_t biasFloats = (size_t)d.H * d.n * stride;
-  if (F32_TF32) {
+  if (F32_TF32 && flashGridHalfSupported(d.dimHead(), mask)) {
     half* qkvg = scratch<half>("rfd4p.dec.qkvg16", packed);
     half* out = scratch<half>("rfd4p.dec.out16", n * W_);
     if (doQk) {
@@ -259,7 +259,7 @@ inline void decode(const DecDims& d, const float* caNm, const float* z, const in
   const int stride = (d.n + 7) / 8 * 8;
   const size_t biasFloats = (size_t)d.H * d.n * stride;
   void* zeroBias;
-  if (F32_TF32) {
+  if (F32_TF32 && flashGridHalfSupported(d.dimHead(), attnMask)) {
     zeroBias = scratch<half>("rfd4p.dec.bias16", biasFloats);
     CK(cudaMemsetAsync(zeroBias, 0, biasFloats * sizeof(half), STREAM));
   } else {
