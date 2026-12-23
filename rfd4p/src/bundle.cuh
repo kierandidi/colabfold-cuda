@@ -236,15 +236,26 @@ inline void loadConfigMeta(const std::string& dir) {
         fprintf(stderr, "rfd4p: invalid decoder.feats_seq (expected array or null)\n");
         lfExit(1);
       }
-      int ttIdx = -1, seqIdx = -1;
+      int caIdx = -1, latIdx = -1, ttIdx = -1, seqIdx = -1;
       for (size_t fi = 0; fi < decFeats->arr.size(); ++fi) {
         if (decFeats->arr[fi].t != Json::STR) continue;
         const std::string& fn = decFeats->arr[fi].str;
-        if (fn == "token_type") ttIdx = (int)fi;
-        else if (fn == "cond_residue_type" || fn == "condition_sequence" || fn == "cond_sequence" ||
-                 fn == "residue_type" || fn == "cond_seq" || fn == "seq_cond" ||
-                 fn == "seq_one_hot" || fn == "seq") seqIdx = (int)fi;
+        if (fn == "ca_coors_nm" || fn == "ca_coords_nm" || fn == "ca_coords" || fn == "ca_coors" ||
+            fn == "bb_ca" || fn == "ca_nm" || fn == "ca" || fn == "ca_pos" || fn == "coors_nm") {
+          caIdx = (int)fi;
+        } else if (fn == "local_latents" || fn == "latents" || fn == "latent" ||
+                   fn == "z_latent" || fn == "z") {
+          latIdx = (int)fi;
+        } else if (fn == "token_type") {
+          ttIdx = (int)fi;
+        } else if (fn == "cond_residue_type" || fn == "condition_sequence" || fn == "cond_sequence" ||
+                   fn == "residue_type" || fn == "cond_seq" || fn == "seq_cond" ||
+                   fn == "seq_one_hot" || fn == "seq") {
+          seqIdx = (int)fi;
+        }
       }
+      if (caIdx >= 0) M.index["meta/decCaCreator"] = Entry{'m', 0, 0, (double)caIdx, 0};
+      if (latIdx >= 0) M.index["meta/decLatCreator"] = Entry{'m', 0, 0, (double)latIdx, 0};
       M.index["meta/decTtCreator"] = Entry{'m', 0, 0, (double)ttIdx, 0};
       M.index["meta/decSeqCreator"] = Entry{'m', 0, 0, (double)seqIdx, 0};
     }

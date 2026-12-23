@@ -41,7 +41,6 @@ def _gpu_cc() -> int:
         maj, mn = ctypes.c_int(0), ctypes.c_int(0)
         if fn(ctypes.byref(maj), 75, 0) == 0 and fn(ctypes.byref(mn), 76, 0) == 0:
             return maj.value * 10 + mn.value
-        return 0
     for lib in ("libcuda.so.1", "libcuda.so"):
         try:
             cu = ctypes.CDLL(lib)
@@ -50,19 +49,18 @@ def _gpu_cc() -> int:
         cu.cuInit.argtypes = [ctypes.c_uint]
         cu.cuInit.restype = ctypes.c_int
         if cu.cuInit(0) != 0:
-            return 0
+            continue
         dev = ctypes.c_int(0)
         cu.cuDeviceGet.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_int]
         cu.cuDeviceGet.restype = ctypes.c_int
         if cu.cuDeviceGet(ctypes.byref(dev), 0) != 0:
-            return 0
+            continue
         fn = cu.cuDeviceGetAttribute
         fn.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_int]
         fn.restype = ctypes.c_int
         maj, mn = ctypes.c_int(0), ctypes.c_int(0)
         if fn(ctypes.byref(maj), 75, dev) == 0 and fn(ctypes.byref(mn), 76, dev) == 0:
             return maj.value * 10 + mn.value
-        return 0
     return 0
 
 
@@ -123,13 +121,15 @@ def test_rfd4p_triin_has_no_per_call_weight_map_lookups() -> None:
         ("", True),
         ("-1", True),
         ("99", True),
-        ("0", False),
+        (None, False),
     ],
 )
-def test_gpu_cc_honors_cuda_visible_devices(visible: str, expect_zero: bool) -> None:
+def test_gpu_cc_honors_cuda_visible_devices(visible: str | None, expect_zero: bool) -> None:
     if not expect_zero and not GPU_ENABLED:
         pytest.skip("set COLABFOLD_GPU_TESTS=1 to probe live visible GPU")
-    env = {**os.environ, "CUDA_VISIBLE_DEVICES": visible}
+    env = dict(os.environ)
+    if visible is not None:
+        env["CUDA_VISIBLE_DEVICES"] = visible
     code = (
         f"import sys; sys.path.insert(0, {str(ROOT / 'tests')!r}); "
         "import test_redteam_matrix as m; print(m._gpu_cc())"
@@ -140,7 +140,39 @@ def test_gpu_cc_honors_cuda_visible_devices(visible: str, expect_zero: bool) -> 
     if expect_zero:
         assert cc == 0, f"expected cc=0 for CUDA_VISIBLE_DEVICES={visible!r}, got {cc}"
     else:
-        assert cc >= 70, f"expected real SM >= 70 for CUDA_VISIBLE_DEVICES={visible!r}, got {cc}"
+        assert cc >= 70, f"expected real SM >= 70 for inherited CUDA_VISIBLE_DEVICES={env.get('CUDA_VISIBLE_DEVICES')!r}, got {cc}"
+
+
+def test_gpu_cc_falls_back_to_driver_on_cudart_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    class _FailingCudart:
+        @staticmethod
+        def cudaDeviceGetAttribute(_out: object, _attr: int, _dev: int) -> int:
+            return 35  # cudaErrorInsufficientDriver
+
+    class _WorkingDriver:
+        @staticmethod
+        def cuInit(_flags: int) -> int:
+            return 0
+
+        @staticmethod
+        def cuDeviceGet(out: object, _ordinal: int) -> int:
+            ctypes.cast(out, ctypes.POINTER(ctypes.c_int))[0] = 0
+            return 0
+
+        @staticmethod
+        def cuDeviceGetAttribute(out: object, attr: int, _dev: int) -> int:
+            ctypes.cast(out, ctypes.POINTER(ctypes.c_int))[0] = 8 if attr == 75 else 6
+            return 0
+
+    def _fake_cdll(name: str) -> object:
+        if "cudart" in name:
+            return _FailingCudart()
+        if "libcuda" in name:
+            return _WorkingDriver()
+        raise OSError(name)
+
+    monkeypatch.setattr(ctypes, "CDLL", _fake_cdll)
+    assert _gpu_cc() == 86
 
 
 def test_serve_jobs_catches_job_failure() -> None:
@@ -1198,12 +1230,18 @@ def _build_synthetic_decoder_case(
     omit_to_bias_layers: set[int] | None = None,
     include_pair_update: bool = False,
     include_tt_creator: bool = True,
+    tt_creator_slot: int = 2,
     seq_creator_slot: int = 3,
+    ntt: int = 9,
+    nres: int = 12,
+    ttdim: int = 12,
+    seqdim: int = 10,
+    lin_out_col_perm: list[int] | None = None,
     token_type_vals: list[int] | None = None,
     dec_seq_vals: list[int] | None = None,
     nlayers: int = 1,
 ) -> tuple[Path, Path]:
-    n, D, H, P, C, LAT, NRES, NTT, TTDIM, SEQDIM, PF, TRI = 6, 64, 2, 32, 32, 8, 12, 9, 12, 10, 8, 16
+    n, D, H, P, C, LAT, NRES, NTT, TTDIM, SEQDIM, PF, TRI = 6, 64, 2, 32, 32, 8, nres, ntt, ttdim, seqdim, 8, 16
     fdim = 3 + LAT + (TTDIM if include_tt_creator else 0) + SEQDIM
     ones = lambda k: [1.0] * k
     small = lambda k: [0.03 * ((i % 7) - 3) + 0.01 for i in range(k)]
@@ -1238,6 +1276,10 @@ def _build_synthetic_decoder_case(
     )
     dp = "w/autoencoder.decoder"
     cols = fdim if lin_out_cols is None else lin_out_cols
+    lin_out_w = small(D * cols)
+    if lin_out_col_perm is not None:
+        assert len(lin_out_col_perm) == cols
+        lin_out_w = [lin_out_w[r * cols + src_c] for r in range(D) for src_c in lin_out_col_perm]
     dwt: dict[str, list[float]] = {
         f"{dp}.transition_c_1.swish_linear.0.weight": small(4 * C * C),
         f"{dp}.transition_c_1.linear_out.weight": small(C * 2 * C),
@@ -1246,7 +1288,7 @@ def _build_synthetic_decoder_case(
         f"{dp}.pair_rep_factory.linear_out.weight": small(P * PF),
         f"{dp}.pair_rep_factory.ln_out.weight": ones(P),
         f"{dp}.init_repr_factory.feat_creators.{seq_creator_slot}.embedding.weight": small(NRES * SEQDIM),
-        f"{dp}.init_repr_factory.linear_out.weight": small(D * cols),
+        f"{dp}.init_repr_factory.linear_out.weight": lin_out_w,
         f"{dp}.logit_linear.0.weight": ones(D), f"{dp}.logit_linear.0.bias": small(D),
         f"{dp}.logit_linear.1.weight": small(NRES * D),
         f"{dp}.struct_linear.0.weight": ones(D), f"{dp}.struct_linear.0.bias": small(D),
@@ -1255,7 +1297,7 @@ def _build_synthetic_decoder_case(
         f"{dp}.atom_presence_linear.1.weight": small(37 * D),
     }
     if include_tt_creator:
-        dwt[f"{dp}.init_repr_factory.feat_creators.2.embedding.weight"] = small(NTT * TTDIM)
+        dwt[f"{dp}.init_repr_factory.feat_creators.{tt_creator_slot}.embedding.weight"] = small(NTT * TTDIM)
     for i in range(nlayers):
         tp = f"{dp}.transformer_layers.{i}"
         dwt.update({
@@ -1812,3 +1854,145 @@ def test_gpu_rfd4p_sparse_malformed_in_cond_rem_fails_fast(tmp_path: Path) -> No
     )
     assert r.returncode != 0, "expected fail-fast on truncated in/condRem1 even when in/condRem0 is absent"
     assert "in/condrem1" in r.stderr.lower(), r.stderr[-400:]
+
+
+@pytest.mark.skipif(not GPU_ENABLED, reason="set COLABFOLD_GPU_TESTS=1 for GPU verification")
+def test_gpu_rfd4p_decoder_dynamic_ca_and_latent_offsets(tmp_path: Path) -> None:
+    """Moving token_type before ca_coors_nm with matching linear_out column permutation preserves logits."""
+    exe = ROOT / "cf-rfd4p"
+    if not exe.exists():
+        pytest.skip("cf-rfd4p not built")
+
+    # Canonical column order: ca [0..3), latent [3..11), token_type [11..23), cond_residue_type [23..33).
+    ref_in, ref_w = _build_synthetic_decoder_case(tmp_path / "canon")
+    ref_out = tmp_path / "dump_canon"
+    r = subprocess.run(
+        [str(exe), str(ref_in), f"--weights={ref_w}", "--f32", f"--dump-sample={ref_out}"],
+        cwd=tmp_path, capture_output=True, text=True, timeout=60,
+    )
+    assert r.returncode == 0, f"canonical decoder failed: {r.stderr[-400:]}"
+    ref_logits = _read_f32(ref_out / "dlogits.f32")
+    assert ref_logits and all(math.isfinite(v) for v in ref_logits)
+
+    # Permuted order: token_type [0..12), ca [12..15), latent [15..23), cond_residue_type [23..33).
+    perm = list(range(11, 23)) + list(range(0, 3)) + list(range(3, 11)) + list(range(23, 33))
+
+    # 1) Explicit meta/dec*Off overrides.
+    off_in, off_w = _build_synthetic_decoder_case(
+        tmp_path / "explicit_off",
+        tt_creator_slot=0,
+        seq_creator_slot=3,
+        lin_out_col_perm=perm,
+        meta_extra={
+            "meta/decCaOff": 12,
+            "meta/decLatOff": 15,
+            "meta/decTtOff": 0,
+            "meta/decSeqOff": 23,
+        },
+    )
+    off_out = tmp_path / "dump_explicit_off"
+    r = subprocess.run(
+        [str(exe), str(off_in), f"--weights={off_w}", "--f32", f"--dump-sample={off_out}"],
+        cwd=tmp_path, capture_output=True, text=True, timeout=60,
+    )
+    assert r.returncode == 0, f"explicit-offset decoder failed: {r.stderr[-400:]}"
+    off_logits = _read_f32(off_out / "dlogits.f32")
+    max_d = max(abs(a - b) for a, b in zip(ref_logits, off_logits))
+    assert max_d < 1e-5, f"explicit-offset decoder drifted from canonical: max|d|={max_d}"
+
+    # 2) Configless slot order (feat_creators.0=token_type, feat_creators.3=cond_residue_type).
+    slot_in, slot_w = _build_synthetic_decoder_case(
+        tmp_path / "slot_order",
+        tt_creator_slot=0,
+        seq_creator_slot=3,
+        lin_out_col_perm=perm,
+    )
+    slot_out = tmp_path / "dump_slot_order"
+    r = subprocess.run(
+        [str(exe), str(slot_in), f"--weights={slot_w}", "--f32", f"--dump-sample={slot_out}"],
+        cwd=tmp_path, capture_output=True, text=True, timeout=60,
+    )
+    assert r.returncode == 0, f"slot-order decoder failed: {r.stderr[-400:]}"
+    slot_logits = _read_f32(slot_out / "dlogits.f32")
+    max_d = max(abs(a - b) for a, b in zip(ref_logits, slot_logits))
+    assert max_d < 1e-5, f"slot-order decoder drifted from canonical: max|d|={max_d}"
+
+    # 3) Bundle config.json decoder.feats_seq = ["token_type", "ca_coors_nm", "local_latents", "cond_residue_type"].
+    wt: dict[str, list[float]] = {}
+    raw_bin = (slot_w / "model.bin").read_bytes()
+    for line in (slot_w / "model.idx").read_text(encoding="utf-8").splitlines():
+        parts = line.split()
+        if parts[0] == "t":
+            off, ln = int(parts[2]), int(parts[3])
+            wt[parts[1]] = list(array.array("f", raw_bin[off * 4 : (off + ln) * 4]))
+    blob_dir = tmp_path / "blob_feats_seq"
+    blob_dir.mkdir()
+    _write_zst_blob(blob_dir / "rfd4p.f32.bin.zst", wt)
+    (blob_dir / "config.json").write_text(json.dumps({
+        "nn": {
+            "nlayers": 1, "token_dim": 64, "nheads": 2, "pair_repr_dim": 0, "dim_cond": 32,
+            "update_pair_repr": False, "use_tri_mult": False, "use_qkln": True,
+            "norm_type": "rmsnorm", "latent_z_dim": 8,
+        },
+        "autoencoder_config": {
+            "nn_ae": {
+                "latent_z_dim": 8, "n_residue_types": 12, "n_token_types": 9,
+                "decoder": {
+                    "nlayers": 1, "token_dim": 64, "nheads": 2, "pair_repr_dim": 32,
+                    "dim_cond": 32, "norm_type": "rmsnorm", "use_attn_pair_bias": True,
+                    "use_tri_mult": True, "tri_mult_c": 16, "pair_write": "sum",
+                    "feats_seq": ["token_type", "ca_coors_nm", "local_latents", "cond_residue_type"],
+                },
+            }
+        },
+    }), encoding="utf-8")
+    cfg_out = tmp_path / "dump_feats_seq"
+    r = subprocess.run(
+        [str(exe), str(slot_in), f"--int8={blob_dir}", "--f32", f"--dump-sample={cfg_out}"],
+        cwd=tmp_path, capture_output=True, text=True, timeout=60,
+    )
+    assert r.returncode == 0, f"feats_seq bundle decoder failed: {r.stderr[-400:]}"
+    cfg_logits = _read_f32(cfg_out / "dlogits.f32")
+    max_d = max(abs(a - b) for a, b in zip(ref_logits, cfg_logits))
+    assert max_d < 1e-5, f"feats_seq bundle decoder drifted from canonical: max|d|={max_d}"
+
+
+@pytest.mark.skipif(not GPU_ENABLED, reason="set COLABFOLD_GPU_TESTS=1 for GPU verification")
+def test_gpu_rfd4p_decoder_ambiguous_two_creators_and_partial_lock(tmp_path: Path) -> None:
+    """Two unnamed creator tables matching both assignments fail fast; locking either role disambiguates."""
+    exe = ROOT / "cf-rfd4p"
+    if not exe.exists():
+        pytest.skip("cf-rfd4p not built")
+
+    # ntt=6, nres=8, ttdim=8 (len=48), seqdim=6 (len=48): both (a=tt,b=seq) and (a=seq,b=tt) sum to remDim=14.
+    amb_in, amb_w = _build_synthetic_decoder_case(
+        tmp_path / "ambig_two", ntt=6, nres=8, ttdim=8, seqdim=6,
+    )
+    r = subprocess.run(
+        [str(exe), str(amb_in), f"--weights={amb_w}", "--f32"],
+        cwd=tmp_path, capture_output=True, text=True, timeout=60,
+    )
+    assert r.returncode != 0, "expected fail-fast on ambiguous two unnamed decoder creator tables"
+    assert "ambiguous" in r.stderr.lower(), r.stderr[-400:]
+
+    # Providing ONLY meta/decSeqCreator (or ONLY meta/decTtCreator) locks that role and infers the other.
+    outs: dict[str, list[float]] = {}
+    for tag, extra in (
+        ("both", {"meta/decTtCreator": 2, "meta/decSeqCreator": 3}),
+        ("only_seq", {"meta/decSeqCreator": 3}),
+        ("only_tt", {"meta/decTtCreator": 2}),
+    ):
+        in_dir, w_dir = _build_synthetic_decoder_case(
+            tmp_path / f"partial_{tag}", ntt=6, nres=8, ttdim=8, seqdim=6, meta_extra=extra,
+        )
+        out_dir = tmp_path / f"dump_partial_{tag}"
+        r = subprocess.run(
+            [str(exe), str(in_dir), f"--weights={w_dir}", "--f32", f"--dump-sample={out_dir}"],
+            cwd=tmp_path, capture_output=True, text=True, timeout=60,
+        )
+        assert r.returncode == 0, f"{tag} failed: {r.stderr[-400:]}"
+        outs[tag] = _read_f32(out_dir / "dlogits.f32")
+        assert all(math.isfinite(v) for v in outs[tag])
+
+    assert outs["only_seq"] == outs["both"], "locking only meta/decSeqCreator did not infer token_type creator"
+    assert outs["only_tt"] == outs["both"], "locking only meta/decTtCreator did not infer seq creator"
