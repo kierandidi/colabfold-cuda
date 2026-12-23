@@ -1301,8 +1301,9 @@ inline EncoderOut prepareEncoder(const std::string& E, const std::string& refPre
   float* cond = perAtomConditioning(refPrefix, (int)atoms);
   o.qCond = scratch<float>(E + ".qCond", qRows * C);
   convert(t2q, cond, o.qCond, C);
+  const float* liveMask = M.has("batch.predDenseAtomMask") ? Fdev("batch.predDenseAtomMask") : Fdev("batch.refMask");
   o.qMask = scratch<float>(E + ".qMask", qRows);
-  convert(t2q, Fdev("batch.refMask"), o.qMask, 1);
+  convert(t2q, liveMask, o.qMask, 1);
   o.qStart = o.qCond;
   const bool chai = M.flag("trunk.dialect.chaiAtomStack");
   // (chai separates them in the target_feat encoder too, which has no trunk term: there its conditioning is
@@ -1579,13 +1580,14 @@ inline void encoderStep(const std::string& E, EncoderOut& o, const float* atomPo
   // a sample, written and read again every step (96 MB at 261 tokens and five samples)
   size_t rows = (size_t)sh.tokens * NS;
   o.tokenAct = scratch<float>(E + ".tokenAct", rows * o.perToken);
+  const float* liveMask = M.has("batch.predDenseAtomMask") ? Fdev("batch.predDenseAtomMask") : Fdev("batch.refMask");
   if ((o.perToken & 3) == 0 && (o.perToken >> 2) <= 1024) {
     aggregateGatherK<<<(unsigned)rows, (unsigned)(o.perToken >> 2), 0, STREAM>>>(projected, q2t.idx, q2t.mask,
-      Fdev("batch.refMask"), o.tokenAct, rows, sh.tokens, sh.dense, o.perToken, q1, snProj);
+      liveMask, o.tokenAct, rows, sh.tokens, sh.dense, o.perToken, q1, snProj);
   } else {
     size_t aggrWork = (o.perToken & 3) == 0 ? rows * (o.perToken >> 2) : rows * o.perToken;
     aggregateGatherK<<<blocks(aggrWork), 256, 0, STREAM>>>(projected, q2t.idx, q2t.mask,
-      Fdev("batch.refMask"), o.tokenAct, rows, sh.tokens, sh.dense, o.perToken, q1, snProj);
+      liveMask, o.tokenAct, rows, sh.tokens, sh.dense, o.perToken, q1, snProj);
   }
 }
 inline EncoderOut atomEncoder(const std::string& E, const std::string& refPrefix, const float* trunkSingle,
@@ -1620,8 +1622,9 @@ __global__ void targetFeatK(const int* aatype, const float* profile, const float
 // concatenation
 __global__ void targetFeatSumK(float* tf, const int* aatype, const float* profile, const float* delMean,
                                const int* isDna, const int* isRna, const int* isLigand, const int* isModified,
-                               const float* wRes, const float* wProf, const float* wMol, const float* wMethod,
-                               const float* wMod, const float* dnRes, const float* dnProf, int method, int tokens, int C) {
+                               const float* cyclicPeriod, const float* wRes, const float* wProf, const float* wMol,
+                               const float* wCyclic, const float* wMethod, const float* wMod, const float* dnRes,
+                               const float* dnProf, int method, int tokens, int C) {
   size_t t = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (t >= (size_t)tokens * C) return;
   int token = (int)(t / C), c = (int)(t % C);
@@ -1635,9 +1638,13 @@ __global__ void targetFeatSumK(float* tf, const int* aatype, const float* profil
   // (a flag the batch does not carry is false everywhere)
   int mol = isLigand && isLigand[token] ? 3 : isRna && isRna[token] ? 2 : isDna && isDna[token] ? 1 : 0;
   v += wMol[mol * C + c];
+  if (cyclicPeriod && wCyclic) {
+    float cyc = cyclicPeriod[token];
+    if (cyc > 0.f) v += fminf(cyc, 1.f) * wCyclic[c];
+  }
   v += wMethod[method * C + c];                 // x-ray diffraction (1) unless the batch says (Boltz's affinity pass: "other", 4)
   v += wMod[(isModified && isModified[token] ? 1 : 0) * C + c];
-  tf[t] += v;                                   // cyclic: no cyclic chains, so its term is zero
+  tf[t] += v;
 }
 inline const int* flagDev(const std::string& k) { return M.has(k) ? Idev(k) : nullptr; }
 // chai-1's token features (af3-any-model model.py, create_target_feat_embedding): one_hot(aatype, 31) W + b
@@ -1732,15 +1739,18 @@ inline float* buildTargetFeat(const std::string& plmOut = {}) {
     int C = 384;
     float* tf = scratch<float>("targetFeat", (size_t)tokens * C);
     CK(cudaMemcpyAsync(tf, e.tokenAct, (size_t)tokens * C * 4, cudaMemcpyDeviceToDevice, STREAM));
+    const float* cyc = M.has("batch.cyclicPeriod") ? Fdev("batch.cyclicPeriod")
+                     : (M.has("batch.cyclic_period") ? Fdev("batch.cyclic_period") : nullptr);
     targetFeatSumK<<<blocks((size_t)tokens * C), 256, 0, STREAM>>>(tf, Idev("batch.aatype"), Fdev("batch.profile"),
       Fdev("batch.deletionMean"), flagDev("batch.isDna"), flagDev("batch.isRna"), flagDev("batch.isLigand"), flagDev("batch.isModified"),
-      W(S + "resType"), W(S + "msaProfile"), W(S + "molType"), W(S + "method"), W(S + "modified"),
+      cyc, W(S + "resType"), W(S + "msaProfile"), W(S + "molType"), hasW(S + "cyclic") ? W(S + "cyclic") : nullptr,
+      W(S + "method"), W(S + "modified"),
       hasW(S + "dnResType") ? W(S + "dnResType") : nullptr, hasW(S + "dnMsaProfile") ? W(S + "dnMsaProfile") : nullptr,
       M.has("batch.method") ? (int)M.meta("batch.method") : 1, tokens, C);
     return tf;
   }
   // (the width the trunk's projections were read at: 447, or 449 with the DNA unknown's rows joined on)
-  const bool dn = M.flag("trunk.dialect.targetDnClass");
+  const bool dn = M.flag("trunk.dialect.targetDnClass") || (int)M.meta("trunk.embedder.targetFeatWidth") == 449;
   const int F = 447 + (dn ? 2 : 0);
   if ((int)M.meta("trunk.embedder.targetFeatWidth") != F) {
     fprintf(stderr, "target_feat is %d columns and the trunk reads %d\n", F, (int)M.meta("trunk.embedder.targetFeatWidth")); lfExit(1);

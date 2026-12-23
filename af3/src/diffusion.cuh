@@ -311,7 +311,7 @@ inline Conditioning diffusionConditioning(const float* trunkSingle, const float*
     // [trunk single | target_feat]; the openfold3 lineage pads two always-zero columns (unknown DNA,
     // after the restype and the profile blocks) - free before a linear, not before this LayerNorm. Under
     // targetDnClass target_feat carries those two itself, at its end (columns 447, 448), and they fill the pads
-    bool pad = M.flag("trunk.dialect.padSingleCondUnknownDna"), dn = M.flag("trunk.dialect.targetDnClass");
+    bool pad = M.flag("trunk.dialect.padSingleCondUnknownDna"), dn = M.flag("trunk.dialect.targetDnClass") || F == 449;
     if (dn && (!pad || F != 449)) { fprintf(stderr, "single conditioning: a DNA-unknown target_feat is 449 wide into two padded columns, not %d%s\n", F, pad ? "" : " unpadded"); lfExit(1); }
     int sw = Cst + F + (pad && !dn ? 2 : 0);
     if (lenW(P + ".singleCondInitialNormScale") != (size_t)sw) {

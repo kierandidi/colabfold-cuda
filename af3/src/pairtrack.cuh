@@ -1110,9 +1110,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
   if ((size_t)2 * HW * C != lenW(pre + ".projection") || HW <= 0) {
     fprintf(stderr, "%s.projection has %zu elements, not C %d x 2H\n", pre.c_str(), lenW(pre + ".projection"), C); lfExit(1);
   }
-  if (HW != C && (mg::splitting(pair) || TIGHT_STACK)) {
-    fprintf(stderr, "%s: a triangle %d wide on a %d-channel pair runs unsharded and with room only\n", pre.c_str(), HW, C); lfExit(1);
-  }
+  if (HW != C) releaseScratch({ "trib." });
   // a, b and their product live in a PADDED np x np space per channel, np a multiple of 8, the
   // padding zero: the contraction is unchanged and cuBLAS's GEMM runs twice as fast on an aligned
   // size (1044: 5.4 against 2.7 ms the pair of them; 522 the same). A multiple of 8 is enough for

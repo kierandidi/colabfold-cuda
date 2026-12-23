@@ -843,6 +843,33 @@ inline void linearPlanes(const T* X, T* Y, size_t rows, int in, int out, const s
                   CUBLAS_GEMM_DEFAULT));
 }
 
+// Add channel-major bias `b[c]` onto `planes[c * stride + p]` for `p < rows, c < C`.
+template <class T>
+__global__ void addPlaneBiasK(T* __restrict__ planes, const float* __restrict__ b, size_t rows,
+                              size_t stride, int C) {
+  size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= rows * (size_t)C) return;
+  const int c = (int)(i / rows);
+  const size_t p = i - (size_t)c * rows;
+  const size_t idx = (size_t)c * stride + p;
+  planes[idx] = (T)((float)planes[idx] + __ldg(b + c));
+}
+template <class T>
+inline void addPlaneBias(T* planes, const float* b, size_t rows, size_t stride, int C) {
+  addPlaneBiasK<T><<<blocks(rows * (size_t)C), 256, 0, STREAM>>>(planes, b, rows, stride, C);
+}
+template <class T>
+__global__ void addBiasTK(T* __restrict__ y, const float* __restrict__ b, size_t rows, int C) {
+  size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= rows * (size_t)C) return;
+  y[i] = (T)((float)y[i] + __ldg(b + (i % (size_t)C)));
+}
+template <class T>
+inline void addBiasT(T* y, const float* b, size_t rows, int C) {
+  if constexpr (std::is_same_v<T, float>) addBias(y, b, rows, C);
+  else addBiasTK<T><<<blocks(rows * (size_t)C), 256, 0, STREAM>>>(y, b, rows, C);
+}
+
 // ---------------------------------------------------------------- channel planes
 
 // The triangle's gating, in plane layout and in one launch: `a = aP * sigmoid(aG) * mask` and

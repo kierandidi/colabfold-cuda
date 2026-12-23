@@ -36,7 +36,7 @@ static std::string readText(const std::string& path) {
 }
 
 struct Opts { std::string dir, oracle, out = "fold.pdb"; uint64_t seed = 0; int samples = 5; int steps = 200;
-              double stepScale = -1; int passes = 4; std::string sampler = "edm", potentials;
+              double stepScale = -1; int passes = 4; int resamplingGroupSize = 0; std::string sampler = "edm", potentials;
               bool defaults = false, samplesGiven = false, seedGiven = false; };
 
 // ---- steering: the input's tables (steer/*, steering-tables.js's, the featuriser's --steering) as steer.h reads them
@@ -100,6 +100,9 @@ static be2steer::Tables steerTables() {
 // the steered samplers with this port's denoiser: every particle through one call (BATCH_SAMPLES at a time), the
 // draws this port's own (a seeded mt19937 per particle, as the plain sampler's; one more for the resampling)
 static std::vector<std::vector<float>> steeredFold(const Denoiser& d, const SamplerSettings& ss, const Opts& o, int n,
+                                                   uint64_t seed,
+                                                   const std::vector<std::vector<float>>* companions = nullptr,
+                                                   bool centreEnd = true,
                                                    const std::function<Denoiser()>& exact = nullptr) {
   using namespace be2steer;
   const int N = d.N;
@@ -109,8 +112,8 @@ static std::vector<std::vector<float>> steeredFold(const Denoiser& d, const Samp
   hostTables(t, specs);
   std::vector<double> mask(t.pad.begin(), t.pad.end());
   std::vector<std::mt19937_64> rng;
-  for (int p = 0; p < n; ++p) rng.emplace_back(o.seed * 1000003ull + (uint64_t)p);
-  std::mt19937_64 resampling(o.seed * 1000003ull + 7919ull);
+  for (int p = 0; p < n; ++p) rng.emplace_back(seed * 1000003ull + (uint64_t)p);
+  std::mt19937_64 resampling(seed * 1000003ull + 7919ull);
   std::normal_distribution<double> Nd(0, 1);
   Draws draws;
   draws.x0 = [&] {
@@ -134,23 +137,46 @@ static std::vector<std::vector<float>> steeredFold(const Denoiser& d, const Samp
     return u;
   };
   const size_t per = (size_t)N * 3;
+  Particles comp;
+  if (companions) {
+    comp.resize(n, std::vector<double>(per));
+    for (int p = 0; p < n; ++p)
+      for (size_t i = 0; i < per; ++i) comp[p][i] = (*companions)[p][i];
+  }
   const int batch = std::max(1, std::min(n, BATCH_SAMPLES));
   float* dx = dalloc(per * batch); float* dd = dalloc(per * batch);
-  std::vector<float> hx(per * batch), hd(per * batch);
+  float* dc = companions ? dalloc(per * batch) : nullptr;
+  std::vector<float> hx(per * batch), hd(per * batch), hc(companions ? per * batch : 0);
   double denoiseMs = 0;
-  Denoise denoiser = [&](const Particles& xs, double sigma, const Particles*) {
+  Denoise denoiser = [&](const Particles& xs, double sigma, const Particles* c) {
     auto t0 = std::chrono::steady_clock::now();
     Particles out(xs.size(), std::vector<double>(per));
     for (size_t p0 = 0; p0 < xs.size(); p0 += batch) {
       const int b = (int)std::min<size_t>(batch, xs.size() - p0);
-      for (int k = 0; k < b; ++k) for (size_t i = 0; i < per; ++i) hx[per * k + i] = (float)xs[p0 + k][i];
+      for (int k = 0; k < b; ++k) {
+        for (size_t i = 0; i < per; ++i) hx[per * k + i] = (float)xs[p0 + k][i];
+        if (c) for (size_t i = 0; i < per; ++i) hc[per * k + i] = (float)(*c)[p0 + k][i];
+      }
       CK(cudaMemcpyAsync(dx, hx.data(), per * b * 4, cudaMemcpyHostToDevice, STREAM));
-      denoise(d, dx, (float)sigma, dd, nullptr, b);
+      if (c) CK(cudaMemcpyAsync(dc, hc.data(), per * b * 4, cudaMemcpyHostToDevice, STREAM));
+      denoise(d, dx, (float)sigma, dd, c ? dc : nullptr, b);
       CK(cudaMemcpyAsync(hd.data(), dd, per * b * 4, cudaMemcpyDeviceToHost, STREAM));
       CK(cudaStreamSynchronize(STREAM));
       for (int k = 0; k < b; ++k) for (size_t i = 0; i < per; ++i) out[p0 + k][i] = hd[per * k + i];
     }
     denoiseMs += ms(t0);
+    return out;
+  };
+  auto finish = [&](const Particles& x) {
+    std::vector<float> fmask(mask.begin(), mask.end());
+    std::vector<std::vector<float>> out;
+    out.reserve(x.size());
+    for (auto& v : x) {
+      std::vector<float> f(v.begin(), v.end());
+      if (centreEnd) centreMasked(f, fmask);
+      else for (int a = 0; a < N; ++a) if (!fmask[a]) f[a * 3] = f[a * 3 + 1] = f[a * 3 + 2] = 0.f;
+      out.push_back(std::move(f));
+    }
     return out;
   };
   if (o.sampler == "edm_fkc") {
@@ -160,18 +186,23 @@ static std::vector<std::vector<float>> steeredFold(const Denoiser& d, const Samp
     size_t held = 0;
     Denoiser de = exact ? exact() : Denoiser{};
     const Denoiser& dv = exact ? de : d;
-    DenoiseGrad withGrad = [&](const Particles& xs, double sigma, const Particles*, double tHat) {
+    DenoiseGrad withGrad = [&](const Particles& xs, double sigma, const Particles* c, double tHat) {
       auto t0 = std::chrono::steady_clock::now();
       DenoisedGrad r;
       const StepParams prm = stepParameters(tHat, specs);
       const std::vector<double> ones(specs.size(), 1.0);
       float* xd = dalloc(per);
-      std::vector<float> hxf(per);
+      float* cd = c ? dalloc(per) : nullptr;
+      std::vector<float> hxf(per), hcf(c ? per : 0);
       for (size_t p = 0; p < xs.size(); ++p) {
         for (size_t i = 0; i < per; ++i) hxf[i] = (float)xs[p][i];
         CK(cudaMemcpyAsync(xd, hxf.data(), per * 4, cudaMemcpyHostToDevice, STREAM));
+        if (c) {
+          for (size_t i = 0; i < per; ++i) hcf[i] = (float)(*c)[p][i];
+          CK(cudaMemcpyAsync(cd, hcf.data(), per * 4, cudaMemcpyHostToDevice, STREAM));
+        }
         double up = 0;
-        be2vjp::VjpResult v = be2vjp::denoiseVjp(dv, xd, sigma, nullptr, nullptr, [&](const std::vector<float>& den) {
+        be2vjp::VjpResult v = be2vjp::denoiseVjp(dv, xd, sigma, nullptr, cd, [&](const std::vector<float>& den) {
           std::vector<double> dd(den.begin(), den.end()), gD(per, 0.0);
           auto e = energies(dd.data(), t, prm, specs, gD.data(), &ones);
           for (double v : e) up = up + v;
@@ -184,43 +215,35 @@ static std::vector<std::vector<float>> steeredFold(const Denoiser& d, const Samp
         held = std::max(held, v.bytes);
       }
       CK(cudaFree(xd));
+      if (cd) CK(cudaFree(cd));
       vjpMs += ms(t0);
       return r;
     };
-    FkcSettings fo; fo.steps = ss.steps;
+    FkcSettings fo; fo.steps = ss.steps; fo.groupSize = o.resamplingGroupSize;
     auto t0 = std::chrono::steady_clock::now();
     int nonFinite = -1;
-    Particles x = fkcSample(withGrad, t, mask, n, draws, fo, specs, nullptr, nullptr, &nonFinite);
+    Particles x = fkcSample(withGrad, t, mask, n, draws, fo, specs, companions ? &comp : nullptr, nullptr, &nonFinite);
     printf("steered (edm_fkc, %zu potentials): the denoiser and its VJP %.1f ms (%.2f GB a tape), the host %.1f ms%s\n",
            specs.size(), vjpMs, held / 1e9, ms(t0) - vjpMs,
            nonFinite >= 0 ? (", a NON-FINITE weight from step " + std::to_string(nonFinite)).c_str() : "");
     be2vjp::ARENA.release();
     if (exact) freeDenoiser(de);
-    CK(cudaFree(dx)); CK(cudaFree(dd));
-    std::vector<float> fmask(mask.begin(), mask.end());
-    std::vector<std::vector<float>> out;
-    for (auto& v : x) { std::vector<float> f(v.begin(), v.end()); centreMasked(f, fmask); out.push_back(f); }
-    return out;
+    CK(cudaFree(dx)); CK(cudaFree(dd)); if (dc) CK(cudaFree(dc));
+    return finish(x);
   }
   SteerSettings so;
   so.steps = ss.steps; so.stepScale = ss.stepScale; so.noiseScale = ss.noiseScale; so.gamma0 = ss.gamma0; so.gammaMin = ss.gammaMin;
   so.resamplingInterval = o.sampler == "edm_fk" ? 3 : 0;
+  so.groupSize = o.resamplingGroupSize;
   auto t0 = std::chrono::steady_clock::now();
-  Particles x = steeredSample(denoiser, t, mask, n, draws, so, specs);
+  Particles x = steeredSample(denoiser, t, mask, n, draws, so, specs, companions ? &comp : nullptr);
   const double total = ms(t0);
   printf("steered (%s, %zu potentials): the denoiser %.1f ms, the host %.1f ms (FK energies %.1f, guidance %.1f,"
          " realignment %.1f)\n", o.sampler.c_str(), specs.size(), denoiseMs, total - denoiseMs, STEER_TIMES.energies,
          STEER_TIMES.guidance, STEER_TIMES.align);
   STEER_TIMES = {};
-  CK(cudaFree(dx)); CK(cudaFree(dd));
-  std::vector<float> fmask(mask.begin(), mask.end());
-  std::vector<std::vector<float>> out;
-  for (auto& v : x) {
-    std::vector<float> f(v.begin(), v.end());
-    centreMasked(f, fmask);
-    out.push_back(f);
-  }
-  return out;
+  CK(cudaFree(dx)); CK(cudaFree(dd)); if (dc) CK(cudaFree(dc));
+  return finish(x);
 }
 
 
@@ -482,14 +505,35 @@ static int foldInput(const Opts& given) {
     ss.stepScale = o.stepScale > 0 ? o.stepScale : equilibrium || chain ? 1.0 : 1.5;
     std::vector<std::vector<float>> out;
     if (o.sampler != "edm") {
-      if (chain) {
-        fprintf(stderr, "Error: BioEmu2 propagation runs unsteered here; use the edm sampler to propagate\n");
+      if (chain > 1 && (o.sampler == "edm_fk" || o.sampler == "edm_fkc")) {
+        fprintf(stderr, "Error: BioEmu2 multi-step propagation does not support resampling samplers (%s); use edm or edm_gd\n", o.sampler.c_str());
         freeDenoiser(d); for (float* p : {sInputs, s, z}) if (p) CK(cudaFree(p)); releaseScratch();
         return 1;
       }
+      auto exactFn = FAST_PATH ? std::function<Denoiser()>([&] {
+        return be2vjp::exactContext(s, z, sInputs, Si); }) : nullptr;
       try {
-        out = steeredFold(d, ss, o, o.samples, FAST_PATH ? std::function<Denoiser()>([&] {
-          return be2vjp::exactContext(s, z, sInputs, Si); }) : nullptr);
+        if (chain) {
+          std::vector<float> x0(M.f("x0"), M.f("x0") + (size_t)N * 3);
+          std::vector<float> mask(N);
+          { const int* m = M.i("atom_mask"); for (int a = 0; a < N; ++a) mask[a] = m[a] ? 1.f : 0.f; }
+          std::vector<std::vector<float>> prev(o.samples, x0);
+          std::vector<std::vector<std::vector<float>>> frames(o.samples);
+          for (int k = 0; k < chain; ++k) {
+            std::vector<std::vector<float>> comps = prev;
+            for (auto& c : comps) centreMasked(c, mask);
+            std::vector<std::vector<float>> end = steeredFold(d, ss, o, o.samples, o.seed * 7919ull + (uint64_t)k, &comps, false, exactFn);
+            for (int p = 0; p < o.samples; ++p) {
+              rigidAlign(end[p], prev[p], mask, N);
+              for (int a = 0; a < N; ++a) if (!mask[a]) end[p][a * 3] = end[p][a * 3 + 1] = end[p][a * 3 + 2] = 0.f;
+              frames[p].push_back(end[p]);
+              prev[p] = std::move(end[p]);
+            }
+          }
+          for (auto& tr : frames) for (auto& f : tr) out.push_back(std::move(f));
+        } else {
+          out = steeredFold(d, ss, o, o.samples, o.seed, nullptr, true, exactFn);
+        }
       } catch (const std::exception& e) {
         fprintf(stderr, "Error: %s\n", e.what());
         freeDenoiser(d); for (float* p : {sInputs, s, z}) if (p) CK(cudaFree(p)); releaseScratch();
@@ -546,6 +590,9 @@ static int flagInto(const std::string& f, Opts& o) {
   else if (!f.compare(0, 9, "--passes=")) { if (!strictIntFlag("--passes", f.c_str() + 9, o.passes, 1, 1000)) return -1; }
   else if (!f.compare(0, 10, "--sampler=")) o.sampler = f.substr(10);
   else if (!f.compare(0, 13, "--potentials=")) o.potentials = f.substr(13);
+  else if (!f.compare(0, 24, "--resampling-group-size=")) {
+    if (!strictIntFlag("--resampling-group-size", f.c_str() + 24, o.resamplingGroupSize, 1, 100000)) return -1;
+  }
   // (the worker's protocol asks every port to stream what it has: BioEmu2 has no intermediate result, so nothing is
   // written there - said, not dropped)
   else if (!f.compare(0, 9, "--frames=")) printf("bioemu2: --frames streams nothing - a sample is written when it is done\n");
@@ -560,6 +607,11 @@ static bool optsValid(Opts& o) {
   if (o.steps < 2) { fprintf(stderr, "BioEmu2 samples with at least 2 steps, got %d\n", o.steps); return false; }
   if (o.sampler != "edm" && o.sampler != "edm_gd" && o.sampler != "edm_fk" && o.sampler != "edm_fkc") {
     fprintf(stderr, "Error: BioEmu2 sampler %s: edm, edm_gd, edm_fk or edm_fkc\n", o.sampler.c_str());
+    return false;
+  }
+  if (o.resamplingGroupSize > 0 && o.samples > 0 && (o.sampler == "edm_fk" || o.sampler == "edm_fkc") &&
+      o.samples % o.resamplingGroupSize != 0) {
+    fprintf(stderr, "Error: --resampling-group-size=%d must divide --samples=%d\n", o.resamplingGroupSize, o.samples);
     return false;
   }
   return true;
@@ -609,7 +661,7 @@ static int foldMain(int argc, char** argv) {
         if (int r = flagInto(f, j)) { if (r < 0) return 1; continue; }
         if (int p = jobPrecisionFlag(f, !fast)) { if (p < 0) return 1; continue; }   // (--f32 as the server's; common.cuh)
         fprintf(stderr, "%s: not a flag a served fold takes - a job sets the fold's own settings (--out, --seed, --steps, "
-                        "--samples, --step-scale, --passes, --sampler, --potentials); the rest are the server's, given when "
+                        "--samples, --step-scale, --passes, --sampler, --potentials, --resampling-group-size); the rest are the server's, given when "
                         "it starts\n", f.c_str());
         return 1;
       }

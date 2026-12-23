@@ -136,7 +136,9 @@ __global__ void tmInterfaceK(const float* logits, size_t rows, size_t r0, int L,
   int lane = threadIdx.x & 31;
   if (r >= rows) return;
   const size_t p = r0 + r;
-  const float d0 = d0s[chainOf[p / L] * nc + chainOf[p % L]];
+  const int ca = chainOf[p / L], cb = chainOf[p % L];
+  if (ca < 0 || cb < 0) { if (lane == 0) out[p] = 0.0; return; }
+  const float d0 = d0s[ca * nc + cb];
   const float* l = logits + r * 64;
   float l0 = l[lane], l1 = l[lane + 32], mx = fmaxf(l0, l1);
   for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(~0u, mx, o));
@@ -151,12 +153,14 @@ __global__ void tmInterfaceK(const float* logits, size_t rows, size_t r0, int L,
   if (lane == 0) out[p] = t / s;
 }
 // the predicted TM-score from the per-pair terms: the best row's mean (over the other chains' columns for the interface)
-static float tmFromTerms(const std::vector<double>& tm, int L, const std::vector<int>& asym, bool interface) {
+static float tmFromTerms(const std::vector<double>& tm, int L, const std::vector<int>& asym,
+                         const std::vector<float>& seqMask, bool interface) {
   float best = 0;
   for (int i = 0; i < L; ++i) {
+    if (seqMask[i] <= 0.f) continue;
     double sum = 0, count = 0;
     for (int j = 0; j < L; ++j) {
-      if (interface && asym[i] == asym[j]) continue;
+      if (seqMask[j] <= 0.f || (interface && asym[i] == asym[j])) continue;
       sum += tm[(size_t)i * L + j]; count += 1;
     }
     if (count > 0) best = std::max(best, (float)(sum / (count + 1e-8)));
@@ -562,7 +566,7 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
   // on it is captured once as a CUDA graph and replayed (a pass is ~6000 launches)
   auto rest = [&](bool check, int pass) {
     memReport("embedded");
-    if (multimer) templateEmbedding(t.pair, t.pairMask, L, t.pairOnes);
+    if (multimer) templateEmbedding(t.pair, t.pairMask, L, t.pairOnes, Idev("asym_id"));
     else if (monomerTemplates) templateEmbeddingMonomer(t.pair, t.pairMask, L, templates, t.pairOnes, tmpl);
     if (tight) releaseScratch({ "tmpl.", "mtmpl." });      // (the triangle, attention and transition buffers cannot reuse these slots)
     if (t.T > 0) {
@@ -731,10 +735,12 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
   };
   std::vector<float> previous37, seqMask;
   double converged = -1; int ran = passes;
-  if (TOLERANCE > 0 && !warm) seqMask = std::vector<float>(M.f("seq_mask"), M.f("seq_mask") + L);
+  if (!warm) seqMask = std::vector<float>(M.f("seq_mask"), M.f("seq_mask") + L);
+  else seqMask.assign(L, 1.f);
+  int realL = 0; for (float m : seqMask) realL += m > 0.f;
   auto tapPass = [&](int pass) {
     if (!tapPasses) return;
-    float d0 = 1.24f * std::cbrt((float)std::max(L, 19) - 15.f) - 1.8f;
+    float d0 = 1.24f * std::cbrt((float)std::max(realL, 19) - 15.f) - 1.8f;
     float* paeF = scratch<float>("tap.pae", pairs); float* tmF = scratch<float>("tap.tm", pairs);
     if (AF2_TIGHT) paeChunked(t.pair, L, [&](const float* lg, size_t r0, size_t r) {
       paeTmK<<<(unsigned)((r + 7) / 8), 256, 0, STREAM>>>(lg, r, d0, paeF + r0, tmF + r0);
@@ -773,17 +779,27 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
         double s = 0, e = 0; for (int b = 0; b < 50; ++b) { double p = std::exp(l[b] - mx); s += p; e += p * (b + 0.5) * 2; }
         plddt[i] = (float)(e / s);
       }
-      double mean = 0; for (float v : plddt) mean += v / L;
+      double meanSum = 0, meanN = 0;
+      for (int i = 0; i < L; ++i) if (seqMask[i] > 0.f) { meanSum += plddt[i]; meanN += 1.0; }
+      double mean = meanN > 0 ? meanSum / meanN : 0.0;
       auto tmScore = [&](bool interface) {
         double best = 0;
         for (int i = 0; i < L; ++i) {
+          if (seqMask[i] <= 0.f) continue;
           double sum = 0, n = 0;
-          for (int j = 0; j < L; ++j) { if (interface && hAsym[i] == hAsym[j]) continue; sum += tm[(size_t)i * L + j]; n += 1; }
+          for (int j = 0; j < L; ++j) {
+            if (seqMask[j] <= 0.f || (interface && hAsym[i] == hAsym[j])) continue;
+            sum += tm[(size_t)i * L + j]; n += 1;
+          }
           if (n > 0) best = std::max(best, sum / (n + 1e-8));
         }
         return best;
       };
-      bool chains = false; for (int i = 1; i < L; ++i) chains |= hAsym[i] != hAsym[0];
+      int firstChain = -1; bool chains = false;
+      for (int i = 0; i < L; ++i) if (seqMask[i] > 0.f) {
+        if (firstChain < 0) firstChain = hAsym[i];
+        else if (hAsym[i] != firstChain) chains = true;
+      }
       double ptm = tmScore(false), iptm = chains ? tmScore(true) : -1;
       std::vector<float> now(pos, pos + (size_t)L * 37 * 3);
       char said[160];
@@ -888,16 +904,16 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
   std::vector<float> centres(50); for (int b = 0; b < 50; ++b) centres[b] = (b + 0.5f) * 2.f;
   std::vector<float> plddt = expectation(pl, L, 50, centres);
   std::vector<int> asym(L); CK(cudaMemcpy(asym.data(), Idev("asym_id"), L * 4, cudaMemcpyDeviceToHost));
-  bool chains = false; for (int i = 1; i < L; ++i) chains |= asym[i] != asym[0];
   std::vector<float> pae;          // the expected PAE a pair
   float ptm, iptm;
   ptm::Chains chainScores;   // chain_ptm, chain_iptm, chain_pair_iptm: AF3's, off its interface term (every AF2 token a residue: every one an anchor)
-  const ptm::Layout chainLayout = ptm::layout(asym.data(), nullptr, L);
+  const ptm::Layout chainLayout = ptm::layout(asym.data(), seqMask.data(), L);
+  bool chains = chainLayout.nc() > 1;
   {
-    float d0 = 1.24f * std::cbrt((float)std::max(L, 19) - 15.f) - 1.8f;
+    float d0 = 1.24f * std::cbrt((float)std::max(realL, 19) - 15.f) - 1.8f;
     float* pe = scratch<float>("head.paeE", pairs); double* tt = scratch<double>("head.tmT", pairs);
     const int nc = chainLayout.nc();
-    std::vector<float> d0s((size_t)nc * nc);
+    std::vector<float> d0s((size_t)std::max(nc, 1) * std::max(nc, 1), 1.f);
     for (int a = 0; a < nc; ++a)
       for (int b = 0; b < nc; ++b) d0s[(size_t)a * nc + b] = (float)ptm::d0(a == b ? chainLayout.count[a] : chainLayout.count[a] + chainLayout.count[b]);
     int* chainOfD = scratch<int>("head.chainOf", L); float* d0sD = scratch<float>("head.chainD0", d0s.size());
@@ -917,12 +933,14 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
     pae = download(pe, pairs);
     std::vector<double> tm(pairs);
     CK(cudaMemcpy(tm.data(), tt, pairs * 8, cudaMemcpyDeviceToHost));
-    ptm = tmFromTerms(tm, L, asym, false);
-    iptm = chains ? tmFromTerms(tm, L, asym, true) : NAN;
+    ptm = tmFromTerms(tm, L, asym, seqMask, false);
+    iptm = chains ? tmFromTerms(tm, L, asym, seqMask, true) : NAN;
     CK(cudaMemcpy(tm.data(), ti, pairs * 8, cudaMemcpyDeviceToHost));
-    std::vector<double> rows((size_t)L * nc, 0.0);
-    for (int i = 0; i < L; ++i)
-      for (int j = 0; j < L; ++j) rows[(size_t)i * nc + chainLayout.of[j]] += tm[(size_t)i * L + j];
+    std::vector<double> rows((size_t)L * std::max(nc, 1), 0.0);
+    for (int i = 0; i < L; ++i) {
+      if (chainLayout.of[i] < 0) continue;
+      for (int j = 0; j < L; ++j) if (chainLayout.of[j] >= 0) rows[(size_t)i * nc + chainLayout.of[j]] += tm[(size_t)i * L + j];
+    }
     chainScores = ptm::reduceRows(rows.data(), L, chainLayout, nullptr);
   }
   if (RAW_CONFIDENCES) {
@@ -948,7 +966,7 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
     fwrite(j.data(), 1, j.size(), jf);
     fclose(jf);
   }
-  double mean = 0; for (float v : plddt) mean += v; mean /= L;
+  double mean = 0, meanN = 0; for (int i = 0; i < L; ++i) if (seqMask[i] > 0.f) { mean += plddt[i]; meanN += 1.0; } mean = meanN > 0 ? mean / meanN : 0.0;
   // the PDB
   std::vector<float> pos = download(so.pos37, (size_t)L * 37 * 3);
   std::vector<int> aatype(L), ri(L);

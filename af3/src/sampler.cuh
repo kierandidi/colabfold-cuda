@@ -12,9 +12,18 @@
 #include <mutex>
 #include <thread>
 
+struct SampleKey { uint64_t seed; uint32_t sample; };
+
 struct Normal {                 // seeded Gaussian deviates
   std::mt19937_64 gen; std::normal_distribution<double> dist{0.0, 1.0};
   explicit Normal(uint64_t seed) : gen(seed) {}
+  explicit Normal(SampleKey key) {
+    if (key.sample == 0) gen.seed(key.seed);
+    else {
+      std::seed_seq seq{(uint32_t)key.seed, (uint32_t)(key.seed >> 32), key.sample, 0x9e3779b9u};
+      gen.seed(seq);
+    }
+  }
   double operator()() { return dist(gen); }
 };
 
@@ -34,22 +43,31 @@ inline double noiseSchedule(double t, double sigmaData = 16, double sigmaMin = 0
 // single-sample run with that seed draws, and no two (seed, sample) pairs of distinct seeds below
 // 2^32 share a stream (AF3's seeds are small integers, and five samples of seeds 1 and 2 would
 // overlap under s + k).
-__device__ __forceinline__ uint64_t mix64(uint64_t z) {        // splitmix64's finaliser
+__host__ __device__ __forceinline__ uint64_t mix64(uint64_t z) {        // splitmix64's finaliser
   z += 0x9e3779b97f4a7c15ull;
   z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
   z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
   return z ^ (z >> 31);
 }
-// a standard normal from (seed, step, index): Box-Muller on two 32-bit uniforms
-__device__ __forceinline__ float gaussian(uint64_t seed, uint32_t step, uint64_t index) {
-  uint64_t h = mix64(seed * 0x2545f4914f6cdd1dull ^ mix64(((uint64_t)step << 40) ^ index));
+// a standard normal from (seed, sample, step, index): Box-Muller on two 32-bit uniforms
+__device__ __forceinline__ float gaussian(uint64_t seed, uint32_t sample, uint32_t step, uint64_t index) {
+  uint64_t tag = sample ? mix64(((uint64_t)sample << 32) ^ (uint64_t)step ^ (index * 0x9e3779b97f4a7c15ull)) : 0ull;
+  uint64_t h = mix64(seed * 0x2545f4914f6cdd1dull ^ mix64(((uint64_t)step << 40) ^ index) ^ tag);
   float u1 = ((uint32_t)h + 1.f) * 2.3283064e-10f, u2 = (uint32_t)(h >> 32) * 2.3283064e-10f;
   return sqrtf(-2.f * logf(u1)) * cospif(2.f * u2);
 }
-inline uint64_t sampleSeed(uint64_t seed, int k) { return seed + ((uint64_t)k << 32); }
-__global__ void initialNoiseK(float* x, size_t n3, const uint64_t* seeds, float scale, size_t total) {
+__device__ __forceinline__ float gaussian(uint64_t seed, uint32_t step, uint64_t index) {
+  return gaussian(seed, 0u, step, index);
+}
+inline uint64_t sampleSeed(uint64_t seed, int k) {
+  return k == 0 ? seed : mix64(seed ^ mix64(((uint64_t)(uint32_t)k << 32) | 0x9e3779b9ull));
+}
+__global__ void initialNoiseK(float* x, size_t n3, const SampleKey* seeds, float scale, size_t total) {
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < total) x[i] = scale * gaussian(seeds[i / n3], 0, i % n3);
+  if (i < total) {
+    const SampleKey key = seeds[i / n3];
+    x[i] = scale * gaussian(key.seed, key.sample, 0, i % n3);
+  }
 }
 // one block of 1024 a sample (256 left a 1044-token fold's 25k atoms at 85 us a step), a fixed
 // reduction order so the centre is the same every run
@@ -77,7 +95,7 @@ __global__ void __launch_bounds__(1024) centroidK(const float* x, const float* m
 }
 __global__ void __launch_bounds__(1024) centroidAugmentNoiseK(float* __restrict__ x, float* __restrict__ noisy,
                                                               const float* __restrict__ mask, float* __restrict__ c,
-                                                              const float* __restrict__ rot, const uint64_t* __restrict__ seeds,
+                                                              const float* __restrict__ rot, const SampleKey* __restrict__ seeds,
                                                               uint32_t step, float injected, size_t atoms,
                                                               float* __restrict__ noisyKeep = nullptr) {
   __shared__ float s[4][32];
@@ -123,7 +141,8 @@ __global__ void __launch_bounds__(1024) centroidAugmentNoiseK(float* __restrict_
   float r6 = __ldg(r + 6), r7 = __ldg(r + 7), r8 = __ldg(r + 8);
   float r9 = __ldg(r + 9), r10 = __ldg(r + 10), r11 = __ldg(r + 11);
   float c0 = ck[0], c1 = ck[1], c2 = ck[2];
-  uint64_t seed = __ldg(seeds + k);
+  uint64_t seed = __ldg(&seeds[k].seed);
+  uint32_t sampleIdx = __ldg(&seeds[k].sample);
   for (size_t i = threadIdx.x; i < atoms; i += blockDim.x) {
     bool live = __ldg(mask + i) != 0;
     float v0 = 0.f, v1 = 0.f, v2 = 0.f;
@@ -136,9 +155,9 @@ __global__ void __launch_bounds__(1024) centroidAugmentNoiseK(float* __restrict_
     xs[i * 3]     = v0;
     xs[i * 3 + 1] = v1;
     xs[i * 3 + 2] = v2;
-    float nv0 = v0 + injected * gaussian(seed, step, i * 3);
-    float nv1 = v1 + injected * gaussian(seed, step, i * 3 + 1);
-    float nv2 = v2 + injected * gaussian(seed, step, i * 3 + 2);
+    float nv0 = v0 + injected * gaussian(seed, sampleIdx, step, i * 3);
+    float nv1 = v1 + injected * gaussian(seed, sampleIdx, step, i * 3 + 1);
+    float nv2 = v2 + injected * gaussian(seed, sampleIdx, step, i * 3 + 2);
     ns[i * 3]     = nv0;
     ns[i * 3 + 1] = nv1;
     ns[i * 3 + 2] = nv2;
@@ -221,7 +240,7 @@ inline LF_TLS bool CHAI_SECOND_ORDER = false;
 //   --no-churn             its churn off
 //   --chai-second-order    two calls a step: on the exponential update the exponential Heun step (expHeun1K/2K), with
 //                          --update=euler chai-lab's sampler as written
-inline std::vector<float> sampleChai(int steps, const std::vector<uint64_t>& seeds, const std::vector<float>& mask,
+inline std::vector<float> sampleChai(int steps, const std::vector<SampleKey>& seeds, const std::vector<float>& mask,
                                      const std::function<const float*(const float*, float, const float*)>& denoiseFn,
                                      const std::function<void(const std::vector<float>&)>& onLevels,
                                      bool geometric = false, bool exponential = true, bool churnOn = true,
@@ -263,8 +282,8 @@ inline std::vector<float> sampleChai(int steps, const std::vector<uint64_t>& see
   }
   if (onLevels) onLevels(at);
   float* dX = scratch<float>("sample.x", all3);
-  uint64_t* dSeeds = scratch<uint64_t>("sample.seeds", ns);
-  CK(cudaMemcpyAsync(dSeeds, seeds.data(), ns * 8, cudaMemcpyHostToDevice, STREAM));
+  SampleKey* dSeeds = scratch<SampleKey>("sample.seeds", ns);
+  CK(cudaMemcpyAsync(dSeeds, seeds.data(), (size_t)ns * sizeof(SampleKey), cudaMemcpyHostToDevice, STREAM));
   initialNoiseK<<<blocks(all3), 256, 0, STREAM>>>(dX, n3, dSeeds, (float)levels[0], all3);
   float* dRot = scratch<float>("sample.rot", rot.size());
   CK(cudaMemcpyAsync(dRot, rot.data(), rot.size() * sizeof(float), cudaMemcpyHostToDevice, STREAM));
@@ -397,7 +416,7 @@ inline const float* inpaintMotif(const float* d, const DiffusionOptions& opt, si
   return g;
 }
 // Returns every sample's positions, sample-major [ns][atoms][3].
-inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, const std::vector<float>& mask,
+inline std::vector<float> sample(int steps, const std::vector<SampleKey>& seeds, const std::vector<float>& mask,
                                  const std::function<const float*(const float*, float, const float*)>& denoiseFn,
                                  double gamma0 = 0.8, double gammaMin = 1.0, double noiseScale = 1.003,
                                  double stepScale = 1.5,
@@ -478,8 +497,8 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
     }
   }
   float* dX = scratch<float>("sample.x", all3);
-  uint64_t* dSeeds = scratch<uint64_t>("sample.seeds", ns);
-  CK(cudaMemcpyAsync(dSeeds, seeds.data(), ns * 8, cudaMemcpyHostToDevice, STREAM));
+  SampleKey* dSeeds = scratch<SampleKey>("sample.seeds", ns);
+  CK(cudaMemcpyAsync(dSeeds, seeds.data(), (size_t)ns * sizeof(SampleKey), cudaMemcpyHostToDevice, STREAM));
   initialNoiseK<<<blocks(all3), 256, 0, STREAM>>>(dX, n3, dSeeds, (float)levels[0], all3);
   float* dRot = scratch<float>("sample.rot", rot.size());
   CK(cudaMemcpyAsync(dRot, rot.data(), rot.size() * sizeof(float), cudaMemcpyHostToDevice, STREAM));

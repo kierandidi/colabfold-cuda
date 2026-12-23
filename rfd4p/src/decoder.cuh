@@ -19,7 +19,9 @@ namespace rfd4p {
 
 struct DecDims {
   int n = 0, D = 0, P = 0, C = 0, H = 0, nlayers = 0;
-  int nTypes = 147, nTokenTypes = 7, latent = 32, ttDim = 32, fdim = 0;
+  int nTypes = 147, nTokenTypes = 7, latent = 32, ttDim = 32, seqDim = 0, fdim = 0;
+  int pairF = 0, TRI = 0, triMultGate = 0, pairWrite = 1;
+  bool useTriMult = false, hasCondFeats = false;
   int normType = 1;  // 0: rmsnorm, 1: layernorm
   int dimHead() const { return H > 0 ? D / H : 0; }
 };
@@ -33,14 +35,52 @@ inline std::string aew(const std::string& root, const std::string& name) {
 }
 inline std::string dwn(const std::string& name) { return aew("autoencoder.decoder", name); }
 
-// The decoder's input features, `[n, 3 + latent + ttDim + nTypes]` in `feats_seq` order: the CA position in
+// Optional autoencoder pair representation (`pair_rep_factory`) and fail-fast checks for
+// unsupported non-empty AE conditioning features or missing AE pair features.
+inline float* prepareAePair(const std::string& root, const DecDims& d, const float* pairFeats,
+                            const float* pairMask, const char* tag) {
+  if (d.hasCondFeats || hasW(aew(root, "cond_factory.linear_out.weight"))) {
+    fprintf(stderr, "rfd4p: %s non-empty feats_cond_seq is not supported\n", root.c_str());
+    lfExit(1);
+  }
+  const std::string pairW = aew(root, "pair_rep_factory.linear_out.weight");
+  const bool hasPairFactory = hasW(pairW);
+  const bool hasPairBias = hasW(aew(root, "transformer_layers.0.mhba.mha.to_bias.weight"));
+  if (d.P <= 0 || (!hasPairFactory && !hasPairBias)) return nullptr;
+  if (!hasPairFactory || !pairFeats) {
+    fprintf(stderr, "rfd4p: %s requires pair features and pair_rep_factory weights for pair track (P=%d)\n",
+            root.c_str(), d.P);
+    lfExit(1);
+  }
+  const size_t pairs = (size_t)d.n * d.n;
+  const int pairF = d.pairF > 0 ? d.pairF : (int)(lenW(pairW) / (size_t)d.P);
+  if (pairF <= 0 || lenW(pairW) != (size_t)pairF * (size_t)d.P) {
+    fprintf(stderr, "rfd4p: %s invalid pair_rep_factory shape (%zu vs %d x %d)\n",
+            root.c_str(), lenW(pairW), pairF, d.P);
+    lfExit(1);
+  }
+  float* raw = scratch<float>(std::string("rfd4p.") + tag + ".pair.raw", pairs * (size_t)d.P);
+  float* zPair = scratch<float>(std::string("rfd4p.") + tag + ".pair.z", pairs * (size_t)d.P);
+  linear<float, float>(pairFeats, raw, pairs, pairF, d.P, pairW, true);
+  addOptBias(raw, aew(root, "pair_rep_factory.linear_out.bias"), pairs, d.P);
+  const std::string lnW = aew(root, "pair_rep_factory.ln_out.weight");
+  if (hasW(lnW)) {
+    normSingle(raw, zPair, pairs, d.P, W(lnW), optW(aew(root, "pair_rep_factory.ln_out.bias")), d.normType);
+  } else {
+    CK(cudaMemcpyAsync(zPair, raw, pairs * (size_t)d.P * sizeof(float), cudaMemcpyDeviceToDevice, STREAM));
+  }
+  if (pairMask) maskRowsK<<<blocks(pairs * (size_t)d.P), 256, 0, STREAM>>>(zPair, pairMask, pairs, d.P);
+  return zPair;
+}
+
+// The decoder's input features, `[n, 3 + latent + ttDim + seqDim]` in `feats_seq` order: the CA position in
 // nanometres, the latent, the token type's embedding, and the conditioned residue type's - the last
 // left at zero for a token whose sequence is still `<M>`.
 __global__ void decoderFeatsK(const float* __restrict__ caNm, const float* __restrict__ z,
                               const int* __restrict__ tokenType, const int* __restrict__ seq,
                               const float* __restrict__ typeEmb, const float* __restrict__ seqEmb,
                               const float* __restrict__ pad, float* __restrict__ feats, int n,
-                              int latent, int ttDim, int nTokenTypes, int nTypes, int fdim) {
+                              int latent, int ttDim, int seqDim, int nTokenTypes, int nTypes, int fdim) {
   const int i = blockIdx.x;
   if (i >= n) return;
   float* row = feats + (size_t)i * fdim;
@@ -55,10 +95,10 @@ __global__ void decoderFeatsK(const float* __restrict__ caNm, const float* __res
       } else if (c < 3 + latent) {
         v = z[(size_t)i * latent + (c - 3)];
       } else if (c < 3 + latent + ttDim) {
-        if (tt >= 0 && tt < nTokenTypes) v = typeEmb[(size_t)tt * ttDim + (c - 3 - latent)];
-      } else if (sq > 0 && sq < nTypes) {             // 0 is `<M>`, the unconditioned token
+        if (typeEmb && tt >= 0 && tt < nTokenTypes) v = typeEmb[(size_t)tt * ttDim + (c - 3 - latent)];
+      } else if (seqEmb && sq > 0 && sq < nTypes) {     // 0 is `<M>`, the unconditioned token
         const int col = c - 3 - latent - ttDim;
-        if (col < nTypes) v = seqEmb[(size_t)sq * nTypes + col];
+        if (col < seqDim) v = seqEmb[(size_t)sq * seqDim + col];
       }
     }
     row[c] = v;
@@ -216,7 +256,8 @@ inline float* aeConditioning(const std::string& root, int nlayers, int C, int D,
 inline void decode(const DecDims& d, const float* caNm, const float* z, const int* tokenType,
                    const int* seq, const float* attnMask, float* logits, float* coors,
                    float* presence,
-                   const std::function<void(const char*, const float*, size_t)>& tap = nullptr) {
+                   const std::function<void(const char*, const float*, size_t)>& tap = nullptr,
+                   const float* pairFeats = nullptr, const float* pairMask = nullptr) {
   // 🔴 THE DECODER RUNS IN f32 EVEN UNDER --fast, AND IT IS FREE. It is ONE pass at the end of a
   // generation against the trunk's nlayers x recycles x nsteps, so its share of the wall clock is
   // a fraction of a percent - and reduced precision costs it far more than it costs the trunk,
@@ -237,20 +278,26 @@ inline void decode(const DecDims& d, const float* caNm, const float* z, const in
   const int D = d.D, C = d.C;
   auto emit = [&](const char* name, const float* p, size_t count) { if (tap) tap(name, p, count); };
 
+  float* zPair = prepareAePair("autoencoder.decoder", d, pairFeats, pairMask, "dec");
   float* cond = aeConditioning("autoencoder.decoder", d.nlayers, C, D, "dec", d.normType);
   auto condAt = [&](int layer, int slot) { return cond + ((size_t)layer * 6 + slot) * D; };
 
   const std::string ttEmbName = dwn("init_repr_factory.feat_creators.2.embedding.weight");
-  const int ttDim = d.nTokenTypes > 0 && hasW(ttEmbName) ? (int)(lenW(ttEmbName) / (size_t)d.nTokenTypes) : d.ttDim;
-  float* feats = scratch<float>("rfd4p.dec.feats", n * (size_t)d.fdim);
+  const std::string seqEmbName = dwn("init_repr_factory.feat_creators.3.embedding.weight");
+  const bool hasTtEmb = hasW(ttEmbName);
+  const bool hasSeqEmb = hasW(seqEmbName);
+  const int ttDim = hasTtEmb && d.nTokenTypes > 0 ? (int)(lenW(ttEmbName) / (size_t)d.nTokenTypes) : (hasTtEmb ? d.ttDim : 0);
+  const int seqDim = d.seqDim > 0 ? d.seqDim : (hasSeqEmb && d.nTypes > 0 ? (int)(lenW(seqEmbName) / (size_t)d.nTypes) : 0);
+  const int fdim = d.fdim > 0 ? d.fdim : (int)(lenW(dwn("init_repr_factory.linear_out.weight")) / (size_t)D);
+  float* feats = scratch<float>("rfd4p.dec.feats", n * (size_t)fdim);
   decoderFeatsK<<<(unsigned)n, 256, 0, STREAM>>>(
-      caNm, z, tokenType, seq, W(ttEmbName),
-      W(dwn("init_repr_factory.feat_creators.3.embedding.weight")), attnMask, feats, d.n, d.latent,
-      ttDim, d.nTokenTypes, d.nTypes, d.fdim);
-  emit("d/feats", feats, n * (size_t)d.fdim);
+      caNm, z, tokenType, seq, hasTtEmb ? W(ttEmbName) : nullptr,
+      hasSeqEmb ? W(seqEmbName) : nullptr, attnMask, feats, d.n, d.latent,
+      ttDim, seqDim, d.nTokenTypes, d.nTypes, fdim);
+  emit("d/feats", feats, n * (size_t)fdim);
 
   float* s = scratch<float>("rfd4p.dec.s", n * D);
-  linear<float, float>(feats, s, n, d.fdim, D, dwn("init_repr_factory.linear_out.weight"), true);
+  linear<float, float>(feats, s, n, fdim, D, dwn("init_repr_factory.linear_out.weight"), true);
   addOptBias(s, dwn("init_repr_factory.linear_out.bias"), n, D);
   maskRowsK<<<blocks(n * D), 256, 0, STREAM>>>(s, attnMask, n, D);
   emit("d/sInit", s, n * D);
@@ -267,21 +314,28 @@ inline void decode(const DecDims& d, const float* caNm, const float* z, const in
     CK(cudaMemsetAsync(zeroBias, 0, biasFloats * sizeof(float), STREAM));
   }
 
+  Dims puDims;
+  puDims.n = d.n; puDims.D = d.D; puDims.P = d.P; puDims.TRI = d.TRI;
+  puDims.useTriMult = d.useTriMult; puDims.triMultGate = d.triMultGate; puDims.pairWrite = d.pairWrite;
   for (int i = 0; i < d.nlayers; ++i) {
     aeLayer("autoencoder.decoder", s, condAt(i, 0), condAt(i, 1), condAt(i, 2), condAt(i, 3), condAt(i, 4),
             condAt(i, 5), attnMask, (const float*)zeroBias, stride, d,
-            "transformer_layers." + std::to_string(i), i == 0 ? tap : nullptr);
+            "transformer_layers." + std::to_string(i), i == 0 ? tap : nullptr, zPair, pairMask);
+    if (zPair && hasW(dwn("pair_update_layers." + std::to_string(i) + ".linear_x.weight"))) {
+      pairReprUpdate<float>(s, zPair, attnMask, pairMask, puDims,
+                            "autoencoder.decoder.pair_update_layers." + std::to_string(i));
+    }
     emit(("d/s" + std::to_string(i)).c_str(), s, n * D);
   }
 
-  // Three heads, each a norm and a projection.
+  // Three heads, each a LayerNorm (stock DecoderTransformer hardcodes nn.LayerNorm) and a projection.
   float* h = scratch<float>("rfd4p.dec.h", n * D);
   const std::pair<const char*, std::pair<float*, int>> heads[3] = {
       {"logit_linear", {logits, d.nTypes}}, {"struct_linear", {coors, 111}},
       {"atom_presence_linear", {presence, 37}}};
   for (const auto& [name, out] : heads) {
     normSingle(s, h, n, D, optW(dwn(std::string(name) + ".0.weight")),
-               optW(dwn(std::string(name) + ".0.bias")), d.normType);
+               optW(dwn(std::string(name) + ".0.bias")), 1);
     linear<float, float>(h, out.first, n, D, out.second, dwn(std::string(name) + ".1.weight"), true);
     addOptBias(out.first, dwn(std::string(name) + ".1.bias"), n, out.second);
   }

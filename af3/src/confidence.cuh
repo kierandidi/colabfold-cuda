@@ -540,11 +540,12 @@ inline void confidenceTm(ConfidenceOut& out, const std::vector<float>& term, std
   std::vector<float> seqBuf;
   const float* seq = hostSeqMask(seqMask, n, seqBuf);
   const int* asym = M.i("batch.asymId");
-  const std::vector<char> frame = tokenFrameMask(n);
+  const bool rf3 = M.flag("trunk.dialect.confidenceGlobalNorm");
+  const std::vector<char> frame = rf3 ? std::vector<char>() : tokenFrameMask(n);
   auto reduce = [&](bool interOnly) {
     double best = -1e30; bool any = false;
     for (int i = 0; i < n; ++i) {
-      if (!frame[i]) continue;
+      if (!rf3 && !frame[i]) continue;
       double tot = 0; int cnt = 0;
       for (int j = 0; j < n; ++j) {
         if (!(seq[i] > 0 && seq[j] > 0) || (interOnly && asym[i] == asym[j])) continue;
@@ -553,7 +554,7 @@ inline void confidenceTm(ConfidenceOut& out, const std::vector<float>& term, std
       if (cnt && std::isnan(tot / cnt)) return (double)NAN;     // (std::max passes a NaN by: the score must not)
       if (cnt) { any = true; best = std::max(best, tot / cnt); }
     }
-    return any ? best : NAN;
+    return any ? best : (interOnly && rf3 ? 0.0 : (double)NAN);
   };
   out.ptm = reduce(false); out.iptm = familyIptm(reduce(true));     // (protenix's: one chain's ipTM is 0, scores.cuh)
   out.tmTerm = std::move(chain);
@@ -610,6 +611,9 @@ inline void finishConfidencePlddt(ConfidenceOut& out, int n, int dense) {
   for (size_t i = 0; i < out.plddt.size(); ++i) if (mask[i]) { sum += out.plddt[i]; count += 1; }
   out.meanPlddt = sum / std::max(count, 1.0);
 }
+inline bool fp32ConfidenceBlocks(int n) {
+  return (M.flag("trunk.dialect.pairMixer") || M.flag("trunk.dialect.structuralTokens")) && n <= 2560;
+}
 inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSingle, const float* targetFeat,
                                     const float* pseudoBeta, const float* seqMask, const float* pairMask, int n,
                                     bool consumeTrunkPair = false, const std::function<void()>& trunkPairRead = {}) {
@@ -626,7 +630,8 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
   bool inPlace = consumeTrunkPair && (!reembed || TRUNK_PAIR16);
   // a bf16 trunk pair (TRUNK_PAIR16: a card short of room, or kept for speed - af3.cu pairStays16): the head's pair is bf16 too, its blocks run under PAIR16
   // and its heads widen a chunk of rows at a time (af3.cu keeps it only for a head that takes it: no re-embedding)
-  const bool p16 = TRUNK_PAIR16;
+  const bool confHalf = CONF_HALF && !fp32ConfidenceBlocks(n);
+  const bool p16 = TRUNK_PAIR16 && confHalf;
   const size_t pairBytes = pairs * C * (p16 ? 2 : 4);
   float* pair = inPlace ? const_cast<float*>(trunkPair) : scratch<float>("conf.pair", pairBytes / 4);
   float* single = scratch<float>("conf.single", (size_t)n * Cs);
@@ -690,9 +695,9 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
   struct Pair16Scope { bool was; explicit Pair16Scope(bool on) : was(PAIR16) { PAIR16 = on; } ~Pair16Scope() { PAIR16 = was; } };
   {
   Pair16Scope scope(p16);
-  if (p16 && !CONF_HALF) { fprintf(stderr, "a bf16 confidence pair wants the f16 head (--fast)\n"); lfExit(1); }
+  if (p16 && !confHalf) { fprintf(stderr, "a bf16 confidence pair wants the f16 head (--fast)\n"); lfExit(1); }
   for (int k = 0; k < nb; ++k)
-    if (CONF_HALF) pairformerBlockAt<half>(pair, single, pairMask, seqMask, n, C, Cs, P + ".blocks." + std::to_string(k), swap, divide);
+    if (confHalf) pairformerBlockAt<half>(pair, single, pairMask, seqMask, n, C, Cs, P + ".blocks." + std::to_string(k), swap, divide);
     else pairformerBlockAt<float>(pair, single, pairMask, seqMask, n, C, Cs, P + ".blocks." + std::to_string(k), swap, divide);
   }
   // on a card short of room the stack's scratch goes before the heads allocate theirs, so the two peak
@@ -709,7 +714,8 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
     std::vector<float> seqBuf;
     const float* seq = hostSeqMask(seqMask, n, seqBuf);
     int real = 0; for (int i = 0; i < n; ++i) real += seq[i] > 0;
-    d0 = 1.24 * std::cbrt(std::max(real, 19) - 15.0) - 1.8;
+    const int minLen = M.flag("trunk.dialect.msaFree") ? 34 : 19;
+    d0 = 1.24 * std::cbrt(std::max(real, minLen) - 15.0) - 1.8;
     for (int b = 0; b < NB; ++b) dCentresBuf[NB + b] = (float)(1 / (1 + (double)dCentresBuf[b] * dCentresBuf[b] / (d0 * d0)));
   }
   float* dTables = scratch<float>("conf.centres", 2 * NB);
@@ -846,7 +852,9 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
 // onto rank 0 for the others' - boltz2's re-embedding, rf3's, chai-1's - and runs their one-GPU head there)
 inline bool confidenceShardable() {
   const std::string P = "confidence";
+  const int n = M.has("batch.tokens") ? (int)M.meta("batch.tokens") : 0;
   return !(M.flag("trunk.dialect.confidenceGlobalNorm") || M.flag("trunk.dialect.chaiConfidence") || !CONF_HALF ||
+           fp32ConfidenceBlocks(n) ||
            (hasW(P + ".interHalfDistanceLogits") && !M.flag("trunk.dialect.preSymmetrisedPde")));
 }
 inline ConfidenceOut confidenceSharded(const mg::Shared& trunkZ, int lo, int rowsHere, const float* trunkSingle,
@@ -927,7 +935,8 @@ inline ConfidenceOut confidenceSharded(const mg::Shared& trunkZ, int lo, int row
     std::vector<float> seqBuf;
     const float* seq = hostSeqMask(seqMask, n, seqBuf);
     int real = 0; for (int i = 0; i < n; ++i) real += seq[i] > 0;
-    d0 = 1.24 * std::cbrt(std::max(real, 19) - 15.0) - 1.8;
+    const int minLen = M.flag("trunk.dialect.msaFree") ? 34 : 19;
+    d0 = 1.24 * std::cbrt(std::max(real, minLen) - 15.0) - 1.8;
   }
   std::vector<float> perBin(NB);
   for (int b = 0; b < NB; ++b) perBin[b] = (float)(1 / (1 + (double)centres[b] * centres[b] / (d0 * d0)));

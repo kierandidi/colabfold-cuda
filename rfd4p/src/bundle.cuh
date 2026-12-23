@@ -7,8 +7,10 @@
 // `Json` at a scope this file can see, and including the second one makes every use ambiguous.
 #pragma once
 #include "trunk.cuh"
+#include <cctype>
 #include <fstream>
 #include <map>
+#include <sys/stat.h>
 
 namespace rfd4p {
 
@@ -25,38 +27,101 @@ inline std::string readBlob(const std::string& path) {
   return out;
 }
 
+inline bool fileReadable(const std::string& path) {
+  struct stat st;
+  return stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode);
+}
+
+inline std::string readBlobMetaRecord(const std::string& dir, const char* recordName) {
+  const std::vector<std::string> shards = blobShards(findBlob(dir));
+  for (const std::string& shard : shards) {
+    FILE* f = fopen(shard.c_str(), "rb");
+    if (!f) continue;
+    size_t at = 0;
+    for (;;) {
+      int32_t h[5];
+      if (fread(h, 4, 5, f) != 5) break;
+      std::string scope(h[0], 0), name(h[1], 0), dtype(h[2], 0);
+      std::vector<int32_t> shape(h[3]);
+      if (fread(scope.data(), 1, h[0], f) != (size_t)h[0] ||
+          fread(name.data(), 1, h[1], f) != (size_t)h[1] ||
+          fread(dtype.data(), 1, h[2], f) != (size_t)h[2] ||
+          fread(shape.data(), 4, h[3], f) != (size_t)h[3]) break;
+      at += 20 + (size_t)h[0] + (size_t)h[1] + (size_t)h[2] + 4 * (size_t)h[3];
+      const size_t nbytes = (size_t)(uint32_t)h[4];
+      if (scope == "__meta__" && name == recordName && nbytes > 0) {
+        std::string payload(nbytes, '\0');
+        const size_t got = fread(payload.data(), 1, nbytes, f);
+        fclose(f);
+        if (got == nbytes) return payload;
+        return "";
+      }
+      at += nbytes;
+      fseek(f, (long)at, SEEK_SET);
+    }
+    fclose(f);
+  }
+  return "";
+}
+
 /**
- * The architecture scalars, from `dir`/config.json, as `meta/...` entries. Every tensor is
- * registered under `w/<name>` as float32 by loadBlob below - the same names and the same layout
- * the float32 export produces, so nothing downstream can tell which it got.
+ * The architecture scalars, from `dir`/config.json (or manifest.json / __meta__/__manifest__),
+ * as `meta/...` entries. Every tensor is registered under `w/<name>` as float32 by loadBlob below -
+ * the same names and the same layout the float32 export produces, so nothing downstream can tell
+ * which it got.
  */
 inline void loadConfigMeta(const std::string& dir) {
   // 🔴 THE ARCHITECTURE SCALARS COME FROM config.json HERE, where the float32 export writes them as
   // `m meta/...` lines. Same keys, same values, so the port sizes itself identically whichever
   // bundle it was given - and no dimension is typed into the CUDA source either way.
   {
-    const Json cfgFile = Json::parse(readBlob(dir + "/config.json"));
-    const Json* cfg = cfgFile.get("config");
-    const Json* nn = cfg ? cfg->get("nn") : nullptr;
-    const Json* ae = cfg ? cfg->get("autoencoder_config") : nullptr;
-    const Json* nnAe = ae ? ae->get("nn_ae") : nullptr;
-    const Json* dec = nnAe ? nnAe->get("decoder") : nullptr;
-    const Json* enc = nnAe ? nnAe->get("encoder") : nullptr;
-    if (!nn || !dec) { fprintf(stderr, "%s/config.json has no nn/decoder\n", dir.c_str()); lfExit(1); }
+    std::string cfgText;
+    if (fileReadable(dir + "/config.json")) {
+      cfgText = readBlob(dir + "/config.json");
+    } else if (fileReadable(dir + "/manifest.json")) {
+      cfgText = readBlob(dir + "/manifest.json");
+    } else {
+      cfgText = readBlobMetaRecord(dir, "__manifest__");
+      if (cfgText.empty()) {
+        fprintf(stderr, "cannot read %s/config.json (and no manifest.json or __meta__/__manifest__ found)\n",
+                dir.c_str());
+        lfExit(1);
+      }
+    }
+    const Json cfgFile = Json::parse(cfgText);
+    const Json* unwrapped = cfgFile.get("config");
+    const Json* cfg = (unwrapped && unwrapped->t == Json::OBJ) ? unwrapped : &cfgFile;
+    const Json* nn = cfg->get("nn");
+    const Json* ae = cfg->get("autoencoder_config");
+    const Json* nnAe = ae ? ae->get("nn_ae") : cfg->get("nn_ae");
+    const Json* dec = nnAe ? nnAe->get("decoder") : cfg->get("decoder");
+    const Json* enc = nnAe ? nnAe->get("encoder") : cfg->get("encoder");
+    if (!nn || !dec) { fprintf(stderr, "%s config/manifest has no nn/decoder\n", dir.c_str()); lfExit(1); }
     auto num = [](const Json* o, const char* k, double fallback) {
       const Json* v = o ? o->get(k) : nullptr;
       return v && v->t == Json::NUM ? v->num : fallback;
     };
     auto flag = [](const Json* o, const char* k, double fallback) {
       const Json* v = o ? o->get(k) : nullptr;
-      return v ? (v->t == Json::BOOL ? (v->num != 0 ? 1.0 : 0.0) : v->num) : fallback;
+      return v ? (v->t == Json::BOOL ? (v->num != 0 ? 1.0 : 0.0) : (v->t == Json::NUM ? v->num : fallback)) : fallback;
     };
     auto str = [](const Json* o, const char* k, const char* fallback) -> std::string {
       const Json* v = o ? o->get(k) : nullptr;
       return v && v->t == Json::STR ? v->str : std::string(fallback);
     };
-    auto normId = [](const std::string& s) -> double {
-      return (s == "layer_norm" || s == "layernorm") ? 1.0 : 0.0;
+    auto hasNonEmptyArr = [](const Json* o, const char* k) -> bool {
+      const Json* v = o ? o->get(k) : nullptr;
+      return v && v->t == Json::ARR && !v->arr.empty();
+    };
+    auto normId = [](const std::string& raw) -> double {
+      std::string s;
+      s.reserve(raw.size());
+      for (unsigned char c : raw) s.push_back((char)std::tolower(c));
+      if (s.empty() || s == "layer_norm" || s == "layernorm" || s == "ln") return 1.0;
+      if (s == "rmsnorm_torch" || s == "rmsnorm_torch_fused" || s == "rmsnorm_apex" ||
+          s == "rmsnorm" || s == "rms_norm" || s == "rms") return 0.0;
+      fprintf(stderr, "rfd4p: unknown norm_type '%s'\n", raw.c_str());
+      lfExit(1);
     };
     auto gateId = [](const std::string& s) -> double {
       return (s == "silu" || s == "swish") ? 1.0 : 0.0;
@@ -64,7 +129,29 @@ inline void loadConfigMeta(const std::string& dir) {
     auto pairWriteId = [](const std::string& s) -> double {
       return (s == "sum" || s == "outer_sum" || s == "add") ? 1.0 : 0.0;
     };
+    auto outParamId = [](const std::string& s) -> double {
+      if (s.empty() || s == "v") return 0.0;
+      if (s == "x_1" || s == "x1") return 1.0;
+      fprintf(stderr, "rfd4p: unknown output_parameterization '%s'\n", s.c_str());
+      lfExit(1);
+    };
     const Json* readout = nn->get("sequence_readout");
+    const Json* recycle = nn->get("recycle");
+    const Json* outParam = nn->get("output_parameterization");
+    const double condDim = num(nn, "dim_cond", 256);
+    const double recycleCondDim = std::max(1.0, num(recycle, "conditioning_dim", 1));
+    int recycleCondOff = -1;
+    if (const Json* fcs = nn->get("feats_cond_seq"); fcs && fcs->t == Json::ARR) {
+      const int tEmb = (int)num(nn, "t_emb_dim", 256);
+      int off = 0;
+      for (const Json& item : fcs->arr) {
+        if (item.t != Json::STR) { off = -1; break; }
+        if (item.str == "recycle_remaining") { recycleCondOff = off; break; }
+        if (item.str == "time_emb_bb_ca" || item.str == "time_emb_local_latents") off += tEmb;
+        else if (item.str == "cath_code") off += 96;
+        else { off = -1; break; }
+      }
+    }
     const double decLayers = num(dec, "nlayers", 12);
     const double decTokenDim = num(dec, "token_dim", 768);
     const double decHeads = num(dec, "nheads", 12);
@@ -75,24 +162,32 @@ inline void loadConfigMeta(const std::string& dir) {
         {"meta/tokenDim", num(nn, "token_dim", 768)},
         {"meta/nheads", num(nn, "nheads", 12)},
         {"meta/pairDim", num(nn, "pair_repr_dim", 384)},
-        {"meta/condDim", num(nn, "dim_cond", 256)},
-        {"meta/pairCondDim", num(nn, "pair_cond_factory_dim", 256)},
+        {"meta/condDim", condDim},
+        {"meta/pairCondDim", num(nn, "pair_cond_factory_dim", condDim)},
         {"meta/triMultC", num(nn, "tri_mult_c", 256)},
+        {"meta/triMultBias", flag(nn, "tri_mult_bias", 1)},
         {"meta/updatePairRepr", flag(nn, "update_pair_repr", 1)},
         {"meta/updatePairEveryN", num(nn, "update_pair_repr_every_n", 2)},
         {"meta/useQkln", flag(nn, "use_qkln", 1)},
         {"meta/useTriMult", flag(nn, "use_tri_mult", 1)},
-        {"meta/normType", normId(str(nn, "norm_type", "rmsnorm_torch"))},
+        {"meta/normType", normId(str(nn, "norm_type", "layer_norm"))},
         {"meta/triMultGate", gateId(str(nn, "tri_mult_gate", "sigmoid"))},
-        {"meta/pairWrite", pairWriteId(str(nn, "pair_write", "hadamard"))},
+        {"meta/pairWrite", pairWriteId(str(nn, "pair_write", "sum"))},
+        {"meta/recycleCondDim", recycleCondDim},
+        {"meta/outParamBb", outParamId(str(outParam, "bb_ca", "v"))},
+        {"meta/outParamLl", outParamId(str(outParam, "local_latents", "v"))},
         {"meta/seqReadoutClasses", num(readout, "num_classes", 147)},
-        {"meta/latentDim", num(nnAe, "latent_z_dim", 32)},
+        {"meta/latentDim", num(nnAe, "latent_z_dim", num(nn, "latent_z_dim", 32))},
         {"meta/decLayers", decLayers},
         {"meta/decTokenDim", decTokenDim},
         {"meta/decHeads", decHeads},
         {"meta/decPairDim", decPairDim},
         {"meta/decCondDim", decCondDim},
         {"meta/decNormType", normId(str(dec, "norm_type", "layer_norm"))},
+        {"meta/decUseAttnPairBias", flag(dec, "use_attn_pair_bias", 0)},
+        {"meta/decUseQkln", flag(dec, "use_qkln", 0)},
+        {"meta/decHasCondFeats", hasNonEmptyArr(dec, "feats_cond_seq") ? 1.0 : 0.0},
+        {"meta/absCoors", flag(dec, "abs_coors", 1)},
         {"meta/decoderLayers", decLayers},
         {"meta/decoderTokenDim", decTokenDim},
         {"meta/decoderHeads", decHeads},
@@ -102,6 +197,9 @@ inline void loadConfigMeta(const std::string& dir) {
         {"meta/nTokenTypes", num(nnAe, "n_token_types", 7)},
     };
     for (const auto& [key, value] : meta) M.index[key] = Entry{'m', 0, 0, value, 0};
+    if (recycleCondOff >= 0 && !M.index.count("meta/recycleCondOff")) {
+      M.index["meta/recycleCondOff"] = Entry{'m', 0, 0, (double)recycleCondOff, 0};
+    }
     if (enc) {
       const std::pair<const char*, double> encMeta[] = {
           {"meta/encLayers", num(enc, "nlayers", 12)},
@@ -110,6 +208,9 @@ inline void loadConfigMeta(const std::string& dir) {
           {"meta/encPairDim", num(enc, "pair_repr_dim", 0)},
           {"meta/encCondDim", num(enc, "dim_cond", 128)},
           {"meta/encNormType", normId(str(enc, "norm_type", "layer_norm"))},
+          {"meta/encUseAttnPairBias", flag(enc, "use_attn_pair_bias", 0)},
+          {"meta/encUseQkln", flag(enc, "use_qkln", 0)},
+          {"meta/encHasCondFeats", hasNonEmptyArr(enc, "feats_cond_seq") ? 1.0 : 0.0},
       };
       for (const auto& [key, value] : encMeta) M.index[key] = Entry{'m', 0, 0, value, 0};
     }

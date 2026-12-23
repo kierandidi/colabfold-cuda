@@ -185,6 +185,11 @@ inline bool triIn(const half* X, const float* mask, const std::string& pre, half
                   size_t cs, int C, int H, const float2* stats = nullptr, unsigned gn = 0, unsigned gnp = 0) {
   constexpr size_t smem = triInGemmSmem();
   if (!triInAvailable(C, H)) return false;
+  if (hasW("w/" + pre + ".linear_a_p.bias") || hasW("w/" + pre + ".linear_a_g.bias") ||
+      hasW("w/" + pre + ".linear_b_p.bias") || hasW("w/" + pre + ".linear_b_g.bias") ||
+      hasW("w/" + pre + ".linear_g.bias")) {
+    return false;
+  }
   const TriInW w = triInWeights(pre, C, H, stats != nullptr);
   const size_t rowTiles = (pairs + 127) / 128;
   constexpr int NT = 256 / 32 + 384 / 128;

@@ -13,6 +13,8 @@ import math
 import os
 from pathlib import Path
 import re
+import shutil
+import struct
 import subprocess
 import time
 
@@ -20,7 +22,19 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 GPU_ENABLED = os.environ.get("COLABFOLD_GPU_TESTS") == "1"
-WEIGHTS_ROOT = Path(os.environ.get("COLABFOLD_WEIGHTS_DIR", ""))
+_WEIGHTS_ENV = os.environ.get("COLABFOLD_WEIGHTS_DIR", "").strip()
+WEIGHTS_ROOT = Path(_WEIGHTS_ENV) if _WEIGHTS_ENV else None
+
+
+def _gpu_cc() -> int:
+    r = subprocess.run(
+        ["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader"],
+        capture_output=True, text=True, timeout=10,
+    )
+    if r.returncode != 0 or not r.stdout.strip():
+        return 0
+    tok = r.stdout.strip().splitlines()[0].replace(".", "").strip()
+    return int(tok) if tok.isdigit() else 0
 
 
 def _read(rel: str) -> str:
@@ -43,9 +57,22 @@ def _read(rel: str) -> str:
         ("rfd4p/src/chirality.cuh", ["MAX_CHIRAL_SLOTS"]),
         ("rfd4p/src/pairbias.cuh", ["FORGET_HOOKS"]),
         ("rfd4p/src/trunk.cuh", ["eps", "flashGridHalfSupported"]),
-        ("rfd4p/src/decoder.cuh", ["dimHead", "flashGridHalfSupported"]),
-        ("rfd4p/src/encoder.cuh", ["dimHead"]),
+        ("rfd4p/src/decoder.cuh", ["dimHead", "flashGridHalfSupported", "prepareAePair"]),
+        ("rfd4p/src/encoder.cuh", ["dimHead", "elDim", "prepareAePair"]),
         ("rfd4p/src/fp8.cuh", ["non-finite weight", "non-finite bias"]),
+        ("plm/esmc.cuh", ["!int8 && fp8Tensor()", "lfExit(1)"]),
+        ("af3/src/pairtrack.cuh", ['releaseScratch({ "trib." })']),
+        ("af3/src/confidence.cuh", ["fp32ConfidenceBlocks", 'M.flag("trunk.dialect.msaFree") ? 34 : 19', "confidenceGlobalNorm"]),
+        ("af3/src/atom.cuh", ["predDenseAtomMask", "cyclicPeriod"]),
+        ("af3/src/diffusion.cuh", ["F != 449"]),
+        ("af3/src/sampler.cuh", ["struct SampleKey"]),
+        ("af3/src/af3.cu", ["pairOntoRank0", "hostFence()"]),
+        ("af2/src/templates.cuh", ["sameChain"]),
+        ("af2/src/af2.cu", ["ca < 0 || cb < 0", "seqMask"]),
+        ("bioemu2/src/bioemu2.cu", ["--resampling-group-size=", "rigidAlign", "steeredFold"]),
+        ("rfd4p/src/bundle.cuh", ["readBlobMetaRecord", "unknown norm_type", "meta/absCoors", "meta/outParamBb"]),
+        ("rfd4p/src/sampler.cuh", ["int param = 0", "1.0 - t + 1e-5"]),
+        ("rfd4p/src/rfd4p.cu", ["aeBlockNormType", "postprocessDecoded"]),
     ],
 )
 def test_static_hardening_and_generality_markers(rel: str, required: list[str]) -> None:
@@ -118,6 +145,8 @@ _INVALID_FLAGS: dict[str, tuple[str, ...]] = {
         "--samples=-1", "--samples=2x",
         "--step-scale=0", "--step-scale=-1", "--step-scale=nan", "--step-scale=inf",
         "--passes=0", "--passes=-1", "--passes=2147483647",
+        "--resampling-group-size=0", "--resampling-group-size=-1", "--resampling-group-size=2x",
+        "--resampling-group-size=2147483647",
         "--seed=-1", "--seed=1x",
     ),
     "cf-rfd4p": (
@@ -212,7 +241,7 @@ def _submit_serve_job(
 
 
 def _find_weights(*candidates: str) -> Path | None:
-    if not WEIGHTS_ROOT.is_dir():
+    if WEIGHTS_ROOT is None or not WEIGHTS_ROOT.is_dir():
         return None
     return next((WEIGHTS_ROOT / rel for rel in candidates if (WEIGHTS_ROOT / rel).exists()), None)
 
@@ -306,16 +335,53 @@ def test_gpu_serve_survives_bad_job(port: str, binary: str, bad_flag_sets: list[
 
 # ------------------------------------------------------------------ Tier-1: synthetic RFD4P GPU tests
 
-def _write_bundle(folder: Path, meta: dict[str, float], tensors: dict[str, list[float]]) -> None:
+def _write_bundle(
+    folder: Path,
+    meta: dict[str, float],
+    tensors: dict[str, list[float]],
+    int_tensors: dict[str, list[int]] | None = None,
+) -> None:
     folder.mkdir(parents=True, exist_ok=True)
     idx_lines = [f"m {k} {v}\n" for k, v in meta.items()]
-    words = array.array("f")
+    buf = bytearray()
     for k, vals in tensors.items():
-        off = len(words)
-        words.extend(vals)
+        off = len(buf) // 4
+        buf.extend(array.array("f", vals).tobytes())
         idx_lines.append(f"t {k} {off} {len(vals)}\n")
+    for k, vals in (int_tensors or {}).items():
+        off = len(buf) // 4
+        buf.extend(array.array("i", vals).tobytes())
+        idx_lines.append(f"i {k} {off} {len(vals)}\n")
     (folder / "model.idx").write_text("".join(idx_lines), encoding="utf-8")
-    (folder / "model.bin").write_bytes(words.tobytes())
+    (folder / "model.bin").write_bytes(bytes(buf))
+
+
+def _write_zst_blob(
+    blob_path: Path,
+    tensors: dict[str, list[float]],
+    meta_manifest: str | None = None,
+) -> None:
+    zstd_bin = shutil.which("zstd")
+    if not zstd_bin:
+        pytest.skip("zstd CLI not installed")
+    raw = bytearray()
+    def _rec(scope: str, name: str, dtype: str, shape: tuple[int, ...], payload: bytes) -> None:
+        sb, nb, db = scope.encode(), name.encode(), dtype.encode()
+        raw.extend(struct.pack("<5i", len(sb), len(nb), len(db), len(shape), len(payload)))
+        raw.extend(sb + nb + db)
+        for d in shape:
+            raw.extend(struct.pack("<i", d))
+        raw.extend(payload)
+    if meta_manifest is not None:
+        mb = meta_manifest.encode("utf-8")
+        _rec("__meta__", "__manifest__", "bytes", (len(mb),), mb)
+    for k, vals in tensors.items():
+        key = k[2:] if k.startswith("w/") else k
+        scope, name = key.rsplit(".", 1)
+        payload = array.array("f", vals).tobytes()
+        _rec(scope, name, "float32", (len(vals),), payload)
+    proc = subprocess.run([zstd_bin, "-q", "-f", "-o", str(blob_path)], input=bytes(raw), check=False)
+    assert proc.returncode == 0, f"zstd failed rc={proc.returncode}"
 
 
 def _read_f32(path: Path) -> list[float]:
@@ -346,7 +412,11 @@ def _build_synthetic_rfd4p(
     use_qkln: int = 1,
     opt_heads: bool = True,
     biases: bool = False,
+    tri_biases: bool = False,
+    recycle_buckets: int = 0,
     pair_layers: tuple[int, ...] | None = None,
+    meta_overrides: dict[str, float] | None = None,
+    in_overrides: dict[str, list[float]] | None = None,
     weight_overrides: dict[str, list[float]] | None = None,
 ) -> tuple[Path, Path]:
     C, PC, TRI, F, LAT, CLS = 32, (32 if P else 0), (32 if P else 0), 16, 8, 16
@@ -361,12 +431,20 @@ def _build_synthetic_rfd4p(
         "meta/normType": norm_type, "meta/triMultGate": tri_gate, "meta/pairWrite": pair_write,
         "meta/useQkln": use_qkln, "meta/seqFeatDim": F, "meta/condFeatDim": F,
         "meta/pairFeatDim": F if P else 0, "meta/pairCondFeatDim": F if P else 0,
-        "meta/nRecycle": 2 if opt_heads else 1,
+        "meta/nRecycle": max(recycle_buckets, 2 if opt_heads else 1),
     }
+    if recycle_buckets > 0:
+        in_meta["meta/recycleCondDim"] = recycle_buckets
+    if meta_overrides:
+        in_meta.update(meta_overrides)
     in_t = {"in/mask": ones(n), "in/seq": small(n * F), "in/cond0": small(n * F), "in/cond1": small(n * F)}
+    for b in range(recycle_buckets):
+        in_t[f"in/condRem{b}"] = [0.02 * (((i + 3 * b) % 7) - 3) + 0.01 * b for i in range(n * F)]
     if P:
         in_t["in/pair"] = small(n * n * F)
         in_t["in/pairCond"] = small(F)
+    if in_overrides:
+        in_t.update(in_overrides)
 
     wt: dict[str, list[float]] = {
         "w/nn.cond_factory.linear_out.weight": small(C * F),
@@ -443,6 +521,11 @@ def _build_synthetic_rfd4p(
                     wt[f"{pp}.{tm}.layer_norm_in.bias"] = small(P)
                     wt[f"{pp}.{tm}.layer_norm_out.bias"] = small(TRI)
                     wt[f"{pp}.{tm}.linear_z.bias"] = small(P)
+                if tri_biases:
+                    for tb in ("linear_a_p", "linear_a_g", "linear_b_p", "linear_b_g"):
+                        wt[f"{pp}.{tm}.{tb}.bias"] = [0.15 + 0.01 * (j % 5) for j in range(TRI)]
+                    wt[f"{pp}.{tm}.linear_g.bias"] = [0.2 for _ in range(P)]
+                    wt[f"{pp}.{tm}.linear_z.bias"] = [0.12 for _ in range(P)]
             wt[f"{pp}.transition_out.layer_norm.weight"] = ones(P)
             wt[f"{pp}.transition_out.linear_1.weight"] = small(2 * P * P)
             wt[f"{pp}.transition_out.linear_2.weight"] = small(P * 2 * P)
@@ -565,6 +648,8 @@ def test_gpu_rfd4p_rejects_nonfinite_fp8_weights(bad_key: str, bad_val: float, t
     exe = ROOT / "cf-rfd4p"
     if not exe.exists():
         pytest.skip("cf-rfd4p not built")
+    if bad_key.endswith(".weight") and _gpu_cc() < 89:
+        pytest.skip("FP8 weight quantization requires sm_89+")
 
     P = 64
     bad_len = 2 * P * P if bad_key.endswith(".weight") else 2 * P
@@ -617,3 +702,211 @@ def test_gpu_rfd4p_multidesign_smoke(tmp_path: Path) -> None:
     created = sorted(list(tmp_path.glob("design*.pdb")) + list(tmp_path.glob("design*.cif")))
     assert len(created) >= 2 and all(p.stat().st_size > 0 for p in created), created
     assert created[0].read_bytes() != created[1].read_bytes(), "design 1 and design 2 produced identical outputs"
+
+
+@pytest.mark.skipif(not GPU_ENABLED, reason="set COLABFOLD_GPU_TESTS=1 for GPU verification")
+def test_gpu_rfd4p_tri_mult_biases_and_recycle_buckets(tmp_path: Path) -> None:
+    exe = ROOT / "cf-rfd4p"
+    if not exe.exists():
+        pytest.skip("cf-rfd4p not built")
+
+    in_no, w_no = _build_synthetic_rfd4p(tmp_path / "no_tb", n=8, D=64, H=2, P=64, tri_biases=False, recycle_buckets=3)
+    in_tb, w_tb = _build_synthetic_rfd4p(tmp_path / "with_tb", n=8, D=64, H=2, P=64, tri_biases=True, recycle_buckets=3)
+    in_b2, w_b2 = _build_synthetic_rfd4p(
+        tmp_path / "shifted_b2", n=8, D=64, H=2, P=64, tri_biases=True, recycle_buckets=3,
+        in_overrides={"in/condRem2": [5.0 * ((i % 5) - 2) for i in range(8 * 16)]},
+    )
+    dumps: dict[str, dict[str, list[float]]] = {}
+    for tag, idir, wdir, flags in (
+        ("no_f32", in_no, w_no, ["--f32"]),
+        ("tb_f32", in_tb, w_tb, ["--f32"]),
+        ("tb_fast", in_tb, w_tb, []),
+        ("b2_f32", in_b2, w_b2, ["--f32"]),
+    ):
+        dpath = tmp_path / f"dump_{tag}"
+        r = subprocess.run(
+            [str(exe), str(idir), f"--weights={wdir}", f"--dump-sample={dpath}", *flags],
+            cwd=tmp_path, capture_output=True, text=True, timeout=60,
+        )
+        assert r.returncode == 0, f"{tag} failed: {r.stderr[-400:]}"
+        dumps[tag] = _assert_finite_nondegenerate(dpath, has_pair=True)
+
+    for fname in dumps["tb_f32"]:
+        assert _rel_rms(dumps["tb_fast"][fname], dumps["tb_f32"][fname]) < 5e-2
+    assert _rel_rms(dumps["tb_f32"]["z.f32"], dumps["no_f32"]["z.f32"]) > 1e-2, "6 triangle biases had no effect"
+    assert _rel_rms(dumps["b2_f32"]["bbCa.f32"], dumps["tb_f32"]["bbCa.f32"]) > 1e-5, "recycle bucket 2 had no effect"
+
+
+@pytest.mark.skipif(not GPU_ENABLED, reason="set COLABFOLD_GPU_TESTS=1 for GPU verification")
+@pytest.mark.parametrize(
+    ("mode", "expect_err"),
+    [
+        ("wrapped_manifest_json", None),
+        ("blob_meta_manifest", None),
+        ("bad_norm_type", "unknown norm_type"),
+        ("bad_out_param", "unknown output_parameterization"),
+    ],
+)
+def test_gpu_rfd4p_bundle_config_and_refusals(mode: str, expect_err: str | None, tmp_path: Path) -> None:
+    exe = ROOT / "cf-rfd4p"
+    if not exe.exists():
+        pytest.skip("cf-rfd4p not built")
+
+    in_dir, w_dir = _build_synthetic_rfd4p(
+        tmp_path / mode, n=8, D=64, H=2, P=64, norm_type=1, pair_write=1, use_qkln=1, opt_heads=True,
+    )
+    # Read back synthetic weights from w_dir and repackage into a .bin.zst bundle.
+    wt: dict[str, list[float]] = {}
+    raw_bin = (w_dir / "model.bin").read_bytes()
+    for line in (w_dir / "model.idx").read_text(encoding="utf-8").splitlines():
+        kind, name, off_s, len_s = line.split()
+        if kind == "t":
+            off, ln = int(off_s), int(len_s)
+            wt[name] = list(array.array("f", raw_bin[off * 4 : (off + ln) * 4]))
+
+    cfg_inner: dict[str, object] = {
+        "nn": {
+            "nlayers": 2, "token_dim": 64, "nheads": 2, "pair_repr_dim": 64,
+            "dim_cond": 32, "tri_mult_c": 32, "update_pair_repr": True,
+            "update_pair_repr_every_n": 1, "use_qkln": True, "use_tri_mult": True,
+            "sequence_readout": {"num_classes": 16}, "latent_z_dim": 8,
+            # Omit norm_type, pair_write, pair_cond_factory_dim to verify stock defaults!
+        },
+        "autoencoder_config": {
+            "nn_ae": {
+                "latent_z_dim": 8, "n_residue_types": 16, "n_token_types": 7,
+                "decoder": {"nlayers": 1, "token_dim": 64, "nheads": 2, "pair_repr_dim": 0, "dim_cond": 32},
+            }
+        },
+    }
+    if mode == "bad_norm_type":
+        cfg_inner["nn"]["norm_type"] = "group_norm"  # type: ignore[index]
+    elif mode == "bad_out_param":
+        cfg_inner["nn"]["output_parameterization"] = {"bb_ca": "eps"}  # type: ignore[index]
+
+    cfg_text = json.dumps({"config": cfg_inner} if mode == "wrapped_manifest_json" else cfg_inner)
+    blob_dir = tmp_path / f"blob_{mode}"
+    blob_dir.mkdir()
+    _write_zst_blob(
+        blob_dir / "rfd4p.f32.bin.zst",
+        wt,
+        meta_manifest=cfg_text if mode == "blob_meta_manifest" else None,
+    )
+    if mode == "wrapped_manifest_json":
+        (blob_dir / "manifest.json").write_text(cfg_text, encoding="utf-8")
+    elif mode != "blob_meta_manifest":
+        (blob_dir / "config.json").write_text(cfg_text, encoding="utf-8")
+
+    out_dir = tmp_path / f"dump_{mode}"
+    r = subprocess.run(
+        [str(exe), str(in_dir), f"--int8={blob_dir}", "--f32", f"--dump-sample={out_dir}"],
+        cwd=tmp_path, capture_output=True, text=True, timeout=60,
+    )
+    if expect_err is not None:
+        assert r.returncode != 0, f"{mode} unexpectedly succeeded"
+        assert expect_err in r.stderr.lower(), f"expected '{expect_err}', got: {r.stderr[-400:]}"
+    else:
+        assert r.returncode == 0, f"{mode} failed: {r.stderr[-400:]}"
+        _assert_finite_nondegenerate(out_dir, has_pair=True)
+
+
+@pytest.mark.skipif(not GPU_ENABLED, reason="set COLABFOLD_GPU_TESTS=1 for GPU verification")
+@pytest.mark.parametrize("has_cond_feats", [False, True])
+def test_gpu_rfd4p_decoder_pair_and_cond_refusal(has_cond_feats: bool, tmp_path: Path) -> None:
+    exe = ROOT / "cf-rfd4p"
+    if not exe.exists():
+        pytest.skip("cf-rfd4p not built")
+
+    n, D, H, P, C, LAT, NRES, NTT, TTDIM, SEQDIM, PF = 8, 64, 2, 32, 32, 8, 12, 9, 12, 10, 8
+    FDIM = 3 + LAT + TTDIM + SEQDIM
+    ones = lambda k: [1.0] * k
+    small = lambda k: [0.02 * ((i % 7) - 3) + 0.005 for i in range(k)]
+
+    in_dir, w_dir = _build_synthetic_rfd4p(
+        tmp_path / f"dec_{int(has_cond_feats)}",
+        n=n, D=D, H=H, P=0, nlayers=1, norm_type=0, opt_heads=False,
+        meta_overrides={
+            "meta/nTokenTypes": NTT, "meta/nResidueTypes": NRES,
+            "meta/decLayers": 1, "meta/decTokenDim": D, "meta/decHeads": H,
+            "meta/decPairDim": P, "meta/decCondDim": C, "meta/decNormType": 0,
+            "meta/decUseAttnPairBias": 1, "meta/decPairFeatDim": PF,
+            "meta/decFeatDim": FDIM, "meta/decHasCondFeats": int(has_cond_feats),
+        },
+        in_overrides={
+            "in/caNm": small(n * 3), "in/zLatent": small(n * LAT),
+            "in/attnMask": ones(n), "in/decPair": small(n * n * PF),
+        },
+    )
+    # Append int32 tensors required by decoder (`in/tokenType`, `in/decSeq`).
+    idx_path, bin_path = in_dir / "model.idx", in_dir / "model.bin"
+    raw = bytearray(bin_path.read_bytes())
+    extra_idx = []
+    for k, vals in (("in/tokenType", [i % NTT for i in range(n)]), ("in/decSeq", [i % NRES for i in range(n)])):
+        off = len(raw) // 4
+        raw.extend(array.array("i", vals).tobytes())
+        extra_idx.append(f"i {k} {off} {len(vals)}\n")
+    idx_path.write_text(idx_path.read_text(encoding="utf-8") + "".join(extra_idx), encoding="utf-8")
+    bin_path.write_bytes(bytes(raw))
+
+    # Append synthetic AE decoder weights (pair track + RMS blocks + unconditional LayerNorm heads).
+    dp = "w/autoencoder.decoder"
+    dwt: dict[str, list[float]] = {
+        f"{dp}.transition_c_1.swish_linear.0.weight": small(4 * C * C),
+        f"{dp}.transition_c_1.linear_out.weight": small(C * 2 * C),
+        f"{dp}.transition_c_2.swish_linear.0.weight": small(4 * C * C),
+        f"{dp}.transition_c_2.linear_out.weight": small(C * 2 * C),
+        f"{dp}.pair_rep_factory.linear_out.weight": small(P * PF),
+        f"{dp}.pair_rep_factory.ln_out.weight": ones(P),
+        f"{dp}.init_repr_factory.feat_creators.2.embedding.weight": small(NTT * TTDIM),
+        f"{dp}.init_repr_factory.feat_creators.3.embedding.weight": small(NRES * SEQDIM),
+        f"{dp}.init_repr_factory.linear_out.weight": small(D * FDIM),
+        f"{dp}.transformer_layers.0.mhba.adaln.norm_cond.weight": ones(C),
+        f"{dp}.transformer_layers.0.mhba.adaln.to_gamma.0.weight": small(D * C),
+        f"{dp}.transformer_layers.0.mhba.adaln.to_gamma.0.bias": small(D),
+        f"{dp}.transformer_layers.0.mhba.adaln.to_beta.weight": small(D * C),
+        f"{dp}.transformer_layers.0.transition.adaln.norm_cond.weight": ones(C),
+        f"{dp}.transformer_layers.0.transition.adaln.to_gamma.0.weight": small(D * C),
+        f"{dp}.transformer_layers.0.transition.adaln.to_gamma.0.bias": small(D),
+        f"{dp}.transformer_layers.0.transition.adaln.to_beta.weight": small(D * C),
+        f"{dp}.transformer_layers.0.mhba.scale_output.to_adaln_zero_gamma.0.weight": small(D * C),
+        f"{dp}.transformer_layers.0.mhba.scale_output.to_adaln_zero_gamma.0.bias": small(D),
+        f"{dp}.transformer_layers.0.transition.scale_output.to_adaln_zero_gamma.0.weight": small(D * C),
+        f"{dp}.transformer_layers.0.transition.scale_output.to_adaln_zero_gamma.0.bias": small(D),
+        f"{dp}.transformer_layers.0.mhba.mha.node_norm.weight": ones(D),
+        f"{dp}.transformer_layers.0.mhba.mha.to_qkv.weight": small(3 * D * D),
+        f"{dp}.transformer_layers.0.mhba.mha.to_g.weight": small(D * D),
+        f"{dp}.transformer_layers.0.mhba.mha.to_out_node.weight": small(D * D),
+        f"{dp}.transformer_layers.0.mhba.mha.pair_norm.weight": ones(P),
+        f"{dp}.transformer_layers.0.mhba.mha.to_bias.weight": small(H * P),
+        f"{dp}.transformer_layers.0.transition.transition.swish_linear.0.weight": small(4 * D * D),
+        f"{dp}.transformer_layers.0.transition.transition.linear_out.weight": small(D * 2 * D),
+        f"{dp}.logit_linear.0.weight": ones(D), f"{dp}.logit_linear.0.bias": small(D),
+        f"{dp}.logit_linear.1.weight": small(NRES * D),
+        f"{dp}.struct_linear.0.weight": ones(D), f"{dp}.struct_linear.0.bias": small(D),
+        f"{dp}.struct_linear.1.weight": small(111 * D),
+        f"{dp}.atom_presence_linear.0.weight": ones(D), f"{dp}.atom_presence_linear.0.bias": small(D),
+        f"{dp}.atom_presence_linear.1.weight": small(37 * D),
+    }
+    w_idx, w_bin = w_dir / "model.idx", w_dir / "model.bin"
+    w_raw = bytearray(w_bin.read_bytes())
+    w_extra = []
+    for k, vals in dwt.items():
+        off = len(w_raw) // 4
+        w_raw.extend(array.array("f", vals).tobytes())
+        w_extra.append(f"t {k} {off} {len(vals)}\n")
+    w_idx.write_text(w_idx.read_text(encoding="utf-8") + "".join(w_extra), encoding="utf-8")
+    w_bin.write_bytes(bytes(w_raw))
+
+    out_dir = tmp_path / f"dump_dec_{int(has_cond_feats)}"
+    r = subprocess.run(
+        [str(exe), str(in_dir), f"--weights={w_dir}", "--f32", f"--dump-sample={out_dir}"],
+        cwd=tmp_path, capture_output=True, text=True, timeout=60,
+    )
+    if has_cond_feats:
+        assert r.returncode != 0, "expected fail-fast on non-empty AE feats_cond_seq"
+        assert "feats_cond_seq" in r.stderr.lower(), f"got: {r.stderr[-400:]}"
+    else:
+        assert r.returncode == 0, f"decoder with pair track failed: {r.stderr[-400:]}"
+        for fname in ("dlogits.f32", "dcoors.f32", "dpresence.f32"):
+            vals = _read_f32(out_dir / fname)
+            assert vals and all(math.isfinite(v) for v in vals) and max(abs(v) for v in vals) > 1e-6

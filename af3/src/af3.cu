@@ -58,15 +58,16 @@ static bool uniqueSeedsFlag(const char* arg, std::vector<uint64_t>& seeds) {
 inline bool pairStays16(int n, int C, bool fast, bool keep16) {
   size_t pairs = (size_t)n * n;
   Trunk probe{}; probe.n = n; probe.C = C;
-  return fast && DIFF_HALF && CONF_HALF && pair16Eligible(probe) && !M.flag("trunk.dialect.structuralTokens") &&
+  return fast && DIFF_HALF && CONF_HALF && !fp32ConfidenceBlocks(n) && pair16Eligible(probe) &&
+         !M.flag("trunk.dialect.structuralTokens") &&
          hasW("diffusion.encoder.embedTrunkPairCond") && (int)M.meta("confidence.pairChannels") == C &&
          (keep16 || (shortPair(pairs, C) &&
                      shortPair(pairs, (int)M.meta("diffusion.conditioning.pairChannels"))));
 }
 
 // several GPUs on a sharded pair, at the trunk's or the sampler's end: every rank's rows onto rank 0 into a whole bf16
-// pair, every shared buffer given back (collectively), the other ranks gone; rank 0 folds on alone
-static void pairOntoRank0(Trunk& t) {
+// pair; when finalize is true, every shared buffer is given back and the other ranks leave so rank 0 folds on alone
+static void pairOntoRank0(Trunk& t, bool finalize = true) {
   const size_t row = (size_t)t.n * t.C * 2;
   releaseScratch();                  // (what the trunk or the sampler held: the whole pair is rank 0's largest tensor)
   float* whole = mg::RANK == 0 ? reinterpret_cast<float*>(dallocT<__nv_bfloat16>((size_t)t.n * t.n * t.C)) : nullptr;
@@ -77,6 +78,10 @@ static void pairOntoRank0(Trunk& t) {
       if (rn) CK(cudaMemcpyAsync((char*)whole + (size_t)lo * row, t.zS->peer[r], (size_t)rn * row, cudaMemcpyDefault, STREAM));
     }
   mg::fence();
+  if (!finalize) {
+    if (mg::RANK == 0) { t.pair = whole; t.shardLo = -1; t.shardRows = 0; t.zS = nullptr; }
+    return;
+  }
   mg::release({ "" }, mg::FINAL);   // (every shared buffer: rank 0's pair is whole and its own now, the others leave)
   if (mg::RANK != 0) mg::leave();
   mg::finish();
@@ -599,13 +604,11 @@ static int foldMain(int argc, char** argv) {
   // seed's draws under all of them. Where nothing is drawn - an alignment no deeper than the rows a pass reads, chai-1,
   // an AF3 dump - every seed's trunk is the same trunk, and it is run once for all of them as before.
   std::vector<std::vector<uint64_t>> seedGroups;
-  // (several GPUs keep one trunk: their ranks are dealt out of the trunk's pair once it is done - not yet a trunk a seed)
-  if ((t.drawn || mcPossible) && mg::WORLD == 1) for (uint64_t s : seedList) seedGroups.push_back({ s });
+  if (t.drawn || mcPossible) for (uint64_t s : seedList) seedGroups.push_back({ s });
   else seedGroups.push_back(seedList);
   const int G = (int)seedGroups.size();
   if (G > 1) printf("trunk: one a seed (%d seeds), each drawing its own MSA rows\n", G);
-  else if ((t.drawn || mcPossible) && seedList.size() > 1)
-    printf("trunk: one for every seed on several GPUs, its MSA rows drawn from seed %llu's stream\n", (unsigned long long)seedList[0]);
+  mg::Shared* splitPair = mg::SPLIT;
   auto foldStart = std::chrono::steady_clock::now();
   // what a fold's seed groups add up to: the ranking, the best sample (and its trunk's contact map), the times
   double diffMs = 0, confMs = 0, bestScore = -1e30, trunkMs = 0; int best = 0; uint64_t bestSeed = seedList[0];
@@ -616,6 +619,8 @@ static int foldMain(int argc, char** argv) {
   FrameStreamer frames;
   for (int gi = 0; gi < G; ++gi) {
     const bool lastGroup = gi + 1 == G;
+    int savedLo = -1, savedRows = 0;
+    mg::Shared* savedZS = nullptr;
     t.drawSeed = (uint32_t)seedGroups[gi][0];     // (the high word is the sample's index, sampleSeed: not the trunk's)
     t.mcOn = mcPossible && lf::mcDropoutApplies(t.drawSeed, mcOdds);
     if (t.mcOn) printf("trunk: protenix's MC dropout on the recycled pair (seed %llu)\n", (unsigned long long)t.drawSeed);
@@ -623,6 +628,14 @@ static int foldMain(int argc, char** argv) {
       foldStart = std::chrono::steady_clock::now();
       diffMs = confMs = trunkMs = 0; bestScore = -1e30; best = 0; bestSeed = seedList[0]; bestSS = StructureScores{ false, 0.0 };
       conf = ConfidenceOut{}; x.clear(); bestContact.clear(); ranking.clear();
+    }
+    if (gi > 0 && splitPair && mg::WORLD > 1) {
+      if (t.pair && t.pair != (float*)splitPair->local) { CK(cudaFree(t.pair)); ++MEM_GEN; }
+      t.pair = (float*)splitPair->local;
+      mg::SPLIT = splitPair;
+    }
+    if (gi > 0 && sharded(t) && !t.msa) {
+      t.msa = (float*)mg::shared("trunk.msa", std::max<size_t>(1, (size_t)t.S * t.n * t.Cm * 4)).local;
     }
     if (gi > 0 || t.p16 != want16) {   // a fresh fold (or seed): the trunk restarts from zero recycled state
       size_t pp = (size_t)t.n * t.n * t.C;
@@ -750,12 +763,26 @@ static int foldMain(int argc, char** argv) {
     // card had the room, left the distogram's contacts 0.27 GB short on a 40 GB A100 (pairToF32 releases it only for
     // a pair near the card's limit); the next trunk sizes its own again
     if ((size_t)t.S * t.n > pairs) releaseScratch();
-    if (mg::WORLD > 1 && !sharded(t) && !repl) {   // the trunk done on every rank: the others leave, rank 0 folds on alone
+    if (mg::WORLD > 1 && !sharded(t) && !repl) {   // the trunk done on every rank: the others leave on the last seed, or wait for the next
       mg::SPLIT = nullptr;
       mg::barrier();
-      if (mg::RANK != 0) mg::leave();
-      mg::finish();
-      mg::WORLD = 1; SHORT_PAIR_SHARE = 1;
+      if (lastGroup) {
+        if (mg::RANK != 0) mg::leave();
+        mg::finish();
+        mg::WORLD = 1; SHORT_PAIR_SHARE = 1;
+      } else {
+        if (mg::RANK != 0) {
+          releaseScratch();
+          CHIRALITY = Chirality{};
+          mg::barrier();
+          continue;
+        }
+        const size_t pc = (size_t)t.n * t.n * t.C;
+        float* priv = t.p16 ? reinterpret_cast<float*>(dallocT<__nv_bfloat16>(pc)) : dalloc(pc);
+        CK(cudaMemcpyAsync(priv, t.pair, pc * (t.p16 ? 2 : 4), cudaMemcpyDeviceToDevice, STREAM));
+        CK(cudaStreamSynchronize(STREAM));
+        t.pair = priv;
+      }
     }
     if (!sharded(t)) releaseTrunkMsa(t);
     memReport("trunk: passes done");
@@ -960,13 +987,13 @@ static int foldMain(int argc, char** argv) {
     }
     auto s0 = clock();
     NS = (int)cn;
-    std::vector<uint64_t> seeds;
-    for (size_t k = 0; k < cn; ++k) seeds.push_back(sampleSeed(runs[c0 + k].first, runs[c0 + k].second));
+    std::vector<SampleKey> seeds;
+    for (size_t k = 0; k < cn; ++k) seeds.push_back(SampleKey{ runs[c0 + k].first, (uint32_t)runs[c0 + k].second });
     // several GPUs with the diffusion whole on every rank and several samples a batch: the samples DEALT, sample k on
     // rank k % N (each its own seed, so the same walk as in the batch), the coordinates gathered after - every rank
     // ran every sample before, the whole batch's diffusion on each
     const bool dealt = (keptLo >= 0 || repl) && mg::WORLD > 1 && cn > 1;
-    std::vector<uint64_t> mySeeds;
+    std::vector<SampleKey> mySeeds;
     for (size_t k = 0; k < cn; ++k) if (!dealt || (int)(k % mg::WORLD) == mg::RANK) mySeeds.push_back(seeds[k]);
     NS = (int)mySeeds.size();
     // --motif=<file>: "<token> <atom> <x> <y> <z>" lines, each named atom of that token found among its dense slots
@@ -1019,6 +1046,7 @@ static int foldMain(int argc, char** argv) {
       for (size_t k = 0; k < cn; ++k)
         CK(cudaMemcpy(xs.data() + k * per, (const float*)xS.peer[k % mg::WORLD] + k * per, per * 4, cudaMemcpyDefault));
       mg::hostFence();           // (no rank writes its slots again before every rank has read them)
+      mg::release({ "sh.xs" });
       NS = (int)cn;
     }
     // the steps' precomputed conditioning (steps x tokens rows, 5 GB at 100 steps and 10761 tokens) is read by
@@ -1075,6 +1103,8 @@ static int foldMain(int argc, char** argv) {
       mg::barrier();                        // (rank 0 has read them)
       mg::freeHostSlots(hs);
     };
+    const bool finalMg = lastGroup && c0 + perBatch >= runs.size();
+    bool nonZeroDone = false;
     if (keptLo >= 0) {                 // (the diffusion ran whole on every rank: its pair given back, the slab's view again)
       t.pair = (float*)t.zS->local; t.shardLo = keptLo; t.shardRows = keptRows; t.p16 = true;
       GRAPHS = false;
@@ -1083,11 +1113,16 @@ static int foldMain(int argc, char** argv) {
     if (sharded(t) && confOnRank0) {
       GRAPHS = false;
       df.trunkPair = nullptr;
-      pairOntoRank0(t);
-      // (then the one-GPU rule for the pair's width: boltz2's and rf3's heads read it f32)
-      TRUNK_PAIR16 = t.p16 && pairStays16(t.n, t.C, fast, keep16);
-      if (!TRUNK_PAIR16) pairToF32(t);
-      if (contact.empty()) contact = contactProbabilities(t);
+      if (!finalMg) { savedLo = t.shardLo; savedRows = t.shardRows; savedZS = t.zS; }
+      pairOntoRank0(t, finalMg);
+      if (mg::RANK != 0) {
+        nonZeroDone = true;
+      } else {
+        // (then the one-GPU rule for the pair's width: boltz2's and rf3's heads read it f32)
+        TRUNK_PAIR16 = t.p16 && pairStays16(t.n, t.C, fast, keep16);
+        if (!TRUNK_PAIR16) pairToF32(t);
+        if (contact.empty()) contact = contactProbabilities(t);
+      }
     }
     if (repl && mg::WORLD > 1) {
       auto sc0 = clock();
@@ -1097,12 +1132,16 @@ static int foldMain(int argc, char** argv) {
         releaseConcatCopies();
       }
       confMs += ms(sc0, clock()); s0 += clock() - sc0;
-      mg::release({ "" }, mg::FINAL);
-      if (mg::RANK != 0) mg::leave();
-      mg::finish();
-      mg::WORLD = 1;
+      if (finalMg) {
+        mg::release({ "" }, mg::FINAL);
+        if (mg::RANK != 0) mg::leave();
+        mg::finish();
+        mg::WORLD = 1;
+      } else if (mg::RANK != 0) {
+        nonZeroDone = true;
+      }
     }
-    if (sharded(t)) {
+    if (sharded(t) && !nonZeroDone) {
       GRAPHS = false;
       releaseScratch();                // (the sampler's: the heads allocate theirs beside the slab)
       df.trunkPair = nullptr;
@@ -1122,7 +1161,7 @@ static int foldMain(int argc, char** argv) {
         const size_t pc = (size_t)t.n * t.n * t.C, nn = (size_t)t.n * t.n;
         const int W = mg::WORLD;
         SHORT_PAIR_SHARE = 1;                 // (the one-GPU head, the whole pair: bf16 only where it is short of room)
-        const bool p16 = shortPair(nn, t.C);
+        const bool p16 = shortPair(nn, t.C) && !fp32ConfidenceBlocks(t.n);
         float* head = whole;
         if (!p16) { head = dalloc(pc); fromBf16K<<<blocks(pc), 256, 0, STREAM>>>(reinterpret_cast<const __nv_bfloat16*>(whole), head, pc); }
         const bool was16 = TRUNK_PAIR16; TRUNK_PAIR16 = p16;
@@ -1142,12 +1181,23 @@ static int foldMain(int argc, char** argv) {
                                                 t.pairMask, t.n, k + 1 == cn));
       }
       confMs += ms(sc0, clock()); s0 += clock() - sc0;   // (the confidence head's time its own, not the sampler's)
-      mg::release({ "" }, mg::FINAL);   // (the others leave: nothing closed, rank 0's own freed)
-      if (mg::RANK != 0) mg::leave();
-      mg::finish();
-      mg::WORLD = 1; SHORT_PAIR_SHARE = 1;
-      t.pair = nullptr; t.shardLo = -1; t.shardRows = 0; t.zS = t.zTS = nullptr; t.msa = nullptr;
-      sh::DLO = -1; sh::DROWS = 0;
+      if (finalMg) {
+        mg::release({ "" }, mg::FINAL);   // (the others leave: nothing closed, rank 0's own freed)
+        if (mg::RANK != 0) mg::leave();
+        mg::finish();
+        mg::WORLD = 1; SHORT_PAIR_SHARE = 1;
+        t.pair = nullptr; t.shardLo = -1; t.shardRows = 0; t.zS = t.zTS = nullptr; t.msa = nullptr;
+        sh::DLO = -1; sh::DROWS = 0;
+      } else if (mg::RANK != 0) {
+        nonZeroDone = true;
+      }
+    }
+    if (nonZeroDone) {
+      NS = 1;
+      releaseConcatCopies();
+      releaseScratch();
+      CHIRALITY = Chirality{};
+      continue;
     }
     NS = 1;
     releaseConcatCopies(); memReport("diffusion");
@@ -1314,18 +1364,20 @@ static int foldMain(int argc, char** argv) {
       }
     }
     }
+    if (mg::RANK == 0) {
     for (auto& name : pending) {
       if (bestSeed != seedGroups[gi][0]) unlink((name + ".part").c_str());
       else if (rename((name + ".part").c_str(), name.c_str()) != 0) {       // (else one seed's structure beside another's embeddings)
         fprintf(stderr, "Error: cannot write %s: %s\n", name.c_str(), strerror(errno)); lfExit(1);
       }
     }
+    }
     trunkMs += ms(f0, f1);
-    if (lastGroup && !framesDir.empty()) {
+    if (mg::RANK == 0 && lastGroup && !framesDir.empty()) {
       frames.finish();
       printf("frames: %d written, %d dropped\n", frames.written, TAP().dropped);
     }
-    if (lastGroup && many && out != "/dev/null") {        // AlphaFold 3's ranking_scores.csv
+    if (mg::RANK == 0 && lastGroup && many && out != "/dev/null") {        // AlphaFold 3's ranking_scores.csv
       FILE* rf = openOut(stem + "_ranking_scores.csv", "w");
       fprintf(rf, "seed,sample,ranking_score\n");
       for (auto& r : ranking) fprintf(rf, "%s\n", r.c_str());
@@ -1337,8 +1389,8 @@ static int foldMain(int argc, char** argv) {
     }
     auto f2 = clock();
     auto f3 = f2;
-    if (lastGroup && !affinityChain.empty() && !affinityPass) affinityFirstX = x;
-    if (lastGroup && affinityPass) {     // the affinity head, on this pass's trunk and its best-ipTM sample (affinity.cuh)
+    if (mg::RANK == 0 && lastGroup && !affinityChain.empty() && !affinityPass) affinityFirstX = x;
+    if (mg::RANK == 0 && lastGroup && affinityPass) {     // the affinity head, on this pass's trunk and its best-ipTM sample (affinity.cuh)
       const int n = t.n;
       if (affinityX.empty()) lfFailJob("Boltz-2's affinity pass: no sample has an ipTM to choose by");
       if (!t.pair) unparkFromHost(t.pair, (size_t)t.n * t.n * t.C * (TRUNK_PAIR16 ? 2 : 4));
@@ -1391,6 +1443,15 @@ static int foldMain(int argc, char** argv) {
     // (and rf3's chirality index, whose arrays were scratch: kept, the next fold read freed memory in chiralGradK - an
     // illegal address on every fold after the first - a batch's next input, a served job - since before the tcgen05 work)
     CHIRALITY = Chirality{};
+    if (savedZS && mg::RANK == 0) {
+      if (t.pair) { CK(cudaFree(t.pair)); ++MEM_GEN; }
+      t.zS = savedZS; t.pair = (float*)t.zS->local; t.shardLo = savedLo; t.shardRows = savedRows; t.p16 = true;
+    }
+    if (splitPair && !lastGroup && mg::RANK == 0) {
+      if (t.pair && t.pair != (float*)splitPair->local) { CK(cudaFree(t.pair)); ++MEM_GEN; }
+      t.pair = (float*)splitPair->local;
+    }
+    if (!lastGroup && mg::WORLD > 1) mg::barrier();
   }
   return 0;
   };

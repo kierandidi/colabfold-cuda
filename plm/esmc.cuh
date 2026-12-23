@@ -330,12 +330,11 @@ inline bool towerFp8Decide(int layers, int C, int ffn) {
   towerW8Cache();
   if (TOWER_FP8 < 0) {
     const size_t bytes = (size_t)layers * ((size_t)C * (4 * (size_t)C + 3 * (size_t)ffn) + 4 * (6 * (size_t)C + 2 * (size_t)ffn));
-    // an int8-resident tower (ESM-C 6B's blob, an export's codes): e4m3 on every FP8 card, in place of expanding each
-    // matrix to f16 before every GEMM (22 ms of a 750-residue fold on a GH200) - one 8-bit form for another, crystal RMSDs
-    // unchanged. An f16 mirror (600M, 300M): where the port's FP8 forms run (fp8Tensor) - on a GH200 e4m3 moved 600M's
-    // pLDDT 1.5-1.9 on two gate cases for no time, its GEMMs being a sliver of the fold
+    // an int8-resident tower (ESM-C 6B's blob, an export's codes): keep int8 -> f16 by default; re-quantising
+    // int8 -> f16 -> e4m3 double-quantises weights and degrades multimer interface ranking for negligible speedup.
+    // An f16 mirror (600M, 300M): where the port's FP8 forms run (fp8Tensor).
     const bool int8 = towerResident("blocks/0/qkv/weights");
-    TOWER_FP8 = towerFp8Possible() && (int8 || fp8Tensor()) && (C & 15) == 0 && (ffn & 15) == 0 && roomFor(bytes) ? 1 : 0;
+    TOWER_FP8 = towerFp8Possible() && !int8 && fp8Tensor() && (C & 15) == 0 && (ffn & 15) == 0 && roomFor(bytes) ? 1 : 0;
   }
   return TOWER_FP8 == 1;
 }
@@ -385,7 +384,7 @@ inline void towerGemmPre(const half* xh, const std::string& w, float* Y, size_t 
   if (const std::string k = towerKey(w); M.isResident(k)) {
     ResidentInt8 r = M.residentInt8(k);
     if (!r.scales32 || r.rows != (size_t)in || r.block != out || r.elements != (size_t)in * out) {
-      fprintf(stderr, "%s is not a [%d, %d] int8 matrix with a float32 scale a column\n", k.c_str(), in, out); exit(1);
+      fprintf(stderr, "%s is not a [%d, %d] int8 matrix with a float32 scale a column\n", k.c_str(), in, out); lfExit(1);
     }
     __half* w16 = scratch<__half>("tower.w16", r.elements);
     const int g = (int)((r.rows + r.rowBlocks - 1) / r.rowBlocks);

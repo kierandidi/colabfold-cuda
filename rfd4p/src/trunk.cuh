@@ -34,6 +34,8 @@ struct Dims {
   int n = 0, D = 0, P = 0, C = 0, PC = 0, TRI = 0, H = 0, nlayers = 0, everyN = 2;
   int seqF = 0, condF = 0, pairF = 0, pairCondF = 0, classes = 147, latent = 32;
   int nTokenTypes = 7;
+  int recycleCondDim = 1;  // nn.recycle.conditioning_dim (1 => canonical 2-state fast path)
+  int recycleCondOff = -1; // optional column offset of recycle_remaining in condF
   int normType = 0;     // 0: rmsnorm, 1: layernorm
   int triMultGate = 0;  // 0: sigmoid, 1: silu
   int pairWrite = 0;    // 0: hadamard, 1: outer sum
@@ -399,6 +401,12 @@ inline void pairBiasAttention(const float* nodes, const TZ* pair, const float* p
 // left to win is bytes, not arithmetic. The contraction still accumulates in f32 - a sum over n of
 // products is where half overflows, which is the one place AF3's pair track keeps f32 too.
 // (TN: the type of the norm left behind for the next stage - e4m3 where the FP8 pair transition reads it)
+inline bool triHasInBias(const std::string& pre) {
+  return hasW(wn(pre + ".linear_a_p.bias")) || hasW(wn(pre + ".linear_a_g.bias")) ||
+         hasW(wn(pre + ".linear_b_p.bias")) || hasW(wn(pre + ".linear_b_g.bias")) ||
+         hasW(wn(pre + ".linear_g.bias"));
+}
+
 template <class TZ, class TP, bool LONG, class TN = TP>
 inline void triangleT(TZ* z, const TP* zNormIn, const float* pairMask, const Dims& d, bool outgoing,
                       const std::string& pre, TN* nextNorm, const float* nextW, const float* nextB,
@@ -462,7 +470,8 @@ inline void triangleT(TZ* z, const TP* zNormIn, const float* pairMask, const Dim
   // 301 5.08 -> 4.80, 383 7.51 -> 6.76, 511 12.55 -> 11.49; 241..251 level.
   size_t ps = rows, prow = rows;
   unsigned gn = 0, gnp = 0;
-  const bool useFold = FOLD && d.triMultGate == 0 && (cZ == 384 || cZ == 256);
+  const bool hasInBias = triHasInBias(pre);
+  const bool useFold = FOLD && !hasInBias && d.triMultGate == 0 && (cZ == 384 || cZ == 256);
   if (useFold) {
     if (n % 2 != 0 && n >= RFD4P_GRID_FROM && triInAvailable(cZ, cH) && triOutAvailable<TZ, TN>(nextNorm != nullptr, nextStats != nullptr, cZ, cH)) {
       gn = (unsigned)n; gnp = (unsigned)(n + 1); prow = (size_t)gnp * gnp;
@@ -484,6 +493,15 @@ inline void triangleT(TZ* z, const TP* zNormIn, const float* pairMask, const Dim
   if (zStats && !fusedIn) { fprintf(stderr, "rfd4p: the triangle was handed norm statistics and has no fused input\n"); lfExit(1); }
   if (!fusedIn) {
     linearPlanes<TP>(zNorm, planes, ps, cZ, fusedOut, fused);
+    if (hasInBias) {
+      if (const float* b = optW(wn(pre + ".linear_a_p.bias"))) addPlaneBias<TP>(planes, b, rows, ps, cH);
+      if (const float* b = optW(wn(pre + ".linear_a_g.bias"))) addPlaneBias<TP>(planes + ps * (size_t)cH, b, rows, ps, cH);
+      if (const float* b = optW(wn(pre + ".linear_b_p.bias"))) addPlaneBias<TP>(planes + 2 * ps * (size_t)cH, b, rows, ps, cH);
+      if (const float* b = optW(wn(pre + ".linear_b_g.bias"))) addPlaneBias<TP>(planes + 3 * ps * (size_t)cH, b, rows, ps, cH);
+      if constexpr (!LONG) {
+        if (const float* b = optW(wn(pre + ".linear_g.bias"))) addPlaneBias<TP>(planes + 4 * ps * (size_t)cH, b, rows, ps, cZ);
+      }
+    }
     if (d.triMultGate == 1) gatePlanes<TP, true>(planes, pairMask, rows, cH, ps);
     else gatePlanes<TP, false>(planes, pairMask, rows, cH, ps);
   }
@@ -550,6 +568,7 @@ inline void triangleT(TZ* z, const TP* zNormIn, const float* pairMask, const Dim
   if constexpr (LONG) {
     TP* gate = scratch<TP>("rfd4p.tri.gate", rows * cZ);
     linear<TP, TP>(zNorm, gate, rows, cZ, cZ, wn(pre + ".linear_g.weight"), true);
+    if (const float* gb = optW(wn(pre + ".linear_g.bias"))) addBiasT<TP>(gate, gb, rows, cZ);
     if (d.triMultGate == 1) {
       if (zBias) gateAddThenLn<float, TP, TZ, TN, false, true>(xProj32, gate, pairMask, z, nextNorm, nextW, nextB, rows, cZ);
       else gateAddThenLn<TP, TP, TZ, TN, false, true>(xProj16, gate, pairMask, z, nextNorm, nextW, nextB, rows, cZ);
@@ -693,9 +712,11 @@ inline void pairReprUpdate(const float* s, TZ* z, const float* mask, const float
   F8* norm8 = tr8 ? scratch<F8>("rfd4p.pu.norm8", rows * P) : nullptr;
   // 🔴 THE TRIANGLES' INPUT NORMS ARE NEVER WRITTEN where the fused input kernel runs (triin.cuh's raw form): the
   // kernel that writes z leaves (mean, 1/std) a pair instead of the normed row, and the triangle's GEMM reads z.
+  const bool triBiased = doTri && (triHasInBias(pre + ".tri_mult_out") || triHasInBias(pre + ".tri_mult_in"));
   bool raw = false;
-  if constexpr (std::is_same_v<TZ, half>)
-    raw = fuse && doTri && d.triMultGate == 0 && triInAvailable(P, d.TRI);
+  if constexpr (std::is_same_v<TZ, half>) {
+    raw = fuse && doTri && !triBiased && d.triMultGate == 0 && triInAvailable(P, d.TRI);
+  }
   float2* st1 = raw ? scratch<float2>("rfd4p.pu.st1", rows) : nullptr;
   float2* st2 = raw ? scratch<float2>("rfd4p.pu.st2", rows) : nullptr;
   if (raw) {
@@ -809,10 +830,25 @@ inline void tokenLayer(float* s, const TZ* z, const CondPack& cond, int layer, c
 // the hadamard write, the transition's residual and both triangles' gated adds - every one of which
 // is at its bandwidth already. The f32 arm keeps f32, the oracle compares in f32 either way, and the
 // recycle projection and the heads are unchanged: only the storage narrows.
+// Synthesize `recycle_remaining = bucket` one-hot slice from `base` (`recycle_remaining = None`).
+__global__ void setRecycleBucketK(const float* __restrict__ base, const float* __restrict__ mask,
+                                  float* __restrict__ out, int n, int condF, int off, int rdim,
+                                  int bucket) {
+  size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= (size_t)n * (size_t)condF) return;
+  const int tok = (int)(i / condF), col = (int)(i - (size_t)tok * condF);
+  float v = base[i];
+  if (col >= off && col < off + rdim) {
+    v = (mask[tok] != 0.f && (col - off) == bucket) ? 1.f : 0.f;
+  }
+  out[i] = v;
+}
+
 template <class TZ>
 inline void forwardT(Trunk& t, const float* seq, const float* cond0, const float* cond1,
                      const float* pairF, const float* pairCondF, int nRecycle, bool wantInsertion,
-                     const std::function<void(const char*, const float*, size_t)>& tap = nullptr) {
+                     const std::function<void(const char*, const float*, size_t)>& tap = nullptr,
+                     const std::vector<const float*>* condBuckets = nullptr) {
   const Dims& d = t.d;
   const size_t n = d.n, pairs = d.pairs();
   const int D = d.D, P = d.P, C = d.C, PC = d.PC;
@@ -832,6 +868,9 @@ inline void forwardT(Trunk& t, const float* seq, const float* cond0, const float
     }
   };
 
+  const bool hasSCycle = d.hasRecycle && hasW(wn("nn.s_cycle_proj.weight"));
+  const int cycles = hasSCycle ? std::max(1, nRecycle) : 1;
+
   // c = two SwiGLU transitions of the conditioning features, with no residual between them.
   auto buildCond = [&](const float* feats, const char* slot) {
     float* c = scratch<float>(slot, n * C);
@@ -842,12 +881,41 @@ inline void forwardT(Trunk& t, const float* seq, const float* cond0, const float
     swiGluTransition(tmp, c, n, C, 2, mask, "nn.transition_c_2");
     return c;
   };
-  const float* c0 = buildCond(cond0, "rfd4p.c0");
-  const float* c1 = nRecycle > 1 ? buildCond(cond1, "rfd4p.c1") : c0;
-  emit("o/c", c0, n * C);
+  const int rdim = std::max(std::max(1, d.recycleCondDim), condBuckets ? (int)condBuckets->size() : 1);
+  const bool multiRecycle = cycles > 1 && rdim > 1;
   CondPack pack0, pack1;
-  buildCondPack(c0, d, "rfd4p.pack0", pack0);
-  if (nRecycle > 1) buildCondPack(c1, d, "rfd4p.pack1", pack1);
+  std::vector<CondPack> bucketPacks;
+  if (multiRecycle) {
+    const int nBuckets = std::min(cycles, rdim);
+    bucketPacks.resize((size_t)nBuckets);
+    float* syn = (d.recycleCondOff >= 0 && d.recycleCondOff + rdim <= d.condF)
+                     ? scratch<float>("rfd4p.cond.syn", n * (size_t)d.condF)
+                     : nullptr;
+    for (int b = 0; b < nBuckets; ++b) {
+      const float* cb = nullptr;
+      if (condBuckets && (size_t)b < condBuckets->size() && (*condBuckets)[(size_t)b] != nullptr) {
+        cb = (*condBuckets)[(size_t)b];
+      } else if (syn) {
+        setRecycleBucketK<<<blocks(n * (size_t)d.condF), 256, 0, STREAM>>>(
+            cond0, mask, syn, d.n, d.condF, d.recycleCondOff, rdim, b);
+        cb = syn;
+      } else {
+        cb = (b == 0) ? cond1 : cond0;
+      }
+      const float* cB = buildCond(cb, b == nBuckets - 1 ? "rfd4p.c0" : "rfd4p.c1");
+      if (b == nBuckets - 1) emit("o/c", cB, n * C);
+      buildCondPack(cB, d, ("rfd4p.packb." + std::to_string(b)).c_str(), bucketPacks[(size_t)b]);
+    }
+  } else {
+    const float* c0 = buildCond(cond0, "rfd4p.c0");
+    emit("o/c", c0, n * C);
+    buildCondPack(c0, d, "rfd4p.pack0", pack0);
+    if (cycles > 1) {
+      const float* cb = (condBuckets && !condBuckets->empty() && (*condBuckets)[0]) ? (*condBuckets)[0] : cond1;
+      const float* c1 = buildCond(cb, "rfd4p.c1");
+      buildCondPack(c1, d, "rfd4p.pack1", pack1);
+    }
+  }
 
   float* sInit = scratch<float>("rfd4p.sInit", n * D);
   linear<float, float>(seq, sInit, n, d.seqF, D, wn("nn.init_repr_factory.linear_out.weight"), true);
@@ -889,9 +957,7 @@ inline void forwardT(Trunk& t, const float* seq, const float* cond0, const float
 
   CK(cudaMemsetAsync(t.s, 0, n * D * sizeof(float), STREAM));
   if (hasPairTrack) CK(cudaMemsetAsync(z, 0, pairs * P * sizeof(TZ), STREAM));
-  const bool hasSCycle = d.hasRecycle && hasW(wn("nn.s_cycle_proj.weight"));
   const bool hasZCycle = hasPairTrack && d.hasRecycle && hasW(wn("nn.z_cycle_proj.weight"));
-  const int cycles = hasSCycle ? std::max(1, nRecycle) : 1;
   for (int cycle = 0; cycle < cycles; ++cycle) {
     // s = s_init + Lin(Norm(s)), z = z_init + Lin(Norm(z)); both are zero on the first cycle.
     if (hasSCycle) {
@@ -918,7 +984,10 @@ inline void forwardT(Trunk& t, const float* seq, const float* cond0, const float
       if (hasPairTrack) CK(cudaMemcpyAsync(z, zInitZ, pairs * P * sizeof(TZ), cudaMemcpyDeviceToDevice, STREAM));
     }
 
-    const CondPack& pack = cycle == 0 ? pack0 : pack1;
+    const CondPack& pack =
+        multiRecycle
+            ? bucketPacks[(size_t)std::min(cycles - cycle - 1, (int)bucketPacks.size() - 1)]
+            : (cycle == 0 ? pack0 : pack1);
     const bool last = cycle == cycles - 1;
     half* carry = nullptr;
     for (int i = 0; i < d.nlayers; ++i) {
@@ -975,11 +1044,12 @@ inline void forwardT(Trunk& t, const float* seq, const float* cond0, const float
 
 inline void forward(Trunk& t, const float* seq, const float* cond0, const float* cond1,
                     const float* pairF, const float* pairCondF, int nRecycle, bool wantInsertion,
-                    const std::function<void(const char*, const float*, size_t)>& tap = nullptr) {
+                    const std::function<void(const char*, const float*, size_t)>& tap = nullptr,
+                    const std::vector<const float*>* condBuckets = nullptr) {
   if (F32_TF32) {
-    forwardT<half>(t, seq, cond0, cond1, pairF, pairCondF, nRecycle, wantInsertion, tap);
+    forwardT<half>(t, seq, cond0, cond1, pairF, pairCondF, nRecycle, wantInsertion, tap, condBuckets);
   } else {
-    forwardT<float>(t, seq, cond0, cond1, pairF, pairCondF, nRecycle, wantInsertion, tap);
+    forwardT<float>(t, seq, cond0, cond1, pairF, pairCondF, nRecycle, wantInsertion, tap, condBuckets);
   }
 }
 

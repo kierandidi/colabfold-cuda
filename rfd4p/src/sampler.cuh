@@ -21,15 +21,18 @@ namespace rfd4p {
 // the reference rounds, so the port rounds in the same places.
 // `mode`: 0 `vf_tsr`, 1 `vf`, 2 `sc` (flow.js `simulationStep`, which says what each is). `r` is the
 // score's rescaling - the tsr ratio for `vf_tsr`, 1.5 on `sc`'s ODE tail.
+// `param`: 0 `"v"` (raw output is velocity), 1 `"x_1"` (raw output is clean estimate; `v = (out - x) / (1 - t + 1e-5)`).
 __global__ void simulationStepK(float* __restrict__ x, const float* __restrict__ v,
                                 float* __restrict__ x1, const float* __restrict__ eps,
                                 const float* __restrict__ emit, size_t count, int dim, double t,
-                                double dt, double gt, double r, double std_, int stochastic, int mode) {
+                                double dt, double gt, double r, double std_, int stochastic,
+                                int mode, int param) {
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= count) return;
   const bool live = emit[i / dim] != 0.f;
-  const float xi = x[i], vi = v[i];
-  x1[i] = live ? (float)(xi + (float)((1.0 - t) * vi)) : 0.f;
+  const float xi = x[i], outi = v[i];
+  const double vi = param == 1 ? ((double)outi - (double)xi) / (1.0 - t + 1e-5) : (double)outi;
+  x1[i] = live ? (param == 1 ? outi : (float)(xi + (float)((1.0 - t) * vi))) : 0.f;
   if (mode == 0 && t == 0.0) return;
   double delta;
   if (mode == 1) {
@@ -74,13 +77,13 @@ __global__ void centerEmittedK(float* __restrict__ x, const float* __restrict__ 
 
 inline void simulationStep(float* x, const float* v, float* x1, const float* eps, const float* emit,
                            size_t count, int dim, double t, double dt, double gt,
-                           const StepCfg& step) {
+                           const StepCfg& step, int param = 0) {
   const int mode = step.mode == "vf" ? 1 : step.mode == "sc" ? 2 : 0;
   const double r = mode == 0 ? tsrRatio(t, step.tsrK, step.tsrSigma) : 1.5;
   const bool stochastic = isStochastic(t, step);
   const double sd = stochastic ? std::sqrt(2 * gt * step.scScaleNoise * dt) : 0.0;
   simulationStepK<<<blocks(count), 256, 0, STREAM>>>(x, v, x1, eps, emit, count, dim, t, dt, gt, r,
-                                                     sd, stochastic ? 1 : 0, mode);
+                                                     sd, stochastic ? 1 : 0, mode, param);
   if (step.center) centerEmittedK<<<dim, 256, 0, STREAM>>>(x, emit, (int)(count / dim), dim);
 }
 
