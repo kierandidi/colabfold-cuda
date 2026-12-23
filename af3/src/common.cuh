@@ -3,8 +3,11 @@
 #include <cublas_v2.h>
 #include <cublasLt.h>
 #include <cuda_bf16.h>
+#include <cctype>
 #include <cerrno>
 #include <charconv>
+#include <climits>
+#include <stdexcept>
 #include <dirent.h>
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -88,11 +91,55 @@ namespace lfdone { inline LF_TLS std::string path, log; inline LF_TLS int consol
   _exit(code);
 }
 
+// Recoverable per-job failure: inside --serve (lfdone::path set), throw so the server cleans up the
+// job, writes its .done with `code`, and stays up for the next job; in a cold run, print and exit.
+struct JobFailure : std::runtime_error {
+  int code;
+  JobFailure(const std::string& msg, int c = 1) : std::runtime_error(msg), code(c) {}
+};
+[[noreturn]] inline void lfFailJob(const std::string& msg, int code = 1) {
+  if (!lfdone::path.empty()) throw JobFailure(msg, code);
+  fprintf(stderr, "%s\n", msg.c_str());
+  lfExit(code);
+}
+
+// Strict integer and floating-point CLI flag parsers: reject empty values, leading/trailing garbage,
+// overflow, NaN/Inf, and out-of-range values.
+inline bool strictIntFlag(const char* name, const char* v, int& out, int minVal, int maxVal = INT_MAX) {
+  const size_t len = v ? strlen(v) : 0;
+  int val = 0;
+  auto r = len ? std::from_chars(v, v + len, val) : std::from_chars_result{v, std::errc::invalid_argument};
+  if (r.ec != std::errc() || r.ptr != v + len || val < minVal || val > maxVal) {
+    fprintf(stderr, "%s takes an integer >= %d, not %s\n", name, minVal, v ? v : "");
+    return false;
+  }
+  out = val;
+  return true;
+}
+inline bool strictDoubleFlag(const char* name, const char* v, double& out, double minVal,
+                             bool strictGreater = false, double maxVal = HUGE_VAL) {
+  const size_t len = v ? strlen(v) : 0;
+  if (!len || std::isspace((unsigned char)v[0])) {
+    fprintf(stderr, "%s takes a finite number %s %g, not %s\n", name, strictGreater ? ">" : ">=", minVal, v ? v : "");
+    return false;
+  }
+  char* end = nullptr;
+  errno = 0;
+  const double val = std::strtod(v, &end);
+  const bool inRange = (strictGreater ? (val > minVal) : (val >= minVal)) && val <= maxVal;
+  if (errno == ERANGE || end != v + len || !std::isfinite(val) || !inRange) {
+    fprintf(stderr, "%s takes a finite number %s %g, not %s\n", name, strictGreater ? ">" : ">=", minVal, v);
+    return false;
+  }
+  out = val;
+  return true;
+}
+
 // a file a fold writes its results to, or a sentence naming it and the job's end (colabfold-cuda#6: an unchecked fopen
 // crashed the process when --out named a folder that did not exist)
 inline FILE* openOut(const std::string& path, const char* mode) {
   FILE* f = fopen(path.c_str(), mode);
-  if (!f) { fprintf(stderr, "Error: cannot write %s: %s\n", path.c_str(), strerror(errno)); lfExit(1); }
+  if (!f) lfFailJob("Error: cannot write " + path + ": " + strerror(errno));
   return f;
 }
 // ---------------------------------------------------------------- process settings
@@ -593,7 +640,7 @@ inline FILE* openNpy(const std::string& path, const std::vector<size_t>& shape) 
 }
 inline void closeNpy(FILE* f, const std::string& path) {
   bool failed = ferror(f);
-  if (fclose(f) || failed) { fprintf(stderr, "cannot finish writing %s\n", path.c_str()); lfExit(1); }
+  if (fclose(f) || failed) lfFailJob("cannot finish writing " + path);
 }
 inline void writeNpy(const std::string& path, const std::vector<float>& data, const std::vector<size_t>& shape) {
   FILE* f = openNpy(path, shape);
@@ -956,20 +1003,29 @@ struct Model {
   std::deque<Segment> segs;          // (a deque: an upload thread holds a reference while another file loads)
   void load(const std::string& dir) {
     std::ifstream idx(dir + "/model.idx");
-    if (!idx) { fprintf(stderr, "no %s/model.idx\n", dir.c_str()); lfExit(1); }
+    if (!idx) lfFailJob("no " + dir + "/model.idx");
     int seg = (int)segs.size();
+    auto rollback = [&](int fd, const std::string& msg) {
+      if (fd >= 0) close(fd);
+      for (auto it = index.begin(); it != index.end();) {
+        if (it->second.seg == seg) it = index.erase(it);
+        else ++it;
+      }
+      lfFailJob(msg);
+    };
     std::string line;
     while (std::getline(idx, line)) {
       std::istringstream in(line); char kind; std::string name; in >> kind >> name;
       Entry e{kind, 0, 0, 0, seg};
       if (kind == 'm') in >> e.value; else in >> e.offset >> e.length;
-      if (index.count(name)) { fprintf(stderr, "%s is in two model directories\n", name.c_str()); lfExit(1); }
+      if (index.count(name)) rollback(-1, name + " is in two model directories");
       index[name] = e;
     }
     // neither read nor mapped yet (a 1.4 GB read into a host vector was 1.7 s of every run)
     int fd = open((dir + "/model.bin").c_str(), O_RDONLY);
-    if (fd < 0) { fprintf(stderr, "no %s/model.bin\n", dir.c_str()); lfExit(1); }
-    struct stat st; fstat(fd, &st);
+    if (fd < 0) rollback(-1, "no " + dir + "/model.bin");
+    struct stat st;
+    if (fstat(fd, &st) != 0) rollback(fd, "cannot stat " + dir + "/model.bin");
     size_t bytes = (size_t)st.st_size;
     Segment sg{nullptr, bytes, nullptr};
     sg.fd = fd;
@@ -980,18 +1036,21 @@ struct Model {
     }
     std::sort(ts.begin(), ts.end(), [](const Entry* a, const Entry* b) { return a->offset < b->offset; });
     size_t at = 0, end = 0;          // a tensor sharing (or overlapping) the last one's range keeps its place in it
+    const size_t maxWords = bytes / 4;
     for (Entry* e : ts) {
+      if (e->length > maxWords || e->offset > maxWords - e->length)
+        rollback(fd, dir + "/model.bin is shorter than its index");
       if (!sg.runs.empty() && e->offset < end) {
         const Run& r = sg.runs.back();
         e->devOffset = (r.dst + (e->offset * 4 - r.src)) / 4;
-        if (e->offset + e->length > end) { fprintf(stderr, "%s/model.bin: overlapping tensors\n", dir.c_str()); lfExit(1); }
+        if (e->offset + e->length > end) rollback(fd, dir + "/model.bin: overlapping tensors");
         continue;
       }
       at = (at + 3) / 4 * 4;
       e->devOffset = at;
       sg.runs.push_back({e->offset * 4, at * 4, e->length * 4});
       at += e->length; end = e->offset + e->length;
-      if (end * 4 > bytes) { fprintf(stderr, "%s/model.bin is shorter than its index\n", dir.c_str()); lfExit(1); }
+      if (end > maxWords) rollback(fd, dir + "/model.bin is shorter than its index");
     }
     sg.deviceBytes = at * 4;
     segs.push_back(sg);
@@ -1334,15 +1393,18 @@ struct Model {
   std::vector<std::string> unload(int seg) {
     std::vector<std::string> names;
     for (auto it = index.begin(); it != index.end();) {
-      if (it->second.seg == seg) { names.push_back(it->first); it = index.erase(it); }
+      if (it->second.seg >= seg) { names.push_back(it->first); it = index.erase(it); }
       else ++it;
     }
-    Segment& s = segs[seg];
-    if (s.device) { lfDeviceSynchronize(); lfFree(s.device); s.device = nullptr; }
-    for (auto& [g, h] : s.halfMirrors) lfFree(h);
-    s.halfMirrors.clear();
-    if (s.data) { munmap((void*)s.data, std::max<size_t>(s.bytes, 1)); s.data = nullptr; }
-    if (s.fd >= 0) { close(s.fd); s.fd = -1; }
+    for (size_t si = (size_t)seg; si < segs.size(); ++si) {
+      Segment& s = segs[si];
+      if (s.device) { lfDeviceSynchronize(); lfFree(s.device); s.device = nullptr; }
+      for (auto& [g, h] : s.halfMirrors) lfFree(h);
+      s.halfMirrors.clear();
+      if (s.data) { munmap((void*)s.data, std::max<size_t>(s.bytes, 1)); s.data = nullptr; }
+      if (s.fd >= 0) { close(s.fd); s.fd = -1; }
+    }
+    if ((size_t)seg < segs.size()) segs.resize((size_t)seg);
     return names;
   }
   // the whole directory's device copy now (af3 --wait-input does this while the input is exported)
@@ -2109,10 +2171,15 @@ inline void serveJobs(const std::string& dir, const char* name,
     auto noLog = [&] { fprintf(stderr, "Error: cannot write %s.log: %s\n", base.c_str(), strerror(errno)); return 1; };
     lfdone::path = base + ".done";    // (a fatal error writes it: lfExit)
     SHORT_PAIR_OWN = 0;                // (every port: a job's own room, never its predecessor's - shortPair)
+    auto runFold = [&]() {
+      try { return fold(input, flags); }
+      catch (const JobFailure& e) { fprintf(stderr, "%s\n", e.what()); return e.code; }
+      catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); return 1; }
+    };
     if (lfio::perThread) {             // (--multi: this thread's lines to its job's log; the others' stay theirs)
       if (FILE* log = fopen((base + ".log").c_str(), "w")) {
         lfio::log = log;
-        code = fold(input, flags);
+        code = runFold();
         fclose(log); lfio::log = nullptr;
       } else code = noLog();
       CK(cudaStreamSynchronize(STREAM));    // (its own stream: a device-wide sync would wait on the other threads' folds)
@@ -2123,7 +2190,7 @@ inline void serveJobs(const std::string& dir, const char* name,
         int saved = dup(1), savedErr = dup(2);
         dup2(log, 1); dup2(log, 2); close(log);
         lfdone::log = base + ".log"; lfdone::console = savedErr;
-        code = fold(input, flags);
+        code = runFold();
         lfdone::console = -1;
         fflush(stdout); fflush(stderr); dup2(saved, 1); dup2(savedErr, 2); close(saved); close(savedErr);
       }

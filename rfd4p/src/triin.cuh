@@ -117,7 +117,18 @@ __global__ void __launch_bounds__(128) triInK(const half* __restrict__ X, const 
 // column beside it). Made once a triangle and form.
 struct TriInW { const half* w; const float2* uv; };
 inline TriInW triInWeights(const std::string& pre, int C, int H, bool raw) {
-  static std::map<std::string, TriInW> cache;
+  static LF_TLS std::map<std::string, TriInW> cache;
+  static LF_TLS bool hooked = false;
+  if (!hooked) {
+    FORGET_HOOKS.push_back([] {
+      for (auto& [k, v] : cache) {
+        if (v.w) CK(cudaFree(const_cast<half*>(v.w)));
+        if (v.uv) CK(cudaFree(const_cast<float2*>(v.uv)));
+      }
+      cache.clear();
+    });
+    hooked = true;
+  }
   const std::string key = pre + (raw ? "|raw" : "");
   auto it = cache.find(key);
   if (it != cache.end()) return it->second;

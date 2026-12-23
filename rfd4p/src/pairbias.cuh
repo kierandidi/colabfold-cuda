@@ -17,7 +17,15 @@
 namespace rfd4p {
 // g_c B[h][c] as f16 [NT * 8][C], zero rows past `heads`. Made once a name.
 inline const half* pairBiasFolded(const std::string& normW, const std::string& biasW, int heads, int C) {
-  static std::map<std::string, const half*> cache;
+  static LF_TLS std::map<std::string, const half*> cache;
+  static LF_TLS bool hooked = false;
+  if (!hooked) {
+    FORGET_HOOKS.push_back([] {
+      for (auto& [k, p] : cache) if (p) CK(cudaFree(const_cast<half*>(p)));
+      cache.clear();
+    });
+    hooked = true;
+  }
   auto it = cache.find(biasW);
   if (it != cache.end()) return it->second;
   const int rows = (heads + 7) / 8 * 8;
@@ -98,7 +106,15 @@ pairBiasMmaK(const __half* __restrict__ z, const __half* __restrict__ wb, const 
 // Two layers' folded weights, one after the other: [2 * heads padded to 8][C].
 inline const half* pairBiasFolded2(const std::string& normW, const std::string& biasW, const std::string& normW2,
                                    const std::string& biasW2, int heads, int C) {
-  static std::map<std::string, const half*> cache;
+  static LF_TLS std::map<std::string, const half*> cache;
+  static LF_TLS bool hooked = false;
+  if (!hooked) {
+    FORGET_HOOKS.push_back([] {
+      for (auto& [k, p] : cache) if (p) CK(cudaFree(const_cast<half*>(p)));
+      cache.clear();
+    });
+    hooked = true;
+  }
   auto it = cache.find(biasW + "|" + biasW2);
   if (it != cache.end()) return it->second;
   const int rows = (2 * heads + 7) / 8 * 8;

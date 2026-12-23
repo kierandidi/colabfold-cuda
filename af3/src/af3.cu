@@ -185,16 +185,16 @@ static int foldMain(int argc, char** argv) {
     else if (!strcmp(argv[i], "--fold")) {}    // (accepted: every fold folds - the worker, the gates and the standalone pass it)
     else if (!strcmp(argv[i], "--profile")) profile = true;
     else if (!strcmp(argv[i], "--chai-second-order")) CHAI_SECOND_ORDER = true;     // chai-lab's two calls a step
-    else if (!strncmp(argv[i], "--steps=", 8)) steps = atoi(argv[i] + 8);
-    else if (!strncmp(argv[i], "--recycles=", 11)) recycles = atoi(argv[i] + 11);
-    else if (!strncmp(argv[i], "--memory=", 9)) memoryGB = atof(argv[i] + 9);   // GB this process may hold (common.cuh, memBudget)
-    else if (!strncmp(argv[i], "--recycle-tolerance=", 20)) recycleTolerance = atof(argv[i] + 20);   // angstroms; 0 off
+    else if (!strncmp(argv[i], "--steps=", 8)) { if (!strictIntFlag("--steps", argv[i] + 8, steps, 1)) return 1; }
+    else if (!strncmp(argv[i], "--recycles=", 11)) { if (!strictIntFlag("--recycles", argv[i] + 11, recycles, 0)) return 1; }
+    else if (!strncmp(argv[i], "--memory=", 9)) { if (!strictDoubleFlag("--memory", argv[i] + 9, memoryGB, 0.0, true)) return 1; }   // GB this process may hold (common.cuh, memBudget)
+    else if (!strncmp(argv[i], "--recycle-tolerance=", 20)) { if (!strictDoubleFlag("--recycle-tolerance", argv[i] + 20, recycleTolerance, 0.0, false)) return 1; }   // angstroms; 0 off
     else if (!strncmp(argv[i], "--samples=", 10)) { if (!samplesFlag(argv[i] + 10, samples)) return 1; }
     else if (!strcmp(argv[i], "--af3-defaults")) af3Defaults = true;
     else if (!strcmp(argv[i], "--defaults")) modelDefaults = true;   // the model's own package's (nativeRunSettings)
     else if (!strncmp(argv[i], "--msa-draw=", 11)) { if (!msaDrawFlag(argv[i] + 11)) return 1; }   // slot (default) | pass
     else if (int r = diffusionFlag(argv[i], diffusion)) { if (r < 0) return 1; }                 // --schedule=, --update=, --no-churn (sampler.cuh)
-    else if (!strncmp(argv[i], "--sigma-max=", 12)) SAMPLER_SIGMA_MAX = atof(argv[i] + 12);   // where diffusion starts
+    else if (!strncmp(argv[i], "--sigma-max=", 12)) { if (!strictDoubleFlag("--sigma-max", argv[i] + 12, SAMPLER_SIGMA_MAX, 0.0, true)) return 1; }   // where diffusion starts
     else if (!strncmp(argv[i], "--frames=", 9)) framesDir = argv[i] + 9;   // each step's prediction, streamed (FrameStreamer)
     else if (!strcmp(argv[i], "--pair-precision=fp32")) pairFp32 = true;
     else if (!strcmp(argv[i], "--embeddings-only")) embeddingsOnly = saveEmbeddings = true;
@@ -1285,7 +1285,12 @@ static int foldMain(int argc, char** argv) {
       }));
     }
     // (a writer that cannot write its file says which, and ends the job: colabfold-cuda#6)
-    for (auto& w : hostWork) try { w.get(); } catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); lfExit(1); }
+    std::string hostErr;
+    for (auto& w : hostWork) {
+      try { w.get(); }
+      catch (const std::exception& e) { if (hostErr.empty()) hostErr = e.what(); }
+    }
+    if (!hostErr.empty()) lfFailJob("Error: " + hostErr);
     for (auto& dp : done) {          // (in sample order: the lines, the ranking and the best, as before)
       if (many) {
         // (ipTM only for a complex: one chain has none, and "nan" read as a fault)
@@ -1295,7 +1300,10 @@ static int foldMain(int argc, char** argv) {
         char row[96]; snprintf(row, sizeof row, "%llu,%d,%.17g", (unsigned long long)dp->sd, dp->sk, dp->score);
         ranking.push_back(row);
       }
-      if (!std::isfinite(dp->score)) { fprintf(stderr, "sample %d: ranking score %f is not finite\n", dp->k, dp->score); lfExit(1); }
+      if (!std::isfinite(dp->score)) {
+        char buf[96]; snprintf(buf, sizeof buf, "sample %d: ranking score %f is not finite", dp->k, dp->score);
+        lfFailJob(buf);
+      }
       // (Boltz's affinity head reads the pass's sample of highest ipTM: boltz2.py argsort(iptm, descending)[0])
       if (affinityPass && dp->ck.iptm == dp->ck.iptm && (affinityX.empty() || dp->ck.iptm > affinityIptm)) {
         affinityIptm = dp->ck.iptm; affinityX = dp->xk;
@@ -1332,7 +1340,7 @@ static int foldMain(int argc, char** argv) {
     if (lastGroup && !affinityChain.empty() && !affinityPass) affinityFirstX = x;
     if (lastGroup && affinityPass) {     // the affinity head, on this pass's trunk and its best-ipTM sample (affinity.cuh)
       const int n = t.n;
-      if (affinityX.empty()) { fprintf(stderr, "Boltz-2's affinity pass: no sample has an ipTM to choose by\n"); lfExit(1); }
+      if (affinityX.empty()) lfFailJob("Boltz-2's affinity pass: no sample has an ipTM to choose by");
       if (!t.pair) unparkFromHost(t.pair, (size_t)t.n * t.n * t.C * (TRUNK_PAIR16 ? 2 : 4));
       const int* pbI = M.i("batch.tokenAtomsToPseudoBeta.indices");
       const float* pbM = M.f("batch.tokenAtomsToPseudoBeta.mask");
@@ -1340,7 +1348,7 @@ static int foldMain(int argc, char** argv) {
       auto flagAt = [&](const char* k, int i) { return M.has(k) && M.i(k)[i] != 0; };
       std::vector<float> host((size_t)n * 5);      // rep (n x 3: Boltz's token_to_rep_atom, AF3's pseudo-beta), binder, receptor
       for (int i = 0; i < n; ++i) {
-        if (!(pbM[i] > 0)) { fprintf(stderr, "token %d has no representative atom for the affinity head\n", i); lfExit(1); }
+        if (!(pbM[i] > 0)) lfFailJob("token " + std::to_string(i) + " has no representative atom for the affinity head");
         for (int k = 0; k < 3; ++k) host[(size_t)i * 3 + k] = affinityX[(size_t)pbI[i] * 3 + k];
         host[(size_t)n * 3 + i] = binderOf[i] ? 1.f : 0.f;
         host[(size_t)n * 4 + i] = flagAt("batch.isDna", i) || flagAt("batch.isRna", i) || flagAt("batch.isLigand", i) ? 0.f : 1.f;
@@ -1360,7 +1368,7 @@ static int foldMain(int argc, char** argv) {
     if (lastGroup) {      // (the fold's outputs, once its every seed has run)
     std::vector<size_t> order;
     try { order = writeStructure(out, x, conf.plddt.data()); }   // per-atom pLDDT in the B-factor column
-    catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); lfExit(1); }
+    catch (const std::exception& e) { lfFailJob(std::string("Error: ") + e.what()); }
     if (out != "/dev/null") writeConfidences(out, order, t.n, dense, conf.plddt, conf.pae, conf.tmTerm, bestContact, conf.ptm,
                                              conf.iptm, bestScore, conf.meanPlddt, bestSS.clash, bestSS.disordered);
     if (many) printf("  best: seed %llu sample %d\n", (unsigned long long)bestSeed, best);
@@ -1476,17 +1484,17 @@ static int foldMain(int argc, char** argv) {
       for (auto& f : flags) {
         if (!f.compare(0, 6, "--out=")) out = f.substr(6);
         else if (!f.compare(0, 10, "--samples=")) { if (!samplesFlag(f.c_str() + 10, samples)) return 1; setS = true; }
-        else if (!f.compare(0, 8, "--steps=")) { steps = atoi(f.c_str() + 8); setSteps = true; }
+        else if (!f.compare(0, 8, "--steps=")) { if (!strictIntFlag("--steps", f.c_str() + 8, steps, 1)) return 1; setSteps = true; }
         else if (int r = diffusionFlag(f.c_str(), diffusion)) { if (r < 0) return 1; }
-        else if (!f.compare(0, 12, "--sigma-max=")) SAMPLER_SIGMA_MAX = atof(f.c_str() + 12);
+        else if (!f.compare(0, 12, "--sigma-max=")) { if (!strictDoubleFlag("--sigma-max", f.c_str() + 12, SAMPLER_SIGMA_MAX, 0.0, true)) return 1; }
         else if (!f.compare(0, 9, "--frames=")) framesDir = f.substr(9);
-        else if (!f.compare(0, 11, "--recycles=")) { recycles = atoi(f.c_str() + 11); setR = true; }
+        else if (!f.compare(0, 11, "--recycles=")) { if (!strictIntFlag("--recycles", f.c_str() + 11, recycles, 0)) return 1; setR = true; }
         else if (!f.compare(0, 7, "--seed=")) { if (!seedFlag(f.c_str() + 7, seed)) return 1; jobSeed = true; }
         else if (!f.compare(0, 8, "--seeds=")) { if (!uniqueSeedsFlag(f.c_str() + 8, seedsArg)) return 1; jobSeeds = true; }
         else if (f == "--af3-defaults") jobDefaults = true;
         else if (f == "--defaults") jobModelDefaults = true;
         else if (!f.compare(0, 11, "--msa-draw=")) { if (!msaDrawFlag(f.substr(11))) return 1; }
-        else if (!f.compare(0, 20, "--recycle-tolerance=")) recycleTolerance = atof(f.c_str() + 20);
+        else if (!f.compare(0, 20, "--recycle-tolerance=")) { if (!strictDoubleFlag("--recycle-tolerance", f.c_str() + 20, recycleTolerance, 0.0, false)) return 1; }
         else if (f == "--save-embeddings") saveEmbeddings = true;
         else if (f == "--save-distogram") saveDistogram = true;
         else if (f == "--chai-second-order") CHAI_SECOND_ORDER = true;
@@ -1509,9 +1517,13 @@ static int foldMain(int argc, char** argv) {
       if (!affinityChain.empty() && family != "boltz2") { fprintf(stderr, "--affinity: only boltz2 predicts affinity\n"); return 1; }
       inputs = {input}; outs = {out};
       int seg = (int)M.segs.size();
-      int code = affinityChain.empty() ? runInput(0) : foldWithAffinity();
+      int code = 1;
+      try { code = affinityChain.empty() ? runInput(0) : foldWithAffinity(); }
+      catch (const JobFailure& e) { fprintf(stderr, "%s\n", e.what()); code = e.code; }
+      catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); code = 1; }
       CK(cudaDeviceSynchronize());
       freeTrunk(t); CHIRALITY = Chirality{};
+      releaseScratch();
       forgetEntries(M.unload(seg));
       return code;
     });

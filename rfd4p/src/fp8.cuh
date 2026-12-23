@@ -31,16 +31,34 @@ inline void lt8(int m, int n, int k, float alpha, const F8* A, const F8* B, floa
                 void* D, cudaDataType dt, cublasLtEpilogue_t epi, const void* bias, cudaDataType bt, float* amaxD = nullptr,
                 float dScale = 1.f) {
   struct Plan { cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t la, lb, lc, ld; cublasLtMatmulAlgo_t algo; size_t ws; };
-  static cublasLtHandle_t lt = nullptr;
-  static std::map<std::tuple<int, int, int, int, int, int, int, bool>, Plan> plans;
-  static std::map<float, float*> scales;     // (a D scale lives on the device: one a value)
+  static LF_TLS cublasLtHandle_t lt = nullptr;
+  static LF_TLS std::map<std::tuple<int, int, int, int, int, int, int, bool, bool>, Plan> plans;
+  static LF_TLS std::map<float, float*> scales;     // (a D scale lives on the device: one a value)
+  static LF_TLS bool hooked = false;
+  if (!hooked) {
+    FORGET_HOOKS.push_back([] {
+      for (auto& [k, pl] : plans) {
+        if (pl.op) cublasLtMatmulDescDestroy(pl.op);
+        if (pl.la) cublasLtMatrixLayoutDestroy(pl.la);
+        if (pl.lb) cublasLtMatrixLayoutDestroy(pl.lb);
+        if (pl.lc) cublasLtMatrixLayoutDestroy(pl.lc);
+        if (pl.ld) cublasLtMatrixLayoutDestroy(pl.ld);
+      }
+      plans.clear();
+      for (auto& [k, sc] : scales) if (sc) CK(cudaFree(sc));
+      scales.clear();
+      if (lt) { cublasLtDestroy(lt); lt = nullptr; }
+    });
+    hooked = true;
+  }
   if (!lt) CB(cublasLtCreate(&lt));
   float*& sc = scales[dScale];
   if (!sc) {
     CK(cudaMalloc(&sc, sizeof(float)));
     CK(cudaMemcpy(sc, &dScale, sizeof dScale, cudaMemcpyHostToDevice));
   }
-  const auto key = std::make_tuple(m, n, k, (int)ct, (int)dt, (int)epi, (int)bt, beta != 0.f);
+  const bool hasBias = bias != nullptr;
+  const auto key = std::make_tuple(m, n, k, (int)ct, (int)dt, (int)epi, hasBias ? (int)bt : 0, beta != 0.f, hasBias);
   auto it = plans.find(key);
   if (it == plans.end()) {
     Plan pl{};
@@ -49,7 +67,7 @@ inline void lt8(int m, int n, int k, float alpha, const F8* A, const F8* B, floa
     CB(cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof ta));
     CB(cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_TRANSB, &tb, sizeof tb));
     CB(cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_EPILOGUE, &epi, sizeof epi));
-    if (bias) CB(cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, &bt, sizeof bt));
+    if (hasBias) CB(cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, &bt, sizeof bt));
     CB(cublasLtMatrixLayoutCreate(&pl.la, CUDA_R_8F_E4M3, k, m, k));
     CB(cublasLtMatrixLayoutCreate(&pl.lb, CUDA_R_8F_E4M3, k, n, k));
     CB(cublasLtMatrixLayoutCreate(&pl.lc, ct, m, n, m));
@@ -71,7 +89,7 @@ inline void lt8(int m, int n, int k, float alpha, const F8* A, const F8* B, floa
     it = plans.emplace(key, pl).first;
   }
   Plan& pl = it->second;
-  if (bias) CB(cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bias, sizeof bias));
+  if (hasBias) CB(cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bias, sizeof bias));
   if (dt == CUDA_R_8F_E4M3) {
     CB(cublasLtMatmulDescSetAttribute(pl.op, CUBLASLT_MATMUL_DESC_D_SCALE_POINTER, &sc, sizeof sc));
     void* am = amaxD;
@@ -84,17 +102,28 @@ inline void lt8(int m, int n, int k, float alpha, const F8* A, const F8* B, floa
 // A weight [out][in] (f32 on the device) held e4m3 at 448 / max|W|; its bias as `T`. Made once a name.
 struct W8 { const F8* w; float invS; };
 inline W8 weight8(const std::string& name) {
-  static std::map<std::string, W8> cache;
+  static LF_TLS std::map<std::string, W8> cache;
+  static LF_TLS bool hooked = false;
+  if (!hooked) {
+    FORGET_HOOKS.push_back([] {
+      for (auto& [k, v] : cache) if (v.w) CK(cudaFree(const_cast<F8*>(v.w)));
+      cache.clear();
+    });
+    hooked = true;
+  }
   auto it = cache.find(name);
   if (it != cache.end()) return it->second;
   const size_t n = lenW(name);
   std::vector<float> h(n);
   CK(cudaMemcpy(h.data(), W(name), n * sizeof(float), cudaMemcpyDeviceToHost));
   float amax = 0.f;
-  for (float v : h) amax = std::max(amax, std::fabs(v));
+  for (float v : h) if (std::isfinite(v)) amax = std::max(amax, std::fabs(v));
   const float s = amax > 0.f ? 448.f / amax : 1.f;
   std::vector<F8> q(n);
-  for (size_t i = 0; i < n; ++i) q[i] = F8(h[i] * s);
+  for (size_t i = 0; i < n; ++i) {
+    const float scaled = std::isfinite(h[i]) ? std::max(-448.f, std::min(448.f, h[i] * s)) : 0.f;
+    q[i] = F8(scaled);
+  }
   F8* d;
   CK(cudaMalloc(&d, n));
   CK(cudaMemcpy(d, q.data(), n, cudaMemcpyHostToDevice));
@@ -102,7 +131,16 @@ inline W8 weight8(const std::string& name) {
 }
 template <class T>
 inline const T* biasAs(const std::string& name) {
-  static std::map<std::string, const T*> cache;
+  if (name.empty() || !hasW(name)) return nullptr;
+  static LF_TLS std::map<std::string, const T*> cache;
+  static LF_TLS bool hooked = false;
+  if (!hooked) {
+    FORGET_HOOKS.push_back([] {
+      for (auto& [k, p] : cache) if (p) CK(cudaFree(const_cast<T*>(p)));
+      cache.clear();
+    });
+    hooked = true;
+  }
   auto it = cache.find(name);
   if (it != cache.end()) return it->second;
   const size_t n = lenW(name);
@@ -130,21 +168,24 @@ __global__ void maskedAddHK(const __half2* __restrict__ o, const float* __restri
 // step), so 16 keeps it clear of e4m3's subnormals (below 2^-6) with 5x headroom under 448. A power of two: exact.
 constexpr float H_SCALE = 16.f;
 // The whole transition, from norm8 [rows][P] e4m3 into z [rows][P] f16.
-// (`w1`..`b2`: the four tensors' resolved names - the trunk's wn())
+// (`w1`..`b2`: the four tensors' resolved names - the trunk's wn(); bias names may be absent)
 inline void transitionFp8Run(const F8* norm8, half* z, const float* pairMask, size_t rows, int P, int hidden,
                              const std::string& tr, const std::string& w1n, const std::string& b1n,
                              const std::string& w2n, const std::string& b2n) {
+  (void)tr;
   const W8 w1 = weight8(w1n), w2 = weight8(w2n);
   F8* h8 = scratch<F8>("rfd4p.pu.h8", rows * (size_t)hidden);
   half* cDummy = scratch<half>("rfd4p.pu.h8c", 8);     // (an e4m3 D's C must be its own buffer; beta 0 never reads it)
+  const __nv_bfloat16* b1 = biasAs<__nv_bfloat16>(b1n);
   lt8(hidden, (int)rows, P, w1.invS, w1.w, norm8, 0.f, cDummy, CUDA_R_16BF, h8, CUDA_R_8F_E4M3,
-      CUBLASLT_EPILOGUE_RELU_BIAS, biasAs<__nv_bfloat16>(b1n), CUDA_R_16BF, nullptr, H_SCALE);
+      b1 ? CUBLASLT_EPILOGUE_RELU_BIAS : CUBLASLT_EPILOGUE_RELU, b1, CUDA_R_16BF, nullptr, H_SCALE);
   const half* b2 = biasAs<half>(b2n);
+  const cublasLtEpilogue_t epi2 = b2 ? CUBLASLT_EPILOGUE_BIAS : CUBLASLT_EPILOGUE_DEFAULT;
   if (PAIRS_ALL_LIVE) {
-    lt8(P, (int)rows, hidden, w2.invS / H_SCALE, w2.w, h8, 1.f, z, CUDA_R_16F, z, CUDA_R_16F, CUBLASLT_EPILOGUE_BIAS, b2, CUDA_R_16F);
+    lt8(P, (int)rows, hidden, w2.invS / H_SCALE, w2.w, h8, 1.f, z, CUDA_R_16F, z, CUDA_R_16F, epi2, b2, CUDA_R_16F);
   } else {
     half* o = scratch<half>("rfd4p.pu.o16", rows * (size_t)P);
-    lt8(P, (int)rows, hidden, w2.invS / H_SCALE, w2.w, h8, 0.f, o, CUDA_R_16F, o, CUDA_R_16F, CUBLASLT_EPILOGUE_BIAS, b2, CUDA_R_16F);
+    lt8(P, (int)rows, hidden, w2.invS / H_SCALE, w2.w, h8, 0.f, o, CUDA_R_16F, o, CUDA_R_16F, epi2, b2, CUDA_R_16F);
     maskedAddHK<<<blocks(rows * (size_t)(P >> 1)), 256, 0, STREAM>>>((const __half2*)o, pairMask, (__half2*)z, rows, P >> 1);
   }
 }

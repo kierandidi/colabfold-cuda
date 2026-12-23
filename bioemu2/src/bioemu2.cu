@@ -482,13 +482,17 @@ static int foldInput(const Opts& given) {
     ss.stepScale = o.stepScale > 0 ? o.stepScale : equilibrium || chain ? 1.0 : 1.5;
     std::vector<std::vector<float>> out;
     if (o.sampler != "edm") {
-      if (chain) { fprintf(stderr, "Error: BioEmu2 propagation runs unsteered here; use the edm sampler to propagate\n"); return 1; }
+      if (chain) {
+        fprintf(stderr, "Error: BioEmu2 propagation runs unsteered here; use the edm sampler to propagate\n");
+        freeDenoiser(d); for (float* p : {sInputs, s, z}) if (p) CK(cudaFree(p)); releaseScratch();
+        return 1;
+      }
       try {
         out = steeredFold(d, ss, o, o.samples, FAST_PATH ? std::function<Denoiser()>([&] {
           return be2vjp::exactContext(s, z, sInputs, Si); }) : nullptr);
       } catch (const std::exception& e) {
         fprintf(stderr, "Error: %s\n", e.what());
-        freeDenoiser(d);
+        freeDenoiser(d); for (float* p : {sInputs, s, z}) if (p) CK(cudaFree(p)); releaseScratch();
         return 1;
       }
     } else if (chain) {
@@ -502,12 +506,21 @@ static int foldInput(const Opts& given) {
     memReport("sampler");
     printf("sampler %.1f ms (%d sample(s), %d steps)\n", ms(t0), (int)out.size(), ss.steps);
     const std::string stem = stemOf(o.out);
-    for (size_t k = 0; k < out.size(); ++k) {
-      std::string path = k == 0 ? o.out : stem + "_sample-" + std::to_string(k) + (cifPath(o.out) ? ".cif" : ".pdb");
-      try { writeStructure(o.dir, path, out[k]); }   // (a structure it cannot write: named, and the job ends - #6)
-      catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); lfExit(1); }
+    auto freeJob = [&]() {
+      freeDenoiser(d);
+      for (float* p : {sInputs, s, z}) if (p) CK(cudaFree(p));
+      releaseScratch();
+    };
+    try {
+      for (size_t k = 0; k < out.size(); ++k) {
+        std::string path = k == 0 ? o.out : stem + "_sample-" + std::to_string(k) + (cifPath(o.out) ? ".cif" : ".pdb");
+        writeStructure(o.dir, path, out[k]);
+      }
+      writeConfidences(o.dir, o.out, T, contacts);
+    } catch (const std::exception& e) {
+      freeJob();
+      lfFailJob(std::string("Error: ") + e.what());
     }
-    writeConfidences(o.dir, o.out, T, contacts);
     printf("-> %s%s\n", o.out.c_str(), out.size() > 1 ? (" (+" + std::to_string(out.size() - 1) + " more samples)").c_str() : "");
   }
   freeDenoiser(d);
@@ -522,15 +535,15 @@ static int foldInput(const Opts& given) {
 static int flagInto(const std::string& f, Opts& o) {
   if (!f.compare(0, 6, "--out=")) o.out = f.substr(6);
   else if (!f.compare(0, 7, "--seed=")) { if (!lf::seedFlag(f.c_str() + 7, o.seed)) return -1; o.seedGiven = true; }
-  else if (!f.compare(0, 8, "--steps=")) o.steps = atoi(f.c_str() + 8);
+  else if (!f.compare(0, 8, "--steps=")) { if (!strictIntFlag("--steps", f.c_str() + 8, o.steps, 2)) return -1; }
   else if (!f.compare(0, 10, "--samples=")) {
     if (f == "--samples=0") o.samples = 0;
     else if (!lf::samplesFlag(f.c_str() + 10, o.samples)) return -1;
     o.samplesGiven = true;
   }
   else if (f == "--defaults") o.defaults = true;    // the vendor's `bioemu2` CLI where unset (optsValid)
-  else if (!f.compare(0, 13, "--step-scale=")) o.stepScale = atof(f.c_str() + 13);
-  else if (!f.compare(0, 9, "--passes=")) o.passes = atoi(f.c_str() + 9);
+  else if (!f.compare(0, 13, "--step-scale=")) { if (!strictDoubleFlag("--step-scale", f.c_str() + 13, o.stepScale, 0.0, true)) return -1; }
+  else if (!f.compare(0, 9, "--passes=")) { if (!strictIntFlag("--passes", f.c_str() + 9, o.passes, 1)) return -1; }
   else if (!f.compare(0, 10, "--sampler=")) o.sampler = f.substr(10);
   else if (!f.compare(0, 13, "--potentials=")) o.potentials = f.substr(13);
   // (the worker's protocol asks every port to stream what it has: BioEmu2 has no intermediate result, so nothing is
@@ -602,9 +615,14 @@ static int foldMain(int argc, char** argv) {
       }
       if (!optsValid(j)) return 1;
       int seg = (int)M.segs.size();
-      M.load(input);
-      int code = foldInput(j);
+      int code = 1;
+      try {
+        M.load(input);
+        code = foldInput(j);
+      } catch (const JobFailure& e) { fprintf(stderr, "%s\n", e.what()); code = e.code; }
+      catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); code = 1; }
       CK(cudaStreamSynchronize(STREAM));
+      releaseScratch();
       forgetEntries(M.unload(seg));
       return code;
     });

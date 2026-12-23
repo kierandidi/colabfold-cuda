@@ -229,7 +229,7 @@ void writeConfidences(const std::string& pdb, const float* pair, int L, const fl
     contact = download(cp, pairs);
   }
   if (saveDistogram) {   // the distogram head's probabilities (L x L x 64, softmax over the bins), as cf-af3 writes them
-    if (!M.has("w/distogram_head/half_logits/weights")) { fprintf(stderr, "--save-distogram: this checkpoint has no distogram head\n"); lfExit(1); }
+    if (!M.has("w/distogram_head/half_logits/weights")) lfFailJob("--save-distogram: this checkpoint has no distogram head");
     distogramChunked(pair, L, stem + "_distogram.npy");
   }
   auto chainId = [&](int i) { return cifPath(pdb) ? chainLabel(asym[i] - firstAsym + 1) : std::string(1, pdbChain(asym[i] - firstAsym)); };
@@ -964,7 +964,7 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
       if (asym[i] == asym[i - 1] && modelRi[i] == modelRi[i - 1] + 1 && carbon[i - 1] >= 0 && nitrogen[i] >= 0)
         links.push_back({(size_t)carbon[i - 1], (size_t)nitrogen[i]});
     try { writeCif(out, pos, bfactor.data(), atoms, links); }   // (a file it cannot write: named, and the job ends - #6)
-    catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); lfExit(1); }
+    catch (const std::exception& e) { lfFailJob(std::string("Error: ") + e.what()); }
   } else {
   FILE* f = openOut(out, "w");
   if (!f) { fprintf(stderr, "cannot write %s: %s\n", out.c_str(), strerror(errno)); return 1; }
@@ -1023,12 +1023,12 @@ static int foldMain(int argc, char** argv) {
     else if (!strcmp(argv[i], "--save-distogram")) saveDistogram = true;
     else if (!strcmp(argv[i], "--embeddings-only")) saveEmbeddings = embeddingsOnly = true;
     else if (!strncmp(argv[i], "--out=", 6)) out = argv[i] + 6;
-    else if (!strncmp(argv[i], "--recycles=", 11)) recycles = atoi(argv[i] + 11);
+    else if (!strncmp(argv[i], "--recycles=", 11)) { if (!strictIntFlag("--recycles", argv[i] + 11, recycles, 0)) return 1; }
     else if (!strcmp(argv[i], "--use-dropout")) dropout.enabled = true;
     else if (!strncmp(argv[i], "--seed=", 7)) { if (!dropout.setSeed(argv[i] + 7)) return 1; }
     else if (!strcmp(argv[i], "--profile")) profile = true;
     else if (!strcmp(argv[i], "--f32")) {}   // (above)
-    else if (!strncmp(argv[i], "--tolerance=", 12)) TOLERANCE = atof(argv[i] + 12);
+    else if (!strncmp(argv[i], "--tolerance=", 12)) { if (!strictDoubleFlag("--tolerance", argv[i] + 12, TOLERANCE, 0.0, false)) return 1; }
     else if (!strncmp(argv[i], "--frames=", 9)) FRAMES_DIR = argv[i] + 9;
     else if (!strcmp(argv[i], "--raw-confidences")) RAW_CONFIDENCES = true;
     else if (!strcmp(argv[i], "--relax")) RELAX = true;
@@ -1106,8 +1106,8 @@ static int foldMain(int argc, char** argv) {
       std::string jobOut = "fold.pdb"; int jobRecycles = -1; TOLERANCE = tolerance0; RAW_CONFIDENCES = raw0; RELAX = relax0; saveDistogram = distogram0; FRAMES_DIR.clear();
       for (auto& f : flags) {
         if (!f.compare(0, 6, "--out=")) jobOut = f.substr(6);
-        else if (!f.compare(0, 11, "--recycles=")) jobRecycles = atoi(f.c_str() + 11);
-        else if (!f.compare(0, 12, "--tolerance=")) TOLERANCE = atof(f.c_str() + 12);
+        else if (!f.compare(0, 11, "--recycles=")) { if (!strictIntFlag("--recycles", f.c_str() + 11, jobRecycles, 0)) return 1; }
+        else if (!f.compare(0, 12, "--tolerance=")) { if (!strictDoubleFlag("--tolerance", f.c_str() + 12, TOLERANCE, 0.0, false)) return 1; }
         else if (!f.compare(0, 9, "--frames=")) FRAMES_DIR = f.substr(9);
         else if (f == "--use-dropout") jobDropout.enabled = true;
         else if (!f.compare(0, 7, "--seed=")) { if (!jobDropout.setSeed(f.c_str() + 7)) return 1; }
@@ -1125,9 +1125,14 @@ static int foldMain(int argc, char** argv) {
       if (jobDropout.enabled && jobDropout.seed < 0) jobDropout.seed = dropout.seed;
       if (!FRAMES_DIR.empty() && !framesDirReady(FRAMES_DIR)) return 1;
       int seg = (int)M.segs.size();
-      M.load(input); loadChainNames(input);   // (the job's chain ids, which the output files name chains by: structure.h)
-      int code = foldInput("", jobOut, jobRecycles, false, false, std::chrono::steady_clock::now(), jobDropout);
+      int code = 1;
+      try {
+        M.load(input); loadChainNames(input);   // (the job's chain ids, which the output files name chains by: structure.h)
+        code = foldInput("", jobOut, jobRecycles, false, false, std::chrono::steady_clock::now(), jobDropout);
+      } catch (const JobFailure& e) { fprintf(stderr, "%s\n", e.what()); code = e.code; }
+      catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); code = 1; }
       CK(cudaStreamSynchronize(STREAM));
+      releaseScratch();
       forgetEntries(M.unload(seg));
       return code;
     });

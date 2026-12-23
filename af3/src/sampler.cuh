@@ -350,16 +350,26 @@ inline int diffusionFlag(const char* f, DiffusionOptions& o) {
   if (value("--update=", "euler", "exponential", o.exponential)) { o.multistep = false; o.given = true; return bad ? -1 : 1; }
   if (!strcmp(f, "--no-churn")) { o.churn = false; o.given = true; return 1; }
   if (!strncmp(f, "--step-scale=", 13)) {
-    o.stepScale = atof(f + 13);
-    if (o.stepScale <= 0) { fprintf(stderr, "--step-scale takes a positive number, not %s\n", f + 13); return -1; }
+    if (!strictDoubleFlag("--step-scale", f + 13, o.stepScale, 0.0, true)) return -1;
     o.given = true; return 1;
   }
   if (!strncmp(f, "--motif=", 8)) { o.motifFile = f + 8; return 1; }
-  if (!strncmp(f, "--motif-until=", 14)) { o.motifUntil = atof(f + 14); return 1; }
-  if (!strncmp(f, "--multistep-below=", 18)) { o.multistepBelow = atof(f + 18); o.given = true; return 1; }
+  if (!strncmp(f, "--motif-until=", 14)) {
+    if (!strictDoubleFlag("--motif-until", f + 14, o.motifUntil, 0.0, false)) return -1;
+    return 1;
+  }
+  if (!strncmp(f, "--multistep-below=", 18)) {
+    if (!strictDoubleFlag("--multistep-below", f + 18, o.multistepBelow, 0.0, false)) return -1;
+    o.given = true; return 1;
+  }
   if (!strncmp(f, "--schedule-split=", 17)) {
-    if (sscanf(f + 17, "%lf:%d", &o.splitAt, &o.splitAbove) != 2 || o.splitAt <= 0 || o.splitAbove < 1) {
-      fprintf(stderr, "--schedule-split=<A>:<steps above>, not %s\n", f + 17); return -1;
+    const char* arg = f + 17;
+    const char* colon = strchr(arg, ':');
+    std::string lhs = colon ? std::string(arg, (size_t)(colon - arg)) : std::string();
+    const char* rhs = colon ? colon + 1 : "";
+    if (!colon || !strictDoubleFlag("--schedule-split", lhs.c_str(), o.splitAt, 0.0, true) ||
+        !strictIntFlag("--schedule-split", rhs, o.splitAbove, 1)) {
+      fprintf(stderr, "--schedule-split=<A>:<steps above>, not %s\n", arg); return -1;
     }
     o.geometric = true; o.given = true; return 1;
   }
@@ -409,9 +419,8 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
   std::vector<double> levels(steps + 1);
   if (SAMPLER_SIGMA_MAX > 0) sigmaMax = SAMPLER_SIGMA_MAX;
   if (M.flag("trunk.dialect.chaiSampler")) {
-    if (opt.multistep || opt.splitAt > 0) {
-      fprintf(stderr, "chai-1's sampler takes --schedule, --update, --no-churn and --step-scale, not --update=multistep or --schedule-split\n"); lfExit(1);
-    }
+    if (opt.multistep || opt.splitAt > 0)
+      lfFailJob("chai-1's sampler takes --schedule, --update, --no-churn and --step-scale, not --update=multistep or --schedule-split");
     auto inpainted = [&](const float* noisy, float tHat, const float* level) {
       const float* d = denoiseFn(noisy, tHat, level);
       return !opt.motifSlots.empty() && tHat > opt.motifUntil ? inpaintMotif(d, opt, atoms) : d;

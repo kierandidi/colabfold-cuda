@@ -13,10 +13,25 @@ namespace rfd4p {
 inline void ltH(int m, int n, int k, const half* A, const half* B, float beta, half* D, cublasLtEpilogue_t epi,
                 const half* bias) {
   struct Plan { cublasLtMatmulDesc_t op; cublasLtMatrixLayout_t la, lb, ld; cublasLtMatmulAlgo_t algo; size_t ws; };
-  static cublasLtHandle_t lt = nullptr;
-  static std::map<std::tuple<int, int, int, int, bool>, Plan> plans;
+  static LF_TLS cublasLtHandle_t lt = nullptr;
+  static LF_TLS std::map<std::tuple<int, int, int, int, bool, bool>, Plan> plans;
+  static LF_TLS bool hooked = false;
+  if (!hooked) {
+    FORGET_HOOKS.push_back([] {
+      for (auto& [k, pl] : plans) {
+        if (pl.op) cublasLtMatmulDescDestroy(pl.op);
+        if (pl.la) cublasLtMatrixLayoutDestroy(pl.la);
+        if (pl.lb) cublasLtMatrixLayoutDestroy(pl.lb);
+        if (pl.ld) cublasLtMatrixLayoutDestroy(pl.ld);
+      }
+      plans.clear();
+      if (lt) { cublasLtDestroy(lt); lt = nullptr; }
+    });
+    hooked = true;
+  }
   if (!lt) CB(cublasLtCreate(&lt));
-  const auto key = std::make_tuple(m, n, k, (int)epi, beta != 0.f);
+  const bool hasBias = bias != nullptr;
+  const auto key = std::make_tuple(m, n, k, (int)epi, beta != 0.f, hasBias);
   auto it = plans.find(key);
   if (it == plans.end()) {
     Plan pl{};
@@ -68,7 +83,19 @@ inline void ltH(int m, int n, int k, const half* A, const half* B, float beta, h
 constexpr float FOLD_SCALE = 16.f;      // (a power of two: |sum_c x_c W'| stays well inside f16 for an un-normed x)
 struct FoldedZ { const half* w; const float* u; const float* v; };
 inline FoldedZ foldedZ(const std::string& wz, const float* lnW, const float* lnB, const float* zBias, int P, int cH) {
-  static std::map<std::string, FoldedZ> cache;
+  static LF_TLS std::map<std::string, FoldedZ> cache;
+  static LF_TLS bool hooked = false;
+  if (!hooked) {
+    FORGET_HOOKS.push_back([] {
+      for (auto& [k, f] : cache) {
+        if (f.w) CK(cudaFree(const_cast<half*>(f.w)));
+        if (f.u) CK(cudaFree(const_cast<float*>(f.u)));
+        if (f.v) CK(cudaFree(const_cast<float*>(f.v)));
+      }
+      cache.clear();
+    });
+    hooked = true;
+  }
   auto it = cache.find(wz);
   if (it != cache.end()) return it->second;
   std::vector<float> w((size_t)P * cH), g(cH, 1.f), b(cH, 0.f), zb(P, 0.f);

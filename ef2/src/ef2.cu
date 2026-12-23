@@ -161,6 +161,7 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
   auto mem = [&](const char* at) { if (!warm) memReport(at); };
   CB(cublasSetMathMode(H, FAST ? CUBLAS_TF32_TENSOR_OP_MATH : CUBLAS_PEDANTIC_MATH));
   int T = (int)M.meta("meta/tokens");
+  if (T < 1) { fprintf(stderr, "invalid token count %d\n", T); return 1; }
   buildBonds(T);
   // (af3-any-model's ESM-C blob carries no header: its shapes say the tower - 80 blocks of 2560, heads of 64)
   // (through towerKey: a float32 export names the same tower c/blocks/<k>/...)
@@ -176,7 +177,20 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
   say("ESMFold2: %d tokens, %d atoms, %d tower rows\n", T, (int)M.meta("meta/atoms"), e.rows);
   bool check = !oracle.empty() && !warm;
   int states = e.layers + 1;
-  float* hidden = check ? dalloc((size_t)T * states * e.model) : nullptr;
+  float *hidden = nullptr, *lmZ = nullptr, *sInputs = nullptr, *zi = nullptr, *z = nullptr;
+  float *ziRows = nullptr, *ziCols = nullptr, *sTok = nullptr, *xd = nullptr;
+  struct FreeAll {
+    float **a, **b, **c, **d, **e, **f, **g, **h, **i;
+    ~FreeAll() {
+      bool any = false;
+      for (float** p : {a, b, c, d, e, f, g, h, i}) any |= (*p != nullptr);
+      if (any) cudaStreamSynchronize(STREAM);
+      for (float** p : {a, b, c, d, e, f, g, h, i}) {
+        if (*p) { cudaFree(*p); *p = nullptr; }
+      }
+    }
+  } freeAll{&hidden, &lmZ, &sInputs, &zi, &z, &ziRows, &ziCols, &sTok, &xd};
+  hidden = check ? dalloc((size_t)T * states * e.model) : nullptr;
   // on a card short of room z_init is streamed (ZINIT_STREAM): the language model's pair is never made whole
   const bool parcae = parcaeRecycle();           // (the released models keep the language model's pair: their loop reads it)
   if (mg::WORLD > 1 && warm) return 0;          // (no warm-up fold: the ranks meet at every collective of the real one)
@@ -266,7 +280,7 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
   // the experimental models' one language-model dropout of the fold (trunk.cuh, zInitLmDropout); set every fold, a
   // served process's folds of either tier included
   ZINIT_LM_DROPOUT = parcae || check ? 0.f : (float)opts.lmDropout; ZINIT_LM_SEED = seed;
-  float* lmZ = streamZ ? nullptr : dalloc((size_t)T * T * e.pair);
+  lmZ = streamZ ? nullptr : dalloc((size_t)T * T * e.pair);
   auto t0 = std::chrono::steady_clock::now();
   const bool towerCodes = towerResident("blocks/0/fc2/weights");   // (the tower held as int8 codes, as the blob stores it)
   if (towerCodes && M.residentParked()) {      // (the last fold parked the tower: back from its shards)
@@ -293,7 +307,7 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
                     for (int start = 0, end; start < e.rows; start = end) {
                       end = start + 1;
                       while (end < e.rows && chain[end] == chain[start]) ++end;
-                      if (end - start < 3) { fprintf(stderr, "invalid protein chain\n"); lfExit(1); }
+                      if (end - start < 3) lfFailJob("invalid protein chain");
                       lengths.push_back(end - start - 2);
                     }
                     savePlmRows(out, x, e.model, lengths, true);
@@ -330,7 +344,7 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
     checkOracle("lm pair", lmZ, (size_t)T * T * e.pair, "o/lm_z");
   }
   int A = (int)M.meta("meta/atoms"), Si = (int)M.meta("meta/singleInputs");
-  float* sInputs = dalloc((size_t)T * Si);
+  sInputs = dalloc((size_t)T * Si);
   t0 = std::chrono::steady_clock::now();
   inputsEmbedder(T, A, sInputs, Si, check);
   CK(cudaStreamSynchronize(STREAM));
@@ -338,8 +352,6 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
   if (check) checkOracle("s_inputs", sInputs, (size_t)T * Si, "o/s_inputs");
   int C = e.pair;
   mem("language model");
-  float* zi = nullptr; float* z = nullptr;          // (z after the MSA encoder: one pair fewer while it runs)
-  float *ziRows = nullptr, *ziCols = nullptr, *sTok = nullptr;
   if (streamZ) {
     // what the streamed z_init reads, kept past the scratch release below: the per-token states and the
     // row and column projections - [T, C] each
@@ -411,7 +423,7 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
   say("trunk %.1f ms\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
   mem("trunk");
   if (zi) { CK(cudaFree(zi)); zi = nullptr; }
-  for (float* p : { ziRows, ziCols, sTok }) if (p) CK(cudaFree(p));
+  for (float** p : { &ziRows, &ziCols, &sTok }) if (*p) { CK(cudaFree(*p)); *p = nullptr; }
   if (tight) releaseScratch();
   if (saveEmbeddings && !warm) {
     // The EF2 trunk updates only z. Export s_inputs under its own name.
@@ -426,7 +438,7 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
       for (size_t i = 0; i < n; ++i) pair[i] = __bfloat162float(packed[i]);
     } else CK(cudaMemcpy(pair.data(), z, n * sizeof(float), cudaMemcpyDeviceToHost));
     writeNpy(stem + "_pair_embeddings.npy", pair, {(size_t)T, (size_t)T, (size_t)C});
-    if (embeddingsOnly) { CK(cudaFree(z)); CK(cudaFree(sInputs)); return 0; }
+    if (embeddingsOnly) return 0;
   }
   // the page's contact map off the trunk's distogram (webgpu/esmfold2/distogram.js: the softmax mass
   // under each pair's threshold, the bins the exporter counted) - for the confidences file, and with
@@ -460,7 +472,9 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
           block.resize(std::min(chunk, n * bins - i));
           CK(cudaMemcpy(block.data(), dg + i, block.size() * sizeof(float), cudaMemcpyDefault));
           if (logits && fwrite(block.data(), sizeof(float), block.size(), logits) != block.size()) {
-            fprintf(stderr, "cannot write %s\n", path.c_str()); lfExit(1);
+            fclose(logits); logits = nullptr;
+            if (probFile) { fclose(probFile); probFile = nullptr; }
+            lfFailJob("cannot write " + path);
           }
           if (probFile) {
             for (size_t q = 0; q < block.size(); q += bins) {   // (as af3.cu's --save-distogram: max-shifted, double sum)
@@ -470,7 +484,9 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
               for (int b = 0; b < bins; ++b) r[b] = (float)(r[b] / sum);
             }
             if (fwrite(block.data(), sizeof(float), block.size(), probFile) != block.size()) {
-              fprintf(stderr, "cannot write %s\n", probsPath.c_str()); lfExit(1);
+              fclose(probFile); probFile = nullptr;
+              if (logits) { fclose(logits); logits = nullptr; }
+              lfFailJob("cannot write " + probsPath);
             }
           }
         }
@@ -600,7 +616,7 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
     confidenceHead(T, A, z, sInputs, Si, xo, true);
   }
   t0 = std::chrono::steady_clock::now();
-  float* xd = upload(coords.data(), (size_t)A * 3);
+  xd = upload(coords.data(), (size_t)A * 3);
   Confidence conf;
   // Several samples: every sample gets the same call, on the same trunk pair. The bf16 heads (z16Kept, the parked pair in
   // PARK_HOST, a rank's share) take keepPair: they leave the trunk pair as it came and rebuild their residual from it,
@@ -620,7 +636,10 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
       if (snap) { if (snapPinned) CK(lfFreeHost(snap)); else free(snap); }
       snapPinned = lfMallocHost((char**)&snap, pairBytes) == cudaSuccess;   // (pinned for the copies' speed)
       if (!snapPinned) { cudaGetLastError(); snap = malloc(pairBytes); }
-      if (!snap) { fprintf(stderr, "--samples: cannot hold a %.2f GB copy of the trunk pair in host memory\n", pairBytes / 1e9); lfExit(1); }
+      if (!snap) {
+        char buf[128]; snprintf(buf, sizeof buf, "--samples: cannot hold a %.2f GB copy of the trunk pair in host memory", pairBytes / 1e9);
+        lfFailJob(buf);
+      }
       snapHave = pairBytes;
     }
     CK(cudaStreamSynchronize(STREAM));
@@ -641,7 +660,7 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
       std::string nm = confidenceStem(out) + "_sample" + std::to_string(k) + out.substr(confidenceStem(out).size());
       std::vector<float> bk(A); for (int a = 0; a < A; ++a) bk[a] = 100.f * c.plddtAtom[a];
       try { writeStructure(o.dir, nm, k ? moreCoords[k - 1] : coords, bk, T); writeConfidences(nm, T, c, contacts); }
-      catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); lfExit(1); }
+      catch (const std::exception& e) { lfFailJob(std::string("Error: ") + e.what()); }
     }
     if (k == 0 || rankScore(c) > rankScore(conf)) { conf = std::move(c); best = k; }
   };
@@ -677,11 +696,11 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
   if (chains) say("  ipTM %.4f", conf.iptm);
   say("\n");
   try { if (!warm) { writeStructure(o.dir, out, coords, bf, T); writeConfidences(out, T, conf, contacts); } }   // (a structure it cannot write: named, and the job ends - #6)
-  catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); lfExit(1); }
+  catch (const std::exception& e) { lfFailJob(std::string("Error: ") + e.what()); }
   say("-> %s\n", out.c_str());
   // everything given back, so a warm-up leaves the real fold the card it had
   CK(cudaStreamSynchronize(STREAM));
-  for (float* p : {z, sInputs, xd, hidden}) if (p) CK(cudaFree(p));
+  for (float** p : {&z, &sInputs, &xd, &hidden}) if (*p) { CK(cudaFree(*p)); *p = nullptr; }
   if (tight) releaseScratch();
   return 0;
 }
@@ -690,11 +709,12 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
 // its end returns while the driver releases this process's device (0.14 s of exit; ef2/fold does)
 static bool DETACH = false;
 // --inputs-window=<atoms>: the atom inputs' attention window, 128 (biohub's, the default) or 0 for dense
-static bool inputsWindowFlag(const char* f) {
-  if (strncmp(f, "--inputs-window=", 16)) return false;
-  const int w = atoi(f + 16);
+static int inputsWindowFlag(const char* f) {
+  if (strncmp(f, "--inputs-window=", 16)) return 0;
+  int w = 0;
+  if (!strictIntFlag("--inputs-window", f + 16, w, 0)) return -1;
   INPUTS_HALF_WINDOW = w > 0 ? w / 2 : 1 << 30;
-  return true;
+  return 1;
 }
 // --samples=N, 1 <= N <= 64, and --seed=N: read strictly (cpp/featurise/run_flags.h)
 static bool samplesFlag(const char* v, int& n) { return lf::samplesFlag(v, n, 64); }
@@ -725,18 +745,17 @@ static int foldMain(int argc, char** argv) {
     else if (!strcmp(argv[i], "--detach-output")) DETACH = true;
     else if (!strncmp(argv[i], "--frames=", 9)) FRAMES_DIR = argv[i] + 9;   // stream the trunk's contacts and the sampler's frames
     else if (!strncmp(argv[i], "--seed=", 7)) { if (!lf::seedFlag(argv[i] + 7, seed)) return 1; seedGiven = true; }
-    else if (!strncmp(argv[i], "--steps=", 8)) { sampler.steps = atoi(argv[i] + 8); stepsGiven = true; }
+    else if (!strncmp(argv[i], "--steps=", 8)) { if (!strictIntFlag("--steps", argv[i] + 8, sampler.steps, 1)) return 1; stepsGiven = true; }
     else if (!strncmp(argv[i], "--samples=", 10)) { if (!samplesFlag(argv[i] + 10, samples)) return 1; }
     else if (!strcmp(argv[i], "--defaults")) defaults = true;         // biohub's fold(): 21 passes (RUN_DEFAULT_PASSES)
     else if (!strncmp(argv[i], "--passes=", 9)) {                     // the trunk's passes (the bundle's when absent)
-      passes = atoi(argv[i] + 9);
-      if (passes < 1) { fprintf(stderr, "--passes=N takes N >= 1\n"); return 1; }
+      if (!strictIntFlag("--passes", argv[i] + 9, passes, 1)) return 1;
     }
     else if (int r = options.flag(argv[i])) { if (r < 0) return 1; }
     else if (int r = samplerFlag(argv[i], sampler)) { if (r < 0) return 1; }                         // --schedule=, --update=, --no-churn (sampler.cuh)
     else if (!strncmp(argv[i], "--serve=", 8)) serveDir = argv[i] + 8;   // stay up, folding each job dropped there
-    else if (inputsWindowFlag(argv[i])) {}                             // --inputs-window=128: biohub's (the default); 0: dense
-    else if (msaDrawFlag(argv[i])) {}                                  // --msa-draw=slot|native (msa.cuh)
+    else if (int r = inputsWindowFlag(argv[i])) { if (r < 0) return 1; } // --inputs-window=128: biohub's (the default); 0: dense
+    else if (int r = msaDrawFlag(argv[i])) { if (r < 0) return 1; }                                  // --msa-draw=slot|native (msa.cuh)
     else { fprintf(stderr, "Error: unknown flag %s (--help lists every flag)\n", argv[i]); return 1; }
   }
   if (saveEmbeddings && (mg::WORLD > 1 || !serveDir.empty() || !FRAMES_DIR.empty() || !oracle.empty() || out == "/dev/null")) {
@@ -858,19 +877,18 @@ static int foldMain(int argc, char** argv) {
       for (auto& f : flags) {
         if (!f.compare(0, 6, "--out=")) j.out = f.substr(6);
         else if (!f.compare(0, 7, "--seed=")) { if (!lf::seedFlag(f.c_str() + 7, j.seed)) return 1; j.seedGiven = true; }
-        else if (!f.compare(0, 8, "--steps=")) { j.sampler.steps = atoi(f.c_str() + 8); j.stepsGiven = true; }
+        else if (!f.compare(0, 8, "--steps=")) { if (!strictIntFlag("--steps", f.c_str() + 8, j.sampler.steps, 1)) return 1; j.stepsGiven = true; }
         else if (!f.compare(0, 10, "--samples=")) { if (!samplesFlag(f.c_str() + 10, j.samples)) return 1; }
         else if (f == "--defaults") jobDefaults = true;
         else if (!f.compare(0, 9, "--passes=")) {
           jobPasses = true;
-          j.passes = atoi(f.c_str() + 9);
-          if (j.passes < 1) { fprintf(stderr, "--passes=N takes N >= 1\n"); return 1; }
+          if (!strictIntFlag("--passes", f.c_str() + 9, j.passes, 1)) return 1;
         }
         else if (int r = j.options.flag(f)) { if (r < 0) return 1; }
         else if (int r = samplerFlag(f.c_str(), j.sampler)) { if (r < 0) return 1; }
         else if (!f.compare(0, 9, "--frames=")) FRAMES_DIR = f.substr(9);
-        else if (inputsWindowFlag(f.c_str())) {}
-        else if (msaDrawFlag(f.c_str())) {}
+        else if (int r = inputsWindowFlag(f.c_str())) { if (r < 0) return 1; }
+        else if (int r = msaDrawFlag(f.c_str())) { if (r < 0) return 1; }
         else if (f == "--profile") j.profile = true;
         else if (int p = jobPrecisionFlag(f, !FAST)) { if (p < 0) return 1; }   // (--f32 as the server's; common.cuh)
         else {
@@ -883,12 +901,17 @@ static int foldMain(int argc, char** argv) {
       if (jobDefaults && !jobPasses) j.passes = resolvedDefaultPasses(0, true, parcaeRecycle(), RUN_DEFAULT_PASSES);
       if (!FRAMES_DIR.empty() && !framesDirReady(FRAMES_DIR)) return 1;
       int seg = (int)M.segs.size();
-      M.load(input); loadChainNames(input);   // (the job's chain ids, which the output files name chains by: structure.h)
-      size_t inputBytes = 0;
-      for (size_t i = seg; i < M.segs.size(); ++i) inputBytes += M.segs[i].deviceBytes;
-      const size_t limit = residentRoom > inputBytes ? residentRoom - inputBytes : 1;
-      int code = foldInput(j, false, limit);
+      int code = 1;
+      try {
+        M.load(input); loadChainNames(input);   // (the job's chain ids, which the output files name chains by: structure.h)
+        size_t inputBytes = 0;
+        for (size_t i = seg; i < M.segs.size(); ++i) inputBytes += M.segs[i].deviceBytes;
+        const size_t limit = residentRoom > inputBytes ? residentRoom - inputBytes : 1;
+        code = foldInput(j, false, limit);
+      } catch (const JobFailure& e) { fprintf(stderr, "%s\n", e.what()); code = e.code; }
+      catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); code = 1; }
       CK(cudaStreamSynchronize(STREAM));
+      releaseScratch();
       forgetEntries(M.unload(seg));
       return code;
     });

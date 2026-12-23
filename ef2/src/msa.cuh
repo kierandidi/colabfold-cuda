@@ -352,12 +352,15 @@ inline void msaPairWeightedAveragingFast(float* m, const float* pair, int S, int
 
 // --msa-draw=slot|native: how a drawn row's all-gap chain segments are treated (msaEncode)
 static std::string EF2_MSA_DRAW = "slot";
-inline bool msaDrawFlag(const char* f) {
-  if (strncmp(f, "--msa-draw=", 11)) return false;
+inline int msaDrawFlag(const char* f) {
+  if (strncmp(f, "--msa-draw=", 11)) return 0;
   std::string v = f + 11;
-  if (v != "slot" && v != "native") throw std::runtime_error("--msa-draw=" + v + ": not slot or native");
+  if (v != "slot" && v != "native") {
+    fprintf(stderr, "--msa-draw takes slot or native, not %s\n", v.c_str());
+    return -1;
+  }
   EF2_MSA_DRAW = v;
-  return true;
+  return 1;
 }
 // z_init (in, out): the encoder's pair. The alignment's rows past 1024 are subsampled keeping the query and
 // the a3m's order, and 10% of the non-query rows' columns masked - both drawn from the seed, as biohub's

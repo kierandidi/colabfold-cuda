@@ -148,8 +148,52 @@ rmsNormInK(const TI* __restrict__ x, TO* __restrict__ y, size_t rows, int C,
   }
 }
 
-// Dispatch on the width; every width this model norms over divides by 32.
-#define RFD4P_NORM_IN(NAME, KERNEL, ARGS)                                                        \
+template <class TI, class TO>
+__global__ void layerNormInGenericK(const TI* __restrict__ x, TO* __restrict__ y, size_t rows, int C,
+                                    const float* __restrict__ scale, const float* __restrict__ offset,
+                                    float eps) {
+  const size_t row = (size_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+  const int lane = threadIdx.x & 31;
+  if (row >= rows) return;
+  const TI* xr = x + row * C;
+  float s = 0.f;
+  for (int c = lane; c < C; c += 32) s += (float)xr[c];
+  for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(~0u, s, o);
+  const float mean = s / (float)C;
+  float v = 0.f;
+  for (int c = lane; c < C; c += 32) { const float d = (float)xr[c] - mean; v += d * d; }
+  for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(~0u, v, o);
+  const float inv = rsqrtf(v / (float)C + eps);
+  TO* yr = y + row * C;
+  for (int c = lane; c < C; c += 32) {
+    float r = ((float)xr[c] - mean) * inv;
+    if (scale) r *= __ldg(scale + c);
+    if (offset) r += __ldg(offset + c);
+    yr[c] = (TO)r;
+  }
+}
+
+template <class TI, class TO>
+__global__ void rmsNormInGenericK(const TI* __restrict__ x, TO* __restrict__ y, size_t rows, int C,
+                                  const float* __restrict__ scale, float eps) {
+  const size_t row = (size_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+  const int lane = threadIdx.x & 31;
+  if (row >= rows) return;
+  const TI* xr = x + row * C;
+  float v = 0.f;
+  for (int c = lane; c < C; c += 32) { const float xv = (float)xr[c]; v += xv * xv; }
+  for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(~0u, v, o);
+  const float inv = rsqrtf(v / (float)C + eps);
+  TO* yr = y + row * C;
+  for (int c = lane; c < C; c += 32) {
+    float r = (float)xr[c] * inv;
+    if (scale) r *= __ldg(scale + c);
+    yr[c] = (TO)r;
+  }
+}
+
+// Dispatch on the width; fast register kernels for common widths and a generic warp fallback for any C.
+#define RFD4P_NORM_IN(NAME, KERNEL, GENERIC, ARGS)                                               \
   template <class TI, class TO>                                                                  \
   inline void NAME(const TI* x, TO* y, size_t rows, int C, const float* scale,                   \
                    const float* offset, float eps = 1e-5f) {                                     \
@@ -159,11 +203,11 @@ rmsNormInK(const TI* __restrict__ x, TO* __restrict__ y, size_t rows, int C,
       case 768: KERNEL<24, TI, TO><<<b, 256, 0, STREAM>>> ARGS; return;                          \
       case 384: KERNEL<12, TI, TO><<<b, 256, 0, STREAM>>> ARGS; return;                          \
       case 256: KERNEL<8, TI, TO><<<b, 256, 0, STREAM>>> ARGS; return;                           \
-      default: fprintf(stderr, #NAME ": no kernel for %d channels\n", C); lfExit(1);               \
+      default: GENERIC<TI, TO><<<b, 256, 0, STREAM>>> ARGS; return;                              \
     }                                                                                            \
   }
-RFD4P_NORM_IN(layerNormIn, layerNormInK, (x, y, rows, C, scale, offset, eps))
-RFD4P_NORM_IN(rmsNormIn, rmsNormInK, (x, y, rows, C, scale, eps))
+RFD4P_NORM_IN(layerNormIn, layerNormInK, layerNormInGenericK, (x, y, rows, C, scale, offset, eps))
+RFD4P_NORM_IN(rmsNormIn, rmsNormInK, rmsNormInGenericK, (x, y, rows, C, scale, eps))
 #undef RFD4P_NORM_IN
 
 // The generic form, a warp a row, for a width the register kernel does not cover.
@@ -224,7 +268,7 @@ __global__ void adaLnApplyK(const float* __restrict__ normedX, const float* __re
   if (mask && mask[r] == 0.f) { out[i] = 0.f; return; }
   size_t ci = (broadcastCond ? 0 : r) * (size_t)C + c;
   float g = 1.f / (1.f + __expf(-(gamma[ci] + (gammaBias ? gammaBias[c] : 0.f))));
-  out[i] = normedX[i] * g + beta[ci];
+  out[i] = normedX[i] * g + (beta ? beta[ci] : 0.f);
 }
 
 // `residual += x * sigmoid(gamma + bias)` - AdaptiveOutputScale AND the residual add it always feeds,
@@ -347,8 +391,8 @@ __device__ __forceinline__ void updateThenLn(TZ* __restrict__ z, TO* __restrict_
   }
 }
 
-// `z += pij[j] * pij[i + P]`, then the norm the next stage wants.
-template <class TZ, class TO, int K>
+// `z += pij[j] * pij[i + P]` (or `pij[j] + pij[i + P]` when SUM=true), then the norm the next stage wants.
+template <class TZ, class TO, int K, bool SUM = false>
 __global__ void __launch_bounds__(256)
 hadamardThenLnK(const float* __restrict__ pij, const float* __restrict__ pairMask,
                 TZ* __restrict__ z, TO* __restrict__ out, const float* __restrict__ lnW,
@@ -358,13 +402,30 @@ hadamardThenLnK(const float* __restrict__ pij, const float* __restrict__ pairMas
   const int i = (int)(row / n), j = (int)(row % n);
   const bool live = !pairMask || pairMask[row] != 0.f;
   updateThenLn<TZ, TO, K>(z, out, lnW, lnB, row, C, live, [&](int c) {
-    return pij[(size_t)j * 2 * C + c] * pij[(size_t)i * 2 * C + C + c];
+    const float a = pij[(size_t)j * 2 * C + c], b = pij[(size_t)i * 2 * C + C + c];
+    if constexpr (SUM) { return a + b; }
+    else { return a * b; }
   }, statsOut);
 }
 
-// `z += a * sigmoid(gate)`, then the norm the next stage wants. `PLANE` reads the gate
-// channel-major, which is how the short form's fused projection leaves it.
-template <class TA, class TG, class TZ, class TO, int K, bool PLANE>
+// Generic-width pair write (`z += pij[j] * pij[i + C]` or `+` when SUM=true) for fallback widths.
+template <class TZ, bool SUM = false>
+__global__ void pairWriteGenericK(const float* __restrict__ pij, const float* __restrict__ pairMask,
+                                  TZ* __restrict__ z, int n, int C) {
+  const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= (size_t)n * n * C) return;
+  const size_t row = idx / C;
+  if (pairMask && pairMask[row] == 0.f) return;
+  const int c = (int)(idx - row * C);
+  const int i = (int)(row / n), j = (int)(row % n);
+  const float a = pij[(size_t)j * 2 * C + c], b = pij[(size_t)i * 2 * C + C + c];
+  const float d = SUM ? (a + b) : (a * b);
+  z[idx] = (TZ)((float)z[idx] + d);
+}
+
+// `z += a * gate_act(gate)` (`sigmoid` when SILU=false, `silu` when SILU=true), then the norm the next stage wants.
+// `PLANE` reads the gate channel-major, which is how the short form's fused projection leaves it.
+template <class TA, class TG, class TZ, class TO, int K, bool PLANE, bool SILU = false>
 __global__ void __launch_bounds__(256)
 gateAddThenLnK(const TA* __restrict__ a, const TG* __restrict__ gate,
                const float* __restrict__ pairMask, TZ* __restrict__ z, TO* __restrict__ out,
@@ -374,26 +435,49 @@ gateAddThenLnK(const TA* __restrict__ a, const TG* __restrict__ gate,
   const bool live = !pairMask || pairMask[row] != 0.f;
   updateThenLn<TZ, TO, K>(z, out, lnW, lnB, row, C, live, [&](int c) {
     const float g = PLANE ? (float)gate[(size_t)c * rows + row] : (float)gate[row * C + c];
-    return (float)a[row * C + c] * (1.f / (1.f + __expf(-g)));
+    const float s = 1.f / (1.f + __expf(-g));
+    const float act = SILU ? (g * s) : s;
+    return (float)a[row * C + c] * act;
   });
 }
 
-template <class TZ, class TO>
+template <class TA, class TG, class TZ, bool PLANE, bool SILU = false>
+__global__ void gateAddGenericK(const TA* __restrict__ a, const TG* __restrict__ gate,
+                                const float* __restrict__ pairMask, TZ* __restrict__ z,
+                                size_t rows, int C) {
+  const size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= rows * (size_t)C) return;
+  const size_t row = idx / C;
+  if (pairMask && pairMask[row] == 0.f) return;
+  const int c = (int)(idx - row * C);
+  const float g = PLANE ? (float)gate[(size_t)c * rows + row] : (float)gate[idx];
+  const float s = 1.f / (1.f + __expf(-g));
+  const float act = SILU ? (g * s) : s;
+  z[idx] = (TZ)((float)z[idx] + (float)a[idx] * act);
+}
+
+template <class TZ, class TO, bool SUM = false>
 inline void hadamardThenLn(const float* pij, const float* pairMask, TZ* z, TO* out,
                            const float* lnW, const float* lnB, int n, int C, float2* statsOut = nullptr) {
   const unsigned g = blocks((size_t)n * n * 32, 256);
-  if (C == 384) hadamardThenLnK<TZ, TO, 12><<<g, 256, 0, STREAM>>>(pij, pairMask, z, out, lnW, lnB, n, C, statsOut);
-  else if (C == 256) hadamardThenLnK<TZ, TO, 8><<<g, 256, 0, STREAM>>>(pij, pairMask, z, out, lnW, lnB, n, C, statsOut);
-  else { fprintf(stderr, "hadamardThenLn: no kernel for %d channels\n", C); lfExit(1); }
+  if (C == 384) hadamardThenLnK<TZ, TO, 12, SUM><<<g, 256, 0, STREAM>>>(pij, pairMask, z, out, lnW, lnB, n, C, statsOut);
+  else if (C == 256) hadamardThenLnK<TZ, TO, 8, SUM><<<g, 256, 0, STREAM>>>(pij, pairMask, z, out, lnW, lnB, n, C, statsOut);
+  else {
+    pairWriteGenericK<TZ, SUM><<<blocks((size_t)n * n * C), 256, 0, STREAM>>>(pij, pairMask, z, n, C);
+    if (out != nullptr) layerNormIn<TZ, TO>(z, out, (size_t)n * n, C, lnW, lnB);
+  }
 }
 
-template <class TA, class TG, class TZ, class TO, bool PLANE>
+template <class TA, class TG, class TZ, class TO, bool PLANE, bool SILU = false>
 inline void gateAddThenLn(const TA* a, const TG* gate, const float* pairMask, TZ* z, TO* out,
                           const float* lnW, const float* lnB, size_t rows, int C) {
   const unsigned g = blocks(rows * 32, 256);
-  if (C == 384) gateAddThenLnK<TA, TG, TZ, TO, 12, PLANE><<<g, 256, 0, STREAM>>>(a, gate, pairMask, z, out, lnW, lnB, rows, C);
-  else if (C == 256) gateAddThenLnK<TA, TG, TZ, TO, 8, PLANE><<<g, 256, 0, STREAM>>>(a, gate, pairMask, z, out, lnW, lnB, rows, C);
-  else { fprintf(stderr, "gateAddThenLn: no kernel for %d channels\n", C); lfExit(1); }
+  if (C == 384) gateAddThenLnK<TA, TG, TZ, TO, 12, PLANE, SILU><<<g, 256, 0, STREAM>>>(a, gate, pairMask, z, out, lnW, lnB, rows, C);
+  else if (C == 256) gateAddThenLnK<TA, TG, TZ, TO, 8, PLANE, SILU><<<g, 256, 0, STREAM>>>(a, gate, pairMask, z, out, lnW, lnB, rows, C);
+  else {
+    gateAddGenericK<TA, TG, TZ, PLANE, SILU><<<blocks(rows * (size_t)C), 256, 0, STREAM>>>(a, gate, pairMask, z, rows, C);
+    if (out != nullptr) layerNormIn<TZ, TO>(z, out, rows, C, lnW, lnB);
+  }
 }
 
 // ---------------------------------------------------------------- the attention's pair bias
@@ -488,21 +572,72 @@ __global__ void biasPadK(T* __restrict__ bias, int n, int stride, int heads) {
   bias[(size_t)h * n * stride + (size_t)row * stride + col] = (T)0.f;
 }
 
+// Generic fallback for any (C, heads), optional LayerNorm (`useLn`), optional norm bias, optional projection bias.
+template <class TZ, class T>
+__global__ void pairBiasGenericK(const TZ* __restrict__ z, const float* __restrict__ normW,
+                                 const float* __restrict__ normB, const float* __restrict__ biasW,
+                                 const float* __restrict__ biasB, const float* __restrict__ pairMask,
+                                 T* __restrict__ bias, int n, int stride, int heads, int C,
+                                 float scale, bool useLn) {
+  const size_t pair = (size_t)blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+  const int lane = threadIdx.x & 31;
+  if (pair >= (size_t)n * n) return;
+  const int i = (int)(pair / n), j = (int)(pair % n);
+  const TZ* zr = z + pair * C;
+  float mean = 0.f;
+  if (useLn) {
+    float s = 0.f;
+    for (int c = lane; c < C; c += 32) s += (float)zr[c];
+    for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(~0u, s, o);
+    mean = s / (float)C;
+  }
+  float sq = 0.f;
+  for (int c = lane; c < C; c += 32) {
+    const float d = (float)zr[c] - mean;
+    sq += d * d;
+  }
+  for (int o = 16; o; o >>= 1) sq += __shfl_xor_sync(~0u, sq, o);
+  const float inv = rsqrtf(sq / (float)C + 1e-5f);
+  const bool dead = pairMask && pairMask[pair] == 0.f;
+  for (int h = 0; h < heads; ++h) {
+    float dot = 0.f;
+    const float* bw = biasW + (size_t)h * C;
+    for (int c = lane; c < C; c += 32) {
+      float nv = ((float)zr[c] - mean) * inv;
+      if (normW) nv *= __ldg(normW + c);
+      if (normB) nv += __ldg(normB + c);
+      dot += nv * __ldg(bw + c);
+    }
+    for (int o = 16; o; o >>= 1) dot += __shfl_xor_sync(~0u, dot, o);
+    if (lane == 0) {
+      if (biasB) dot += biasB[h];
+      const float out = dead ? -1e4f : dot * scale;
+      bias[(size_t)h * n * stride + (size_t)i * stride + j] =
+          std::is_same_v<T, half> ? (T)fmaxf(out, -6e4f) : (T)out;
+    }
+  }
+}
+
 template <class TZ, class T>
 inline void pairBias(const TZ* z, const std::string& normW, const std::string& biasW,
                      const float* pairMask, T* bias, int n, int stride, int heads, int C,
-                     float scale) {
+                     float scale, int normType = 0, const float* normB = nullptr,
+                     const float* biasB = nullptr) {
   const size_t pairs = (size_t)n * n;
-  const unsigned grid = (unsigned)((pairs + 31) / 32);   // 256 threads / 8 lanes = 32 pairs a block
-  if (C == 384 && heads == 12) {
+  const bool fastOk = (normType == 0 && normB == nullptr && biasB == nullptr);
+  if (fastOk && C == 384 && heads == 12) {
+    const unsigned grid = (unsigned)((pairs + 31) / 32);   // 256 threads / 8 lanes = 32 pairs a block
     pairBiasK<TZ, T, 384, 12><<<grid, 256, 0, STREAM>>>(z, W(normW), W(biasW), pairMask, bias, n,
                                                         stride, scale);
-  } else if (C == 256 && heads == 12) {
+  } else if (fastOk && C == 256 && heads == 12) {
+    const unsigned grid = (unsigned)((pairs + 31) / 32);
     pairBiasK<TZ, T, 256, 12><<<grid, 256, 0, STREAM>>>(z, W(normW), W(biasW), pairMask, bias, n,
                                                         stride, scale);
   } else {
-    fprintf(stderr, "pairBias: no kernel for %d channels and %d heads\n", C, heads);
-    lfExit(1);
+    const unsigned grid = blocks(pairs * 32, 256);
+    pairBiasGenericK<TZ, T><<<grid, 256, 0, STREAM>>>(
+        z, hasW(normW) ? W(normW) : nullptr, normB, W(biasW), biasB, pairMask, bias, n, stride,
+        heads, C, scale, normType == 1);
   }
   if (stride > n) {
     biasPadK<T><<<blocks((size_t)heads * n * (stride - n)), 256, 0, STREAM>>>(bias, n, stride, heads);
@@ -526,7 +661,7 @@ __global__ void widenK(const T* __restrict__ x, float* __restrict__ y, size_t n)
 }
 // As above, with the gate read CHANNEL-MAJOR: it comes out of the triangle's fused projection in
 // plane layout, and an index is cheaper than the GEMM that producing it separately would cost.
-template <class TA, class T, class TZ>
+template <class TA, class T, class TZ, bool SILU = false>
 __global__ void mulSigmoidAddPlaneGateK(const TA* __restrict__ a, const T* __restrict__ gPlanes,
                                         const float* __restrict__ pairMask, TZ* __restrict__ z,
                                         size_t rows, int C) {
@@ -535,7 +670,8 @@ __global__ void mulSigmoidAddPlaneGateK(const TA* __restrict__ a, const T* __res
   size_t p = i / C;
   if (pairMask && pairMask[p] == 0.f) return;
   const float g = (float)gPlanes[(size_t)(i - p * C) * rows + p];
-  z[i] = (TZ)((float)z[i] + (float)a[i] * (1.f / (1.f + __expf(-g))));
+  const float s = 1.f / (1.f + __expf(-g));
+  z[i] = (TZ)((float)z[i] + (float)a[i] * (SILU ? g * s : s));
 }
 
 // The same for the gated add. The gate stays a strided read - that is the layout the fused
@@ -562,11 +698,11 @@ __global__ void mulSigmoidAddPlaneGate4HK(const TA4* __restrict__ a, const T* __
   z[2 * i + 1] = __floats2half2_rn(hi.x, hi.y);
 }
 
-template <class TA, class T, class TZ>
+template <class TA, class T, class TZ, bool SILU = false>
 inline void mulSigmoidAddPlaneGate(const TA* a, const T* gPlanes, const float* pairMask, TZ* z,
                                    size_t rows, int C) {
   constexpr size_t align = std::is_same_v<TA, float> ? 15 : 7;
-  if constexpr (std::is_same_v<TZ, half>) {
+  if constexpr (!SILU && std::is_same_v<TZ, half>) {
     if ((C & 3) == 0 && ((uintptr_t)a & align) == 0 && ((uintptr_t)z & 7) == 0) {
       if constexpr (std::is_same_v<TA, float>) {
         mulSigmoidAddPlaneGate4HK<float4, T><<<blocks(rows * (size_t)(C >> 2)), 256, 0, STREAM>>>(
@@ -578,7 +714,7 @@ inline void mulSigmoidAddPlaneGate(const TA* a, const T* gPlanes, const float* p
       return;
     }
   }
-  mulSigmoidAddPlaneGateK<TA, T, TZ><<<blocks(rows * (size_t)C), 256, 0, STREAM>>>(
+  mulSigmoidAddPlaneGateK<TA, T, TZ, SILU><<<blocks(rows * (size_t)C), 256, 0, STREAM>>>(
       a, gPlanes, pairMask, z, rows, C);
 }
 
@@ -587,7 +723,7 @@ template <class T>
 __global__ void biasReluK(T* __restrict__ x, const float* __restrict__ bias, size_t rows, int C) {
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= rows * (size_t)C) return;
-  const float v = (float)x[i] + bias[i % C];
+  const float v = (float)x[i] + (bias ? bias[i % C] : 0.f);
   x[i] = (T)(v < 0.f ? 0.f : v);
 }
 
@@ -600,7 +736,7 @@ __global__ void biasRelu2K(__half2* __restrict__ x, const float* __restrict__ bi
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= pairs * (size_t)C2) return;
   const int c = (int)(i % C2);
-  const float2 b = {bias[2 * c], bias[2 * c + 1]};
+  const float2 b = bias ? make_float2(bias[2 * c], bias[2 * c + 1]) : make_float2(0.f, 0.f);
   float2 v = __half22float2(x[i]);
   v.x += b.x;
   v.y += b.y;
@@ -625,7 +761,7 @@ __global__ void biasAddK(const float* __restrict__ x, const float* __restrict__ 
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= rows * (size_t)C) return;
   if (pairMask && pairMask[i / C] == 0.f) return;
-  z[i] = (TZ)((float)z[i] + x[i] + bias[i % C]);
+  z[i] = (TZ)((float)z[i] + x[i] + (bias ? bias[i % C] : 0.f));
 }
 // Four at a time. The row length divides by four everywhere this runs, so a quad never straddles
 // two pairs and the mask is still one lookup a thread.
@@ -660,18 +796,20 @@ __global__ void biasAdd4HK(const float4* __restrict__ x, const float* __restrict
 template <class TZ>
 inline void biasAdd(const float* x, const float* bias, const float* pairMask, TZ* z, size_t rows,
                     int C) {
-  if constexpr (std::is_same_v<TZ, half>) {
-    if ((C & 3) == 0 && ((((uintptr_t)x | (uintptr_t)bias) & 15) == 0) && ((uintptr_t)z & 7) == 0) {
-      biasAdd4HK<<<blocks(rows * (size_t)(C >> 2)), 256, 0, STREAM>>>(
-          (const float4*)x, bias, pairMask, (__half2*)z, rows, C >> 2);
-      return;
+  if (bias) {
+    if constexpr (std::is_same_v<TZ, half>) {
+      if ((C & 3) == 0 && ((((uintptr_t)x | (uintptr_t)bias) & 15) == 0) && ((uintptr_t)z & 7) == 0) {
+        biasAdd4HK<<<blocks(rows * (size_t)(C >> 2)), 256, 0, STREAM>>>(
+            (const float4*)x, bias, pairMask, (__half2*)z, rows, C >> 2);
+        return;
+      }
     }
-  }
-  if constexpr (std::is_same_v<TZ, float>) {
-    if ((C & 3) == 0 && ((((uintptr_t)x | (uintptr_t)z | (uintptr_t)bias) & 15) == 0)) {
-      biasAdd4K<<<blocks(rows * (size_t)(C >> 2)), 256, 0, STREAM>>>(
-          (const float4*)x, bias, pairMask, (float4*)z, rows, C >> 2);
-      return;
+    if constexpr (std::is_same_v<TZ, float>) {
+      if ((C & 3) == 0 && ((((uintptr_t)x | (uintptr_t)z | (uintptr_t)bias) & 15) == 0)) {
+        biasAdd4K<<<blocks(rows * (size_t)(C >> 2)), 256, 0, STREAM>>>(
+            (const float4*)x, bias, pairMask, (float4*)z, rows, C >> 2);
+        return;
+      }
     }
   }
   biasAddK<TZ><<<blocks(rows * (size_t)C), 256, 0, STREAM>>>(x, bias, pairMask, z, rows, C);
@@ -734,7 +872,7 @@ __global__ void gatePlanes2K(__half2* __restrict__ p, const float* __restrict__ 
   bP[i] = __floats2half2_rn(m.x * bp.x / (1.f + __expf(-bg.x)), m.y * bp.y / (1.f + __expf(-bg.y)));
 }
 
-template <class T>
+template <class T, bool SILU = false>
 __global__ void gatePlanesK(T* __restrict__ p, const float* __restrict__ pairMask, size_t pairs,
                             int cH, size_t stride) {
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -745,16 +883,18 @@ __global__ void gatePlanesK(T* __restrict__ p, const float* __restrict__ pairMas
   const T* aG = p + stride * (size_t)cH;
   T* bP = p + 2 * stride * (size_t)cH;
   const T* bG = p + 3 * stride * (size_t)cH;
-  const float a = m * (float)aP[i] / (1.f + __expf(-(float)aG[i]));
-  const float b = m * (float)bP[i] / (1.f + __expf(-(float)bG[i]));
+  const float ag = (float)aG[i], bg = (float)bG[i];
+  const float as = 1.f / (1.f + __expf(-ag)), bs = 1.f / (1.f + __expf(-bg));
+  const float a = m * (float)aP[i] * (SILU ? ag * as : as);
+  const float b = m * (float)bP[i] * (SILU ? bg * bs : bs);
   aP[i] = (T)a;
   bP[i] = (T)b;
 }
 
-template <class T>
+template <class T, bool SILU = false>
 inline void gatePlanes(T* p, const float* pairMask, size_t pairs, int cH, size_t stride = 0) {
   if (stride == 0) stride = pairs;
-  if constexpr (std::is_same_v<T, half>) {
+  if constexpr (!SILU && std::is_same_v<T, half>) {
     // Two adjacent pairs share a thread, so the plane STRIDE must be even (and reach past an odd pair count) and
     // the planes aligned.
     if ((stride & 1) == 0 && stride >= ((pairs + 1) & ~(size_t)1) && ((uintptr_t)p & 3) == 0) {
@@ -763,7 +903,7 @@ inline void gatePlanes(T* p, const float* pairMask, size_t pairs, int cH, size_t
       return;
     }
   }
-  gatePlanesK<T><<<blocks(pairs * (size_t)cH), 256, 0, STREAM>>>(p, pairMask, pairs, cH, stride);
+  gatePlanesK<T, SILU><<<blocks(pairs * (size_t)cH), 256, 0, STREAM>>>(p, pairMask, pairs, cH, stride);
 }
 
 // 🔴 AND FUSING THAT TRANSPOSE INTO THE LayerNorm THAT FOLLOWS IT WAS MEASURED AND IS WORSE: 66.5 ->
@@ -809,6 +949,23 @@ inline void fromPlanes(const TI* in, TO* out, size_t pairs, int C) {
 // `qkvg`, normed. 🔴 THE ROW STRIDE IS AN ARGUMENT because it was 3W when q/k/v came from one GEMM and
 // the gate from another, and 4W once they were fused - baked in, it reads the wrong token's v and
 // still produces a full, finite attention.
+// Copy Q and K without QK-norm when a checkpoint omits q_layer_norm / k_layer_norm.
+template <class T>
+__global__ void packQKK(const float* __restrict__ src, T* __restrict__ qkvg, size_t n, int W) {
+  size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n * (size_t)W) return;
+  size_t pos = i / W;
+  int c = (int)(i - pos * W);
+  const float qq = src[pos * 4 * W + c], kk = src[pos * 4 * W + W + c];
+  if constexpr (std::is_same_v<T, half>) {
+    qkvg[pos * 4 * W + c] = __float2half(qq);
+    qkvg[pos * 4 * W + W + c] = __float2half(kk);
+  } else {
+    qkvg[pos * 4 * W + c] = qq;
+    qkvg[pos * 4 * W + W + c] = kk;
+  }
+}
+
 template <class T>
 __global__ void packVGK(const float* __restrict__ src, T* __restrict__ qkvg, size_t n, int W) {
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;

@@ -93,13 +93,14 @@ __global__ void chiralFramesK(const float* __restrict__ chir, const int* __restr
   const int fr = id * F;
   if (mask[ci] == 0.f || frames[fr] < 0) return;
   const int o0 = frames[fr], o1 = frames[fr + 1];
+  if (o0 < 0 || o0 >= n || o1 < 0 || o1 >= n) return;
   const float ox = (xtBbCa[o0 * 3] + xtBbCa[o1 * 3]) / 2;
   const float oy = (xtBbCa[o0 * 3 + 1] + xtBbCa[o1 * 3 + 1]) / 2;
   const float oz = (xtBbCa[o0 * 3 + 2] + xtBbCa[o1 * 3 + 2]) / 2;
   double C[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
   for (int k = 0; k < F - 2; ++k) {
     const int nb = frames[fr + 2 + k];
-    if (nb < 0) continue;
+    if (nb < 0 || nb >= n) continue;
     const double sx = chir[nb * 18 + b * 3], sy = chir[nb * 18 + b * 3 + 1];
     const double sz = chir[nb * 18 + b * 3 + 2];
     double tx = xtBbCa[nb * 3] - ox, ty = xtBbCa[nb * 3 + 1] - oy, tz = xtBbCa[nb * 3 + 2] - oz;
@@ -129,7 +130,7 @@ __global__ void chiralApplyK(const float* __restrict__ chir, const int* __restri
   if (mask[i] == 0.f) { dst[0] = dst[1] = dst[2] = 0.f; return; }
   const int owner = owners[id];
   const float vx = chir[o], vy = chir[o + 1], vz = chir[o + 2];
-  if (owner < 0 || !live[owner]) { dst[0] = vx; dst[1] = vy; dst[2] = vz; return; }
+  if (owner < 0 || owner >= n * S || !live[owner]) { dst[0] = vx; dst[1] = vy; dst[2] = vz; return; }
   const double* R = rot + (size_t)owner * 9;
   dst[0] = (float)(vx * R[0] + vy * R[3] + vz * R[6]);
   dst[1] = (float)(vx * R[1] + vy * R[4] + vz * R[7]);
@@ -141,6 +142,7 @@ inline void alignChirality(const float* chir, const int* frames, const int* owne
                            const float* xtBbCa, const float* mask, float* seqF, int n, int F,
                            int fdim, int chirOff) {
   const int S = MAX_CHIRAL_SLOTS;
+  if (n <= 0 || F < 2 || chirOff < 0 || chirOff + S * 3 > fdim) return;
   double* rot = scratch<double>("rfd4p.chir.rot", (size_t)n * S * 9);
   int* live = scratch<int>("rfd4p.chir.live", (size_t)n * S);
   chiralFramesK<<<blocks((size_t)n * S, 128), 128, 0, STREAM>>>(chir, frames, xtBbCa, mask, rot, live, n,

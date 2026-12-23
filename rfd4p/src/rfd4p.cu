@@ -88,21 +88,46 @@ int run(const Opts& o) {
   rfd4p::Dims d;
   d.n = (int)M.meta("meta/n");
   d.D = (int)M.meta("meta/tokenDim");
-  d.P = (int)M.meta("meta/pairDim");
+  d.P = (int)M.meta("meta/pairDim", 0);
   d.C = (int)M.meta("meta/condDim");
-  d.PC = (int)M.meta("meta/pairCondDim");
-  d.TRI = (int)M.meta("meta/triMultC");
+  d.PC = (int)M.meta("meta/pairCondDim", 0);
+  d.TRI = (int)M.meta("meta/triMultC", 0);
   d.H = (int)M.meta("meta/nheads");
   d.nlayers = (int)M.meta("meta/nlayers");
-  d.everyN = (int)M.meta("meta/updatePairEveryN");
-  d.useTriMult = M.meta("meta/useTriMult") != 0;
-  d.updatePairRepr = M.meta("meta/updatePairRepr") != 0;
-  d.classes = (int)M.meta("meta/seqReadoutClasses");
+  d.everyN = (int)M.meta("meta/updatePairEveryN", 1);
+  d.useTriMult = M.meta("meta/useTriMult", 0) != 0;
+  d.updatePairRepr = M.meta("meta/updatePairRepr", 0) != 0;
+  d.classes = (int)M.meta("meta/seqReadoutClasses", 0);
   d.latent = (int)M.meta("meta/latentDim");
+  d.nTokenTypes = (int)M.meta("meta/nTokenTypes", 7);
+  d.normType = (int)M.meta("meta/normType", 0);
+  d.triMultGate = (int)M.meta("meta/triMultGate", 0);
+  d.pairWrite = (int)M.meta("meta/pairWrite", 0);
+  d.useQkln = M.meta("meta/useQkln", 1) != 0;
   d.seqF = (int)M.meta("meta/seqFeatDim");
   d.condF = (int)M.meta("meta/condFeatDim");
-  d.pairF = (int)M.meta("meta/pairFeatDim");
-  d.pairCondF = (int)M.meta("meta/pairCondFeatDim");
+  d.pairF = d.P > 0 ? (int)M.meta("meta/pairFeatDim", 0) : 0;
+  d.pairCondF = d.P > 0 ? (int)M.meta("meta/pairCondFeatDim", 0) : 0;
+  if (d.n <= 0 || d.D <= 0 || d.H <= 0 || d.D % d.H != 0 || d.latent <= 0 || d.nlayers <= 0 || d.nTokenTypes <= 0) {
+    fprintf(stderr, "rfd4p: invalid model dimensions (n=%d D=%d H=%d latent=%d layers=%d nTokenTypes=%d)\n",
+            d.n, d.D, d.H, d.latent, d.nlayers, d.nTokenTypes);
+    return 1;
+  }
+  d.hasSeqReadout = hasW(rfd4p::wn("nn.sequence_readout.1.weight"));
+  d.hasInsertion = hasW(rfd4p::wn("nn.insertion_q_proj.weight")) && hasW(rfd4p::wn("nn.insertion_k_proj.weight"));
+  d.hasRecycle = hasW(rfd4p::wn("nn.s_cycle_proj.weight"));
+  if (d.P > 0) {
+    d.hasPairUpdate.resize((size_t)d.nlayers, 0);
+    d.hasPairToSingle.resize((size_t)d.nlayers, 0);
+    for (int i = 0; i < d.nlayers; ++i) {
+      d.hasPairUpdate[i] =
+          (d.updatePairRepr && hasW(rfd4p::wn("nn.pair_update_layers." + std::to_string(i) + ".linear_x.weight")))
+              ? 1
+              : 0;
+      d.hasPairToSingle[i] =
+          hasW(rfd4p::wn("nn.transformer_layers." + std::to_string(i) + ".mhba.mha.to_bias.weight")) ? 1 : 0;
+    }
+  }
   const int nRecycle = (int)M.meta("meta/nRecycle");     // (the input directory's)
   const size_t n = d.n, pairs = d.pairs();
   printf("rfd4p: %d tokens, %d layers, %d recycle%s\n", d.n, d.nlayers, nRecycle, nRecycle == 1 ? "" : "s");
@@ -120,12 +145,13 @@ int run(const Opts& o) {
   }
   t.s = scratch<float>("rfd4p.s", n * d.D);
   // The pair tensor is half under --fast; `forward` picks and casts.
-  t.z = o.fast ? (void*)scratch<half>("rfd4p.z16", pairs * d.P)
-               : (void*)scratch<float>("rfd4p.z", pairs * d.P);
+  t.z = d.P > 0 ? (o.fast ? (void*)scratch<half>("rfd4p.z16", pairs * d.P)
+                          : (void*)scratch<float>("rfd4p.z", pairs * d.P))
+                : nullptr;
   t.bbCa = scratch<float>("rfd4p.bbCa", n * 3);
   t.localLatents = scratch<float>("rfd4p.ll", n * d.latent);
-  t.logits = scratch<float>("rfd4p.logits", n * d.classes);
-  t.insertion = scratch<float>("rfd4p.insertion", pairs);
+  t.logits = d.hasSeqReadout && d.classes > 0 ? scratch<float>("rfd4p.logits", n * d.classes) : nullptr;
+  t.insertion = d.hasInsertion ? scratch<float>("rfd4p.insertion", pairs) : nullptr;
 
   // Every stage is compared the moment it is produced, so the first one that moves is the one named -
   // a later stage's residual is its own fault plus everything upstream of it.
@@ -209,6 +235,8 @@ int run(const Opts& o) {
     ed.fdim = (int)M.meta("meta/encFeatDim");
     ed.ttDim = (int)M.meta("meta/encTtDim");
     ed.chargeDim = (int)M.meta("meta/encChargeDim");
+    ed.nTokenTypes = d.nTokenTypes;
+    ed.normType = (int)M.meta("meta/encNormType", 1);
     const int offsets[7] = {
         (int)M.meta("meta/encOffAbs"),   (int)M.meta("meta/encOffRel"),
         (int)M.meta("meta/encOffChain"), (int)M.meta("meta/encOffBonds"),
@@ -231,8 +259,10 @@ int run(const Opts& o) {
 
   if (!o.gen.empty()) return generate(o, d, t);
 
-  rfd4p::forward(t, Fdev("in/seq"), Fdev("in/cond0"), Fdev("in/cond1"), Fdev("in/pair"),
-                 Fdev("in/pairCond"), nRecycle, true, tap);
+  const float* cond1 = M.has("in/cond1") ? Fdev("in/cond1") : Fdev("in/cond0");
+  const float* pairIn = (d.P > 0 && M.has("in/pair")) ? Fdev("in/pair") : nullptr;
+  const float* pairCondIn = (d.P > 0 && M.has("in/pairCond")) ? Fdev("in/pairCond") : nullptr;
+  rfd4p::forward(t, Fdev("in/seq"), Fdev("in/cond0"), cond1, pairIn, pairCondIn, nRecycle, true, tap);
 
   // The decoder, when the input directory carries its tensors. It takes the trunk's latent and the
   // sequence that trunk's logits chose - both exported here so the two sides decode the SAME input
@@ -245,8 +275,10 @@ int run(const Opts& o) {
     dd.H = (int)M.meta("meta/decHeads");
     dd.nlayers = (int)M.meta("meta/decLayers");
     dd.nTypes = (int)M.meta("meta/nResidueTypes");
+    dd.nTokenTypes = d.nTokenTypes;
     dd.latent = d.latent;
     dd.fdim = (int)M.meta("meta/decFeatDim");
+    dd.normType = (int)M.meta("meta/decNormType", 1);
     float* dLogits = scratch<float>("rfd4p.out.logits", n * (size_t)dd.nTypes);
     float* dCoors = scratch<float>("rfd4p.out.coors", n * 111);
     float* dPresence = scratch<float>("rfd4p.out.presence", n * 37);
@@ -267,7 +299,7 @@ int run(const Opts& o) {
                    : !strcmp(name, "o/logits") ? n * (size_t)d.classes
                    : !strcmp(name, "o/insertion") ? pairs
                    : n * d.D;
-      tap(name, p, count);
+      if (p) tap(name, p, count);
     }
   }
   CK(cudaStreamSynchronize(STREAM));
@@ -297,12 +329,20 @@ static rfd4p::SamplerCfg samplerFromMeta() {
     const std::string tag = dm ? "meta/sampLl" : "meta/sampBb";
     auto get = [&](const char* k) { return M.meta(tag + k, 0); };
     rfd4p::ModalityCfg& m = sampler.m[dm];
-    m.step.mode = MODES[(int)get("Mode")];
-    m.schedule.mode = SCHEDS[(int)get("Sched")];
+    const int modeIdx = (int)get("Mode");
+    const int schedIdx = (int)get("Sched");
+    const int gtIdx = (int)get("Gt");
+    if (modeIdx < 0 || modeIdx >= 3 || schedIdx < 0 || schedIdx >= 3 || gtIdx < 0 || gtIdx >= 4) {
+      fprintf(stderr, "rfd4p: invalid sampler metadata enum (mode=%d sched=%d gt=%d)\n",
+              modeIdx, schedIdx, gtIdx);
+      lfExit(1);
+    }
+    m.step.mode = MODES[modeIdx];
+    m.schedule.mode = SCHEDS[schedIdx];
     m.schedule.p = get("P");
     m.schedule.tailSteps = (int)get("Tail");
     m.schedule.tailMult = (int)get("TailMult");
-    m.gt.mode = GTS[(int)get("Gt")];
+    m.gt.mode = GTS[gtIdx];
     m.gt.p = get("GtP");
     m.gt.clamp = get("HasClamp") != 0;
     m.gt.clampVal = get("Clamp");
@@ -373,6 +413,8 @@ int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t) {
     ed.fdim = (int)M.meta("meta/encFeatDim");
     ed.ttDim = (int)M.meta("meta/encTtDim");
     ed.chargeDim = (int)M.meta("meta/encChargeDim");
+    ed.nTokenTypes = d.nTokenTypes;
+    ed.normType = (int)M.meta("meta/encNormType", 1);
     const int offsets[7] = {
         (int)M.meta("meta/encOffAbs"),   (int)M.meta("meta/encOffRel"),
         (int)M.meta("meta/encOffChain"), (int)M.meta("meta/encOffBonds"),
@@ -383,7 +425,13 @@ int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t) {
     float* zLat = scratch<float>("rfd4p.gen.z", (size_t)n * latent);
     // The reparameterisation's own draw comes FIRST in the stream, because `encodeLatentsCpu` is
     // handed the generator's rng before `corrupt_batch` touches it.
-    float* encEps = upload(noise.data() + at, (size_t)n * latent);
+    if (at + (size_t)n * latent > noise.size()) {
+      fprintf(stderr, "rfd4p: noise buffer too small for encoder reparameterisation\n");
+      return 1;
+    }
+    float* encEps = scratch<float>("rfd4p.gen.enceps", (size_t)n * latent);
+    CK(cudaMemcpyAsync(encEps, noise.data() + at, (size_t)n * latent * sizeof(float),
+                       cudaMemcpyHostToDevice, STREAM));
     at += (size_t)n * latent;
     rfd4p::encode(ed, Fdev("e/coorsNm"), Fdev("e/atomMask"), Idev("in/tokenType"),
                   Fdev("e/chainIid"), Fdev("e/bondCounts"), Idev("e/element"), Idev("e/charge"),
@@ -450,13 +498,15 @@ int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t) {
   }
   return 0;
   };
-  if (int rc = startState(partial)) return rc;
+  if (int rc = startState(partial || inverseFolding)) return rc;
 
-  float* xBb = upload(bb.data(), bb.size());
-  float* xLl = upload(ll.data(), ll.size());
+  float* xBb = scratch<float>("gen.xbb", bb.size());
+  float* xLl = scratch<float>("gen.xll", ll.size());
+  CK(cudaMemcpyAsync(xBb, bb.data(), bb.size() * sizeof(float), cudaMemcpyHostToDevice, STREAM));
+  CK(cudaMemcpyAsync(xLl, ll.data(), ll.size() * sizeof(float), cudaMemcpyHostToDevice, STREAM));
   float* x1Bb = scratch<float>("gen.x1bb", (size_t)n * 3);
-  float* x1Ll = scratch<float>("gen.x1ll", (size_t)n * 32);
-  float* epsBuf = scratch<float>("gen.eps", (size_t)n * 32);
+  float* x1Ll = scratch<float>("gen.x1ll", (size_t)n * latent);
+  float* epsBuf = scratch<float>("gen.eps", (size_t)n * std::max(3, latent));
   // The features are the exporter's, with the two state blocks overwritten each step.
   float* seqF = scratch<float>("gen.seq", (size_t)n * d.seqF);
   float* pairF = scratch<float>("gen.pair", (size_t)n * n * pairDim);
@@ -490,7 +540,7 @@ int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t) {
     if (!o.genOracle.empty() && design == 0) {
       int bad = 0;
       for (const auto& [name, ptr, count] : std::initializer_list<std::tuple<const char*, const float*, size_t>>{
-               {"gen/xBb", xBb, (size_t)n * 3}, {"gen/xLl", xLl, (size_t)n * 32}}) {
+               {"gen/xBb", xBb, (size_t)n * 3}, {"gen/xLl", xLl, (size_t)n * latent}}) {
         const double r = checkOracle(name, ptr, count, name);
         // 🔴 A TRAJECTORY COMPOUNDS, SO ITS --fast BOUND IS NOT A STAGE'S. The trunk's f16 and TF32
         // residual is ~1e-3 a pass; the step at t = 0.001 amplifies it and the next step starts from
@@ -508,13 +558,21 @@ int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t) {
     // `sequenceForDecoder`: a conditioned residue stays, an emitted unconditioned one takes the
     // argmax of the trunk's ALLOWED logits.
     const int nTypes = d.classes;
+    const int nTokenTypes = d.nTokenTypes;
+    const size_t allowedLen = M.len("g/allowedTypes");
+    const size_t expectedAllowed = (size_t)nTokenTypes * (size_t)nTypes;
+    if (!t.logits || allowedLen < expectedAllowed) {
+      fprintf(stderr, "rfd4p: missing sequence logits or allowedTypes table (%zu < %zu)\n",
+              allowedLen, expectedAllowed);
+      return 1;
+    }
     const std::vector<float> logits = download(t.logits, (size_t)n * nTypes);
-    const std::vector<int> allowed(M.i("g/allowedTypes"), M.i("g/allowedTypes") + 7 * nTypes);
+    const std::vector<int> allowed(M.i("g/allowedTypes"), M.i("g/allowedTypes") + expectedAllowed);
     const int* tokenType = M.i("in/tokenType");
     std::vector<int> seq(M.i("g/condSeq"), M.i("g/condSeq") + n);
     for (int i = 0; i < n; ++i) {
       if (!emitLl[i] || seq[i] != 0) continue;
-      const int tt = std::max(0, std::min(6, tokenType[i]));
+      const int tt = std::max(0, std::min(nTokenTypes - 1, tokenType[i]));
       int best = 0;
       float bestV = -3.4028234663852886e38f;
       for (int r = 0; r < nTypes; ++r) {
@@ -524,7 +582,8 @@ int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t) {
       }
       seq[i] = best;
     }
-    int* seqDev = upload(seq.data(), seq.size());
+    int* seqDev = scratch<int>("gen.seqdev", seq.size());
+    CK(cudaMemcpyAsync(seqDev, seq.data(), seq.size() * sizeof(int), cudaMemcpyHostToDevice, STREAM));
 
     rfd4p::DecDims dd;
     dd.n = n;
@@ -533,8 +592,10 @@ int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t) {
     dd.H = (int)M.meta("meta/decHeads");
     dd.nlayers = (int)M.meta("meta/decLayers");
     dd.nTypes = nTypes;
+    dd.nTokenTypes = nTokenTypes;
     dd.latent = d.latent;
     dd.fdim = (int)M.meta("meta/decFeatDim");
+    dd.normType = (int)M.meta("meta/decNormType", 1);
     float* dLogits = scratch<float>("gen.dlogits", (size_t)n * nTypes);
     float* dCoors = scratch<float>("gen.dcoors", (size_t)n * 111);
     float* dPresence = scratch<float>("gen.dpresence", (size_t)n * 37);
@@ -557,19 +618,31 @@ int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t) {
     // requires the SAME TEXT as the file written below.
     if (!o.dumpSample.empty() && design == 0) {
       mkdir(o.dumpSample.c_str(), 0755);
-      auto raw = [&](const char* name, const void* p, size_t bytes) {
-        FILE* f = fopen((o.dumpSample + "/" + name).c_str(), "wb");
-        fwrite(p, 1, bytes, f);
-        fclose(f);
+      auto raw = [&](const char* name, const void* p, size_t bytes) -> bool {
+        const std::string full = o.dumpSample + "/" + name;
+        FILE* f = fopen(full.c_str(), "wb");
+        if (!f) {
+          fprintf(stderr, "cannot write %s\n", full.c_str());
+          return false;
+        }
+        const size_t written = fwrite(p, 1, bytes, f);
+        const int rc = fclose(f);
+        if (written != bytes || rc != 0) {
+          fprintf(stderr, "short write to %s\n", full.c_str());
+          return false;
+        }
+        return true;
       };
-      raw("coors.f32", g.coors.data(), g.coors.size() * 4);
-      raw("atomMask.u8", g.atomMask.data(), g.atomMask.size());
-      raw("residueType.i32", g.residueType.data(), g.residueType.size() * 4);
+      if (!raw("coors.f32", g.coors.data(), g.coors.size() * 4) ||
+          !raw("atomMask.u8", g.atomMask.data(), g.atomMask.size()) ||
+          !raw("residueType.i32", g.residueType.data(), g.residueType.size() * 4)) {
+        return 1;
+      }
       const std::vector<float> padHost = download(t.mask, n);
-      raw("pad.f32", padHost.data(), padHost.size() * 4);
+      if (!raw("pad.f32", padHost.data(), padHost.size() * 4)) return 1;
       if (t.insertion) {
         const std::vector<float> ins = download(t.insertion, (size_t)n * n);
-        raw("insertion.f32", ins.data(), ins.size() * 4);
+        if (!raw("insertion.f32", ins.data(), ins.size() * 4)) return 1;
       }
     }
     // The atom and residue names, written beside the tensors by the exporter: the page's own tables.
@@ -813,7 +886,7 @@ int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t) {
     noise.resize(noiseFloats);
     rfd4p::Rng g2((uint64_t)(o.seed + design));
     g2.randn(noise.data(), noise.size());
-    if (int rc = startState(partial && !inverseFolding)) return rc;   // (inverse folding starts at t = 0)
+    if (int rc = startState(partial || inverseFolding)) return rc;
     CK(cudaMemcpyAsync(xBb, bb.data(), bb.size() * sizeof(float), cudaMemcpyHostToDevice, STREAM));
     CK(cudaMemcpyAsync(xLl, ll.data(), ll.size() * sizeof(float), cudaMemcpyHostToDevice, STREAM));
     CK(cudaMemcpyAsync(seqF, Fdev("in/seq"), (size_t)n * d.seqF * sizeof(float),
@@ -860,7 +933,7 @@ int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t) {
     // different noise streams and calling the difference a port defect.
     if (s == 0 && !o.genOracle.empty() && design == 0 && M.has("gen/x0Bb")) {
       checkOracle("gen/x0Bb", xBb, (size_t)n * 3, "gen/x0Bb");
-      checkOracle("gen/x0Ll", xLl, (size_t)n * 32, "gen/x0Ll");
+      checkOracle("gen/x0Ll", xLl, (size_t)n * latent, "gen/x0Ll");
       checkOracle("gen/f0Seq", seqF, (size_t)n * d.seqF, "gen/f0Seq");
       checkOracle("gen/f0Pair", pairF, (size_t)n * n * pairDim, "gen/f0Pair");
       checkOracle("gen/f0Cond", Fdev("g/cond"), (size_t)n * condDim, "gen/f0Cond");
@@ -872,15 +945,19 @@ int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t) {
                    Fdev("g/pairCond") + (size_t)s * d.pairCondF, depths[s], s == steps - 1);
     passes += depths[s];
     rfd4p::maskEmitK<<<blocks((size_t)n * 3), 256, 0, STREAM>>>(t.bbCa, emitBbDev, n, 3);
-    rfd4p::maskEmitK<<<blocks((size_t)n * 32), 256, 0, STREAM>>>(t.localLatents, emitLlDev, n, 32);
+    rfd4p::maskEmitK<<<blocks((size_t)n * latent), 256, 0, STREAM>>>(t.localLatents, emitLlDev, n, latent);
 
     for (int dm = 0; dm < 2; ++dm) {
       const rfd4p::Schedule& sc = dm == 0 ? schedBb : schedLl;
-      const int dim = dm == 0 ? 3 : 32;
+      const int dim = dm == 0 ? 3 : latent;
       const double tt = (float)sc.ts[s], dt = sc.ts[s + 1] - sc.ts[s];
       const size_t count = (size_t)n * dim;
       const float* eps = nullptr;
       if (stochastic[s * 2 + dm]) {
+        if (at + count > noise.size()) {
+          fprintf(stderr, "rfd4p: noise buffer exhausted at step %d\n", s);
+          return 1;
+        }
         CK(cudaMemcpyAsync(epsBuf, noise.data() + at, count * sizeof(float),
                            cudaMemcpyHostToDevice, STREAM));
         at += count;
@@ -915,11 +992,11 @@ int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t) {
       if (M.has(key)) {
         const double rb = checkOracle(key, xBb, (size_t)n * 3, key);
         snprintf(key, sizeof key, "gen/s%dLl", s);
-        const double rl = checkOracle(key, xLl, (size_t)n * 32, key);
+        const double rl = checkOracle(key, xLl, (size_t)n * latent, key);
         snprintf(key, sizeof key, "gen/s%dX1Bb", s);
         const double qb = M.has(key) ? checkOracle(key, x1Bb, (size_t)n * 3, key) : -1;
         snprintf(key, sizeof key, "gen/s%dX1Ll", s);
-        const double ql = M.has(key) ? checkOracle(key, x1Ll, (size_t)n * 32, key) : -1;
+        const double ql = M.has(key) ? checkOracle(key, x1Ll, (size_t)n * latent, key) : -1;
         printf("  step %d: x %.3e / %.3e   x1 %.3e / %.3e  (bb / ll)\n", s, rb, rl, qb, ql);
       }
     }
@@ -931,6 +1008,15 @@ int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t) {
   if (int rc = finishDesign(design)) return rc;
   }
   return 0;
+}
+
+static bool designsFlag(const char* arg, int& count) {
+  const char* end = arg + strlen(arg);
+  int value = 0;
+  auto r = std::from_chars(arg, end, value);
+  if (r.ec == std::errc{} && r.ptr == end && value > 0) { count = value; return true; }
+  fprintf(stderr, "--designs requires a positive integer\n");
+  return false;
 }
 
 int foldMain(int argc, char** argv) {
@@ -956,7 +1042,9 @@ int foldMain(int argc, char** argv) {
       o.seed = (int)seed;
     }
     else if (!f.compare(0, 6, "--out=")) o.out = value("out");
-    else if (!f.compare(0, 10, "--designs=")) o.designs = atoi(f.c_str() + 10);
+    else if (!f.compare(0, 10, "--designs=")) {
+      if (!designsFlag(f.c_str() + 10, o.designs)) return 1;
+    }
     else if (f == "--f32") {}   // (above)
     else if (!f.compare(0, 14, "--dump-sample=")) o.dumpSample = f.substr(14);
     else if (!f.compare(0, 10, "--metrics=")) o.metrics = f.substr(10);
@@ -985,6 +1073,16 @@ int jobMain(int argc, char** argv) {
   for (int i = 1; i < argc; ++i) {
     const std::string f = argv[i];
     if (!f.compare(0, 6, "--job=")) job = f.substr(6);
+    else if (!f.compare(0, 10, "--designs=")) {
+      int dummy = 0;
+      if (!designsFlag(f.c_str() + 10, dummy)) return 1;
+      keep.push_back(f);
+    }
+    else if (!f.compare(0, 7, "--seed=")) {
+      uint64_t dummy = 0;
+      if (!lf::seedFlag(f.c_str() + 7, dummy, INT32_MAX)) return 1;
+      keep.push_back(f);
+    }
     else if (!f.compare(0, 10, "--weights=")) { weights = f.substr(10); keep.push_back(f); }
     else if (!f.compare(0, 11, "--work-dir=")) outDir = f.substr(11);
     else if (!f.compare(0, 14, "--weights-dir=")) weightsDir = f.substr(14);
@@ -994,6 +1092,7 @@ int jobMain(int argc, char** argv) {
     }
     else keep.push_back(f);
   }
+  if (job.empty()) { fprintf(stderr, "--job= names no file\n"); return 1; }
   // (neither named: the published int8 bundle, fetched the first time - as every other port's --model is)
   if (!weights.empty() && !lf::isFloat32ExportOrExit(weights)) { int8 = weights; weights.clear(); }
   if (weights.empty() && int8.empty()) {

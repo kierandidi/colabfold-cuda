@@ -18,9 +18,10 @@
 namespace rfd4p {
 
 struct DecDims {
-  int n = 0, D = 0, C = 0, H = 0, nlayers = 0;
-  int nTypes = 147, latent = 32, fdim = 0;
-  int dimHead() const { return D / H; }
+  int n = 0, D = 0, P = 0, C = 0, H = 0, nlayers = 0;
+  int nTypes = 147, nTokenTypes = 7, latent = 32, ttDim = 32, fdim = 0;
+  int normType = 1;  // 0: rmsnorm, 1: layernorm
+  int dimHead() const { return H > 0 ? D / H : 0; }
 };
 
 // 🔴 ONE LAYER SERVES BOTH HALVES OF THE AUTOENCODER. The encoder's transformer is the decoder's
@@ -32,18 +33,20 @@ inline std::string aew(const std::string& root, const std::string& name) {
 }
 inline std::string dwn(const std::string& name) { return aew("autoencoder.decoder", name); }
 
-// The decoder's input features, `[n, 3 + 32 + 32 + nTypes]` in `feats_seq` order: the CA position in
+// The decoder's input features, `[n, 3 + latent + ttDim + nTypes]` in `feats_seq` order: the CA position in
 // nanometres, the latent, the token type's embedding, and the conditioned residue type's - the last
 // left at zero for a token whose sequence is still `<M>`.
 __global__ void decoderFeatsK(const float* __restrict__ caNm, const float* __restrict__ z,
                               const int* __restrict__ tokenType, const int* __restrict__ seq,
                               const float* __restrict__ typeEmb, const float* __restrict__ seqEmb,
                               const float* __restrict__ pad, float* __restrict__ feats, int n,
-                              int latent, int nTypes, int fdim) {
+                              int latent, int ttDim, int nTokenTypes, int nTypes, int fdim) {
   const int i = blockIdx.x;
   if (i >= n) return;
   float* row = feats + (size_t)i * fdim;
   const bool live = pad[i] != 0.f;
+  const int tt = tokenType ? tokenType[i] : 0;
+  const int sq = seq ? seq[i] : 0;
   for (int c = threadIdx.x; c < fdim; c += blockDim.x) {
     float v = 0.f;
     if (live) {
@@ -51,79 +54,121 @@ __global__ void decoderFeatsK(const float* __restrict__ caNm, const float* __res
         v = caNm[i * 3 + c];
       } else if (c < 3 + latent) {
         v = z[(size_t)i * latent + (c - 3)];
-      } else if (c < 3 + latent + 32) {
-        v = typeEmb[(size_t)tokenType[i] * 32 + (c - 3 - latent)];
-      } else if (seq[i] != 0) {                     // 0 is `<M>`, the unconditioned token
-        v = seqEmb[(size_t)seq[i] * nTypes + (c - 3 - latent - 32)];
+      } else if (c < 3 + latent + ttDim) {
+        if (tt >= 0 && tt < nTokenTypes) v = typeEmb[(size_t)tt * ttDim + (c - 3 - latent)];
+      } else if (sq > 0 && sq < nTypes) {             // 0 is `<M>`, the unconditioned token
+        const int col = c - 3 - latent - ttDim;
+        if (col < nTypes) v = seqEmb[(size_t)sq * nTypes + col];
       }
     }
     row[c] = v;
   }
 }
 
-// One decoder layer. The same shape as the trunk's, with LayerNorm throughout and no pair bias.
+// One autoencoder layer. Supports LayerNorm or RMSNorm, optional biases, optional QK norm, and optional pair bias.
 inline void aeLayer(const std::string& root, float* s, const float* gammaMha, const float* betaMha, const float* gammaTr,
-                         const float* betaTr, const float* scaleMha, const float* scaleTr,
-                         const float* mask, const float* zeroBias, int stride, const DecDims& d,
+                    const float* betaTr, const float* scaleMha, const float* scaleTr,
+                    const float* mask, const float* zeroBias, int stride, const DecDims& d,
                     const std::string& pre,
-                    const std::function<void(const char*, const float*, size_t)>& tap = nullptr) {
+                    const std::function<void(const char*, const float*, size_t)>& tap = nullptr,
+                    const float* pair = nullptr, const float* pairMask = nullptr) {
   auto dwn = [&](const std::string& name) { return aew(root, name); };
   const size_t n = d.n;
   const int W_ = d.D;
   float* ada = scratch<float>("rfd4p.dec.ada", n * W_);
   float* attn = scratch<float>("rfd4p.dec.attn", n * W_);
 
-  // adaLN: LayerNorm(s) without affine, scaled by sigmoid(gamma) and shifted by beta. gamma and beta
+  // adaLN: Norm(s) without affine, scaled by sigmoid(gamma) and shifted by beta. gamma and beta
   // are one row each (the conditioning is constant), so `adaLnApplyK` broadcasts them.
   float* normed = scratch<float>("rfd4p.dec.norm", n * W_);
-  layerNorm(s, normed, n, W_, nullptr, nullptr);
+  normSingle(s, normed, n, W_, nullptr, nullptr, d.normType);
   adaLnApplyK<<<blocks(n * W_), 256, 0, STREAM>>>(normed, gammaMha, nullptr, betaMha, mask, ada, n,
                                                   W_, true);
   if (tap) tap("d/ada0", ada, n * W_);
 
-  // Attention: one fused [4W, W] projection, q and k LayerNormed into the packed buffer.
+  // Attention: one fused [4W, W] projection, q and k optionally normed into the packed buffer.
   const std::string qkvgW = stacked(dwn(pre + ".mhba.mha.qkvg~"),
                                     {dwn(pre + ".mhba.mha.to_qkv.weight"),
                                      dwn(pre + ".mhba.mha.to_g.weight")});
-  const std::string qkvgB = stacked(dwn(pre + ".mhba.mha.qkvgb~"),
-                                    {dwn(pre + ".mhba.mha.to_qkv.bias"),
-                                     dwn(pre + ".mhba.mha.to_g.bias")});
   float* nodes = scratch<float>("rfd4p.dec.nodes", n * W_);
-  layerNorm(ada, nodes, n, W_, W(dwn(pre + ".mhba.mha.node_norm.weight")),
-            W(dwn(pre + ".mhba.mha.node_norm.bias")));
+  normSingle(ada, nodes, n, W_, optW(dwn(pre + ".mhba.mha.node_norm.weight")),
+             optW(dwn(pre + ".mhba.mha.node_norm.bias")), d.normType);
   float* qkv = scratch<float>("rfd4p.dec.qkv", n * (size_t)W_ * 4);
   linear<float, float>(nodes, qkv, n, W_, W_ * 4, qkvgW, true);
-  addBias(qkv, W(qkvgB), n, W_ * 4);
+  const bool hasQkvB = hasW(dwn(pre + ".mhba.mha.to_qkv.bias"));
+  const bool hasGB = hasW(dwn(pre + ".mhba.mha.to_g.bias"));
+  if (hasQkvB && hasGB) {
+    const std::string qkvgB = stacked(dwn(pre + ".mhba.mha.qkvgb~"),
+                                      {dwn(pre + ".mhba.mha.to_qkv.bias"),
+                                       dwn(pre + ".mhba.mha.to_g.bias")});
+    addBias(qkv, W(qkvgB), n, W_ * 4);
+  } else if (hasQkvB || hasGB) {
+    const float* qb = hasQkvB ? W(dwn(pre + ".mhba.mha.to_qkv.bias")) : nullptr;
+    const float* gb = hasGB ? W(dwn(pre + ".mhba.mha.to_g.bias")) : nullptr;
+    for (size_t r = 0; r < n; ++r) {
+      if (qb) addBias(qkv + r * 4 * W_, qb, 1, 3 * W_);
+      if (gb) addBias(qkv + r * 4 * W_ + 3 * W_, gb, 1, W_);
+    }
+  }
 
+  const bool doQk = hasW(dwn(pre + ".mhba.mha.q_layer_norm.weight")) && hasW(dwn(pre + ".mhba.mha.k_layer_norm.weight"));
+  const bool doPair = pair != nullptr && d.P > 0 && hasW(dwn(pre + ".mhba.mha.to_bias.weight"));
   const size_t packed = n * (size_t)W_ * 4;
+  const size_t biasFloats = (size_t)d.H * d.n * stride;
   if (F32_TF32) {
     half* qkvg = scratch<half>("rfd4p.dec.qkvg16", packed);
     half* out = scratch<half>("rfd4p.dec.out16", n * W_);
-    layerNorm<half>(qkv, qkvg, n, W_, W(dwn(pre + ".mhba.mha.q_layer_norm.weight")),
-                    W(dwn(pre + ".mhba.mha.q_layer_norm.bias")), 1e-5f, W_ * 4, W_ * 4);
-    layerNorm<half>(qkv + W_, qkvg + W_, n, W_, W(dwn(pre + ".mhba.mha.k_layer_norm.weight")),
-                    W(dwn(pre + ".mhba.mha.k_layer_norm.bias")), 1e-5f, W_ * 4, W_ * 4);
+    if (doQk) {
+      normSingle<half>(qkv, qkvg, n, W_, W(dwn(pre + ".mhba.mha.q_layer_norm.weight")),
+                       optW(dwn(pre + ".mhba.mha.q_layer_norm.bias")), d.normType, 1e-5f, W_ * 4, W_ * 4);
+      normSingle<half>(qkv + W_, qkvg + W_, n, W_, W(dwn(pre + ".mhba.mha.k_layer_norm.weight")),
+                       optW(dwn(pre + ".mhba.mha.k_layer_norm.bias")), d.normType, 1e-5f, W_ * 4, W_ * 4);
+    } else {
+      packQKK<half><<<blocks(n * W_), 256, 0, STREAM>>>(qkv, qkvg, n, W_);
+    }
     packVGK<half><<<blocks(n * W_), 256, 0, STREAM>>>(qkv, qkvg, n, W_);
-    flashGrid<half>(qkvg, (const half*)zeroBias, stride, mask, out, d.n, d.H, d.dimHead(), 0, 1,
+    const half* attnBias = (const half*)zeroBias;
+    if (doPair) {
+      half* pb = scratch<half>("rfd4p.dec.pb16", biasFloats);
+      pairBias<float, half>(pair, dwn(pre + ".mhba.mha.pair_norm.weight"),
+                            dwn(pre + ".mhba.mha.to_bias.weight"), pairMask, pb, d.n, stride, d.H,
+                            d.P, LOG2E, d.normType, optW(dwn(pre + ".mhba.mha.pair_norm.bias")),
+                            optW(dwn(pre + ".mhba.mha.to_bias.bias")));
+      attnBias = pb;
+    }
+    flashGrid<half>(qkvg, attnBias, stride, mask, out, d.n, d.H, d.dimHead(), 0, 1,
                     false, 1.f / sqrtf((float)d.dimHead()), nullptr);
     linear<half, float>(out, attn, n, W_, W_, dwn(pre + ".mhba.mha.to_out_node.weight"), true);
   } else {
     float* qkvg = scratch<float>("rfd4p.dec.qkvg", packed);
     float* out = scratch<float>("rfd4p.dec.out", n * W_);
-    layerNorm(qkv, qkvg, n, W_, W(dwn(pre + ".mhba.mha.q_layer_norm.weight")),
-              W(dwn(pre + ".mhba.mha.q_layer_norm.bias")), 1e-5f, W_ * 4, W_ * 4);
-    layerNorm(qkv + W_, qkvg + W_, n, W_, W(dwn(pre + ".mhba.mha.k_layer_norm.weight")),
-              W(dwn(pre + ".mhba.mha.k_layer_norm.bias")), 1e-5f, W_ * 4, W_ * 4);
+    if (doQk) {
+      normSingle<float>(qkv, qkvg, n, W_, W(dwn(pre + ".mhba.mha.q_layer_norm.weight")),
+                        optW(dwn(pre + ".mhba.mha.q_layer_norm.bias")), d.normType, 1e-5f, W_ * 4, W_ * 4);
+      normSingle<float>(qkv + W_, qkvg + W_, n, W_, W(dwn(pre + ".mhba.mha.k_layer_norm.weight")),
+                        optW(dwn(pre + ".mhba.mha.k_layer_norm.bias")), d.normType, 1e-5f, W_ * 4, W_ * 4);
+    } else {
+      packQKK<float><<<blocks(n * W_), 256, 0, STREAM>>>(qkv, qkvg, n, W_);
+    }
     packVGK<float><<<blocks(n * W_), 256, 0, STREAM>>>(qkv, qkvg, n, W_);
-    flashGrid<float>(qkvg, (const float*)zeroBias, stride, mask, out, d.n, d.H, d.dimHead(), 0, 1,
+    const float* attnBias = zeroBias;
+    if (doPair) {
+      float* pb = scratch<float>("rfd4p.dec.pb", biasFloats);
+      pairBias<float, float>(pair, dwn(pre + ".mhba.mha.pair_norm.weight"),
+                             dwn(pre + ".mhba.mha.to_bias.weight"), pairMask, pb, d.n, stride, d.H,
+                             d.P, 1.f, d.normType, optW(dwn(pre + ".mhba.mha.pair_norm.bias")),
+                             optW(dwn(pre + ".mhba.mha.to_bias.bias")));
+      attnBias = pb;
+    }
+    flashGrid<float>(qkvg, attnBias, stride, mask, out, d.n, d.H, d.dimHead(), 0, 1,
                      false, 1.f / sqrtf((float)d.dimHead()), nullptr);
     linear<float, float>(out, attn, n, W_, W_, dwn(pre + ".mhba.mha.to_out_node.weight"), true);
   }
-  addBias(attn, W(dwn(pre + ".mhba.mha.to_out_node.bias")), n, W_);
+  addOptBias(attn, dwn(pre + ".mhba.mha.to_out_node.bias"), n, W_);
   if (tap) tap("d/attn0", attn, n * W_);
   adaScaleAddBroadcastK<<<blocks(n * W_), 256, 0, STREAM>>>(attn, scaleMha, mask, s, n, W_);
 
-  layerNorm(s, normed, n, W_, nullptr, nullptr);
+  normSingle(s, normed, n, W_, nullptr, nullptr, d.normType);
   adaLnApplyK<<<blocks(n * W_), 256, 0, STREAM>>>(normed, gammaTr, nullptr, betaTr, mask, ada, n, W_,
                                                   true);
   swiGluTransition(ada, attn, n, W_, 4, mask, root + "." + pre + ".transition.transition");
@@ -132,14 +177,9 @@ inline void aeLayer(const std::string& root, float* s, const float* gammaMha, co
 
 /**
  * The six conditioning rows a layer needs, for a stack whose conditioning is identically zero.
- *
- * 🔴 ONE ROW A LAYER, NOT ONE A TOKEN. `c` is zero everywhere, so `norm_cond` returns its own bias
- * broadcast and every gamma, beta and output gate is the same vector for every token - computed
- * once for the whole pass rather than per token and per step. Both halves of the autoencoder are
- * built this way, which is why this is a function and not two copies.
  */
 inline float* aeConditioning(const std::string& root, int nlayers, int C, int D,
-                             const char* tag) {
+                             const char* tag, int normType = 1) {
   auto dwn = [&](const std::string& name) { return aew(root, name); };
   float* zeroC = scratch<float>(std::string("rfd4p.") + tag + ".c", C);
   CK(cudaMemsetAsync(zeroC, 0, C * sizeof(float), STREAM));
@@ -151,17 +191,18 @@ inline float* aeConditioning(const std::string& root, int nlayers, int C, int D,
     const char* adalns[2] = {".mhba.adaln", ".transition.adaln"};
     for (int k = 0; k < 2; ++k) {
       const std::string pre = L + adalns[k];
-      layerNorm(zeroC, normedC, 1, C, W(dwn(pre + ".norm_cond.weight")),
-                W(dwn(pre + ".norm_cond.bias")));
+      normSingle(zeroC, normedC, 1, C, optW(dwn(pre + ".norm_cond.weight")),
+                 optW(dwn(pre + ".norm_cond.bias")), normType);
       linear<float, float>(normedC, condAt(i, 2 * k), 1, C, D, dwn(pre + ".to_gamma.0.weight"), true);
-      addBias(condAt(i, 2 * k), W(dwn(pre + ".to_gamma.0.bias")), 1, D);
+      addOptBias(condAt(i, 2 * k), dwn(pre + ".to_gamma.0.bias"), 1, D);
       linear<float, float>(normedC, condAt(i, 2 * k + 1), 1, C, D, dwn(pre + ".to_beta.weight"), true);
+      addOptBias(condAt(i, 2 * k + 1), dwn(pre + ".to_beta.bias"), 1, D);
     }
     const char* scales[2] = {".mhba.scale_output", ".transition.scale_output"};
     for (int k = 0; k < 2; ++k) {
       linear<float, float>(zeroC, condAt(i, 4 + k), 1, C, D,
                            dwn(L + scales[k] + ".to_adaln_zero_gamma.0.weight"), true);
-      addBias(condAt(i, 4 + k), W(dwn(L + scales[k] + ".to_adaln_zero_gamma.0.bias")), 1, D);
+      addOptBias(condAt(i, 4 + k), dwn(L + scales[k] + ".to_adaln_zero_gamma.0.bias"), 1, D);
     }
   }
   return cond;
@@ -196,18 +237,21 @@ inline void decode(const DecDims& d, const float* caNm, const float* z, const in
   const int D = d.D, C = d.C;
   auto emit = [&](const char* name, const float* p, size_t count) { if (tap) tap(name, p, count); };
 
-  float* cond = aeConditioning("autoencoder.decoder", d.nlayers, C, D, "dec");
+  float* cond = aeConditioning("autoencoder.decoder", d.nlayers, C, D, "dec", d.normType);
   auto condAt = [&](int layer, int slot) { return cond + ((size_t)layer * 6 + slot) * D; };
 
+  const std::string ttEmbName = dwn("init_repr_factory.feat_creators.2.embedding.weight");
+  const int ttDim = d.nTokenTypes > 0 && hasW(ttEmbName) ? (int)(lenW(ttEmbName) / (size_t)d.nTokenTypes) : d.ttDim;
   float* feats = scratch<float>("rfd4p.dec.feats", n * (size_t)d.fdim);
   decoderFeatsK<<<(unsigned)n, 256, 0, STREAM>>>(
-      caNm, z, tokenType, seq, W(dwn("init_repr_factory.feat_creators.2.embedding.weight")),
+      caNm, z, tokenType, seq, W(ttEmbName),
       W(dwn("init_repr_factory.feat_creators.3.embedding.weight")), attnMask, feats, d.n, d.latent,
-      d.nTypes, d.fdim);
+      ttDim, d.nTokenTypes, d.nTypes, d.fdim);
   emit("d/feats", feats, n * (size_t)d.fdim);
 
   float* s = scratch<float>("rfd4p.dec.s", n * D);
   linear<float, float>(feats, s, n, d.fdim, D, dwn("init_repr_factory.linear_out.weight"), true);
+  addOptBias(s, dwn("init_repr_factory.linear_out.bias"), n, D);
   maskRowsK<<<blocks(n * D), 256, 0, STREAM>>>(s, attnMask, n, D);
   emit("d/sInit", s, n * D);
 
@@ -230,14 +274,16 @@ inline void decode(const DecDims& d, const float* caNm, const float* z, const in
     emit(("d/s" + std::to_string(i)).c_str(), s, n * D);
   }
 
-  // Three heads, each a LayerNorm with a bias and a projection.
+  // Three heads, each a norm and a projection.
   float* h = scratch<float>("rfd4p.dec.h", n * D);
   const std::pair<const char*, std::pair<float*, int>> heads[3] = {
       {"logit_linear", {logits, d.nTypes}}, {"struct_linear", {coors, 111}},
       {"atom_presence_linear", {presence, 37}}};
   for (const auto& [name, out] : heads) {
-    layerNorm(s, h, n, D, W(dwn(std::string(name) + ".0.weight")), W(dwn(std::string(name) + ".0.bias")));
+    normSingle(s, h, n, D, optW(dwn(std::string(name) + ".0.weight")),
+               optW(dwn(std::string(name) + ".0.bias")), d.normType);
     linear<float, float>(h, out.first, n, D, out.second, dwn(std::string(name) + ".1.weight"), true);
+    addOptBias(out.first, dwn(std::string(name) + ".1.bias"), n, out.second);
   }
   emit("d/logits", logits, n * (size_t)d.nTypes);
   emit("d/coors", coors, n * 111);

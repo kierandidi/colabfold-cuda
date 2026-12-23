@@ -41,6 +41,7 @@ inline void loadConfigMeta(const std::string& dir) {
     const Json* ae = cfg ? cfg->get("autoencoder_config") : nullptr;
     const Json* nnAe = ae ? ae->get("nn_ae") : nullptr;
     const Json* dec = nnAe ? nnAe->get("decoder") : nullptr;
+    const Json* enc = nnAe ? nnAe->get("encoder") : nullptr;
     if (!nn || !dec) { fprintf(stderr, "%s/config.json has no nn/decoder\n", dir.c_str()); lfExit(1); }
     auto num = [](const Json* o, const char* k, double fallback) {
       const Json* v = o ? o->get(k) : nullptr;
@@ -50,7 +51,25 @@ inline void loadConfigMeta(const std::string& dir) {
       const Json* v = o ? o->get(k) : nullptr;
       return v ? (v->t == Json::BOOL ? (v->num != 0 ? 1.0 : 0.0) : v->num) : fallback;
     };
+    auto str = [](const Json* o, const char* k, const char* fallback) -> std::string {
+      const Json* v = o ? o->get(k) : nullptr;
+      return v && v->t == Json::STR ? v->str : std::string(fallback);
+    };
+    auto normId = [](const std::string& s) -> double {
+      return (s == "layer_norm" || s == "layernorm") ? 1.0 : 0.0;
+    };
+    auto gateId = [](const std::string& s) -> double {
+      return (s == "silu" || s == "swish") ? 1.0 : 0.0;
+    };
+    auto pairWriteId = [](const std::string& s) -> double {
+      return (s == "sum" || s == "outer_sum" || s == "add") ? 1.0 : 0.0;
+    };
     const Json* readout = nn->get("sequence_readout");
+    const double decLayers = num(dec, "nlayers", 12);
+    const double decTokenDim = num(dec, "token_dim", 768);
+    const double decHeads = num(dec, "nheads", 12);
+    const double decPairDim = num(dec, "pair_repr_dim", 256);
+    const double decCondDim = num(dec, "dim_cond", 128);
     const std::pair<const char*, double> meta[] = {
         {"meta/nlayers", num(nn, "nlayers", 14)},
         {"meta/tokenDim", num(nn, "token_dim", 768)},
@@ -63,16 +82,37 @@ inline void loadConfigMeta(const std::string& dir) {
         {"meta/updatePairEveryN", num(nn, "update_pair_repr_every_n", 2)},
         {"meta/useQkln", flag(nn, "use_qkln", 1)},
         {"meta/useTriMult", flag(nn, "use_tri_mult", 1)},
+        {"meta/normType", normId(str(nn, "norm_type", "rmsnorm_torch"))},
+        {"meta/triMultGate", gateId(str(nn, "tri_mult_gate", "sigmoid"))},
+        {"meta/pairWrite", pairWriteId(str(nn, "pair_write", "hadamard"))},
         {"meta/seqReadoutClasses", num(readout, "num_classes", 147)},
         {"meta/latentDim", num(nnAe, "latent_z_dim", 32)},
-        {"meta/decoderLayers", num(dec, "nlayers", 12)},
-        {"meta/decoderTokenDim", num(dec, "token_dim", 768)},
-        {"meta/decoderHeads", num(dec, "nheads", 12)},
-        {"meta/decoderPairDim", num(dec, "pair_repr_dim", 256)},
-        {"meta/decoderCondDim", num(dec, "dim_cond", 128)},
+        {"meta/decLayers", decLayers},
+        {"meta/decTokenDim", decTokenDim},
+        {"meta/decHeads", decHeads},
+        {"meta/decPairDim", decPairDim},
+        {"meta/decCondDim", decCondDim},
+        {"meta/decNormType", normId(str(dec, "norm_type", "layer_norm"))},
+        {"meta/decoderLayers", decLayers},
+        {"meta/decoderTokenDim", decTokenDim},
+        {"meta/decoderHeads", decHeads},
+        {"meta/decoderPairDim", decPairDim},
+        {"meta/decoderCondDim", decCondDim},
         {"meta/nResidueTypes", num(nnAe, "n_residue_types", 147)},
+        {"meta/nTokenTypes", num(nnAe, "n_token_types", 7)},
     };
     for (const auto& [key, value] : meta) M.index[key] = Entry{'m', 0, 0, value, 0};
+    if (enc) {
+      const std::pair<const char*, double> encMeta[] = {
+          {"meta/encLayers", num(enc, "nlayers", 12)},
+          {"meta/encTokenDim", num(enc, "token_dim", 768)},
+          {"meta/encHeads", num(enc, "nheads", 12)},
+          {"meta/encPairDim", num(enc, "pair_repr_dim", 0)},
+          {"meta/encCondDim", num(enc, "dim_cond", 128)},
+          {"meta/encNormType", normId(str(enc, "norm_type", "layer_norm"))},
+      };
+      for (const auto& [key, value] : encMeta) M.index[key] = Entry{'m', 0, 0, value, 0};
+    }
   }
 }
 

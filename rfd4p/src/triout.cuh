@@ -369,7 +369,7 @@ inline bool launchTriOut(const half* xT, const float* lnOutW, const float* lnOut
                          const std::string& wzName, const float* zBias, const half* gate,
                          const float* pairMask, half* z, TN* nextNorm, const float* nextW,
                          const float* nextB, float2* nextStats, size_t rows, size_t ps, unsigned gn, unsigned gnp) {
-  constexpr size_t smem = triOutSmem<cH, cZ, WARPS, NC, false>();
+  constexpr size_t smem = triOutSmem<cH, cZ, WARPS, NC, LF_REG_STAGES>();
   if (!fitsSmem(smem)) return false;
   const half* wout = triOutWout(wzName, cZ, cH, NC);
   static LF_TLS bool attr = false;
@@ -391,7 +391,7 @@ inline bool triOutAvailable(bool nextNorm, bool nextStats, int cZ, int cH) {
   if (!std::is_same_v<TZ, half> || ccOf() < 80 || cH != 256 || cZ != 384) return false;
   if (!nextNorm && !nextStats) return false;
   if (nextNorm && std::is_same_v<TN, F8> && ccOf() < 89) return false;
-  return fitsSmem(triOutSmem<256, 384, 4, 32, false>());
+  return fitsSmem(triOutSmem<256, 384, 4, 32, LF_REG_STAGES>());
 }
 
 template <class TZ, class TN>

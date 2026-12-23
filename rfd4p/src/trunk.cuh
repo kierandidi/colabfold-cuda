@@ -33,9 +33,26 @@ namespace rfd4p {
 struct Dims {
   int n = 0, D = 0, P = 0, C = 0, PC = 0, TRI = 0, H = 0, nlayers = 0, everyN = 2;
   int seqF = 0, condF = 0, pairF = 0, pairCondF = 0, classes = 147, latent = 32;
-  bool useTriMult = true, updatePairRepr = true;
+  int nTokenTypes = 7;
+  int normType = 0;     // 0: rmsnorm, 1: layernorm
+  int triMultGate = 0;  // 0: sigmoid, 1: silu
+  int pairWrite = 0;    // 0: hadamard, 1: outer sum
+  bool useTriMult = true, updatePairRepr = true, useQkln = true;
+  bool hasSeqReadout = true, hasInsertion = false, hasRecycle = true;
+  std::vector<uint8_t> hasPairUpdate;    // optional per-layer override; empty => everyN schedule
+  std::vector<uint8_t> hasPairToSingle;  // optional per-layer override; empty => P > 0
   size_t pairs() const { return (size_t)n * n; }
-  int dimHead() const { return D / H; }
+  int dimHead() const { return H > 0 ? D / H : 0; }
+  bool layerUpdatesPair(int i) const {
+    if (P <= 0) return false;
+    if ((size_t)i < hasPairUpdate.size()) return hasPairUpdate[i] != 0;
+    return updatePairRepr && i < nlayers - 1 && everyN > 0 && i % everyN == 0;
+  }
+  bool layerHasPairBias(int i) const {
+    if (P <= 0) return false;
+    if ((size_t)i < hasPairToSingle.size()) return hasPairToSingle[i] != 0;
+    return true;
+  }
 };
 
 struct Trunk {
@@ -55,12 +72,32 @@ inline std::string wn(const std::string& name) { return "w/" + name; }
 // A weight the checkpoint may not carry: the triangle's LayerNorms have no bias at all under this
 // config (`tri_mult_bias: false`), and the reference reads them with `getOptionalTensorData`.
 inline const float* optW(const std::string& name) { return hasW(name) ? W(name) : nullptr; }
+inline void addOptBias(float* y, const std::string& name, size_t rows, int C) {
+  if (const float* b = optW(name)) addBias(y, b, rows, C);
+}
+template <class TY = float>
+inline void normSingle(const float* x, TY* y, size_t rows, int C, const float* w, const float* b,
+                       int normType, float eps = 1e-5f, int ldx = 0, int ldy = 0) {
+  if (normType == 1) layerNorm<TY>(x, y, rows, C, w, b, eps, ldx, ldy);
+  else rmsNorm<TY>(x, y, rows, C, w, eps, ldx, ldy);
+}
+template <class TI, class TO>
+inline void normSingleIn(const TI* x, TO* y, size_t rows, int C, const float* w, const float* b,
+                         int normType, float eps = 1e-5f) {
+  if (normType == 1) layerNormIn<TI, TO>(x, y, rows, C, w, b, eps);
+  else rmsNormIn<TI, TO>(x, y, rows, C, w, nullptr, eps);
+}
 
 // Several `[out, in]` weights stacked along `out`, built once and cached under `key`. A row-major
 // `[out, in]` matrix stacks by plain concatenation, so this is a copy and not a layout change - which
 // is the whole reason the exporter leaves the checkpoint's orientation alone.
 inline std::string stacked(const std::string& key, const std::vector<std::string>& parts) {
-  static std::set<std::string> built;
+  static LF_TLS std::set<std::string> built;
+  static LF_TLS bool hooked = false;
+  if (!hooked) {
+    FORGET_HOOKS.push_back([] { built.clear(); });
+    hooked = true;
+  }
   if (!built.count(key)) {
     size_t total = 0;
     for (const auto& part : parts) total += lenW(part);
@@ -79,19 +116,21 @@ inline std::string stacked(const std::string& key, const std::vector<std::string
 
 // ---------------------------------------------------------------- the two conditioned wrappers
 //
-// `out = RMSNorm(x) * sigmoid(gamma) + beta`, gamma and beta two linears of `RMSNorm(cond; norm_cond)`.
+// `out = Norm(x) * sigmoid(gamma) + beta`, gamma and beta two linears of `Norm(cond; norm_cond)`.
 // `condRows` is `n` for the token track and 1 for the pair track's single broadcast row.
 inline void adaLn(const float* x, const float* cond, float* out, size_t rows, int C, size_t condRows,
-                  int condC, const float* rowMask, const std::string& pre) {
+                  int condC, const float* rowMask, const std::string& pre, int normType = 0) {
   float* normedX = scratch<float>("rfd4p.ada.x", rows * C);
   float* normedC = scratch<float>("rfd4p.ada.c", condRows * condC);
   float* gamma = scratch<float>("rfd4p.ada.g", condRows * C);
   float* beta = scratch<float>("rfd4p.ada.b", condRows * C);
-  rmsNorm(x, normedX, rows, C, nullptr);
-  rmsNorm(cond, normedC, condRows, condC, W(wn(pre + ".norm_cond.weight")));
+  normSingle(x, normedX, rows, C, nullptr, nullptr, normType);
+  normSingle(cond, normedC, condRows, condC, optW(wn(pre + ".norm_cond.weight")),
+             optW(wn(pre + ".norm_cond.bias")), normType);
   linear<float, float>(normedC, gamma, condRows, condC, C, wn(pre + ".to_gamma.0.weight"), true);
   linear<float, float>(normedC, beta, condRows, condC, C, wn(pre + ".to_beta.weight"), true);
-  adaLnApplyK<<<blocks(rows * C), 256, 0, STREAM>>>(normedX, gamma, W(wn(pre + ".to_gamma.0.bias")),
+  addOptBias(beta, wn(pre + ".to_beta.bias"), condRows, C);
+  adaLnApplyK<<<blocks(rows * C), 256, 0, STREAM>>>(normedX, gamma, optW(wn(pre + ".to_gamma.0.bias")),
                                                     beta, rowMask, out, rows, C, condRows == 1);
 }
 
@@ -134,9 +173,11 @@ inline void buildCondPackT(const float* c, const Dims& d, const char* slot, Cond
     const char* adalns[2] = {".mhba.adaln", ".transition.adaln"};
     for (int k = 0; k < 2; ++k) {
       const std::string pre = L + adalns[k];
-      rmsNorm<TC>(c, normedC, n, C, W(wn(pre + ".norm_cond.weight")));
+      normSingle<TC>(c, normedC, n, C, optW(wn(pre + ".norm_cond.weight")),
+                     optW(wn(pre + ".norm_cond.bias")), d.normType);
       linear<TC, float>(normedC, pack.at(i, 2 * k), n, C, D, wn(pre + ".to_gamma.0.weight"), true);
       linear<TC, float>(normedC, pack.at(i, 2 * k + 1), n, C, D, wn(pre + ".to_beta.weight"), true);
+      addOptBias(pack.at(i, 2 * k + 1), wn(pre + ".to_beta.bias"), n, D);
     }
     const char* scales[2] = {".mhba.scale_output", ".transition.scale_output"};
     for (int k = 0; k < 2; ++k) {
@@ -156,9 +197,9 @@ inline void buildCondPack(const float* c, const Dims& d, const char* slot, CondP
 
 // adaLN with its gamma and beta already projected.
 inline void adaLnPacked(const float* x, const float* gamma, const float* beta, const float* gammaBias,
-                        float* out, size_t rows, int C, const float* rowMask) {
+                        float* out, size_t rows, int C, const float* rowMask, int normType = 0) {
   float* normedX = scratch<float>("rfd4p.ada.x", rows * C);
-  rmsNorm(x, normedX, rows, C, nullptr);
+  normSingle(x, normedX, rows, C, nullptr, nullptr, normType);
   adaLnApplyK<<<blocks(rows * C), 256, 0, STREAM>>>(normedX, gamma, gammaBias, beta, rowMask, out,
                                                     rows, C, false);
 }
@@ -174,7 +215,9 @@ inline void adaLnPacked(const float* x, const float* gamma, const float* beta, c
 template <class TC>
 inline void swiGluTransitionT(const float* x, float* out, size_t rows, int dim, int expansion,
                               const float* rowMask, const std::string& pre) {
-  const int inner = dim * expansion;
+  const std::string w0 = wn(pre + ".swish_linear.0.weight");
+  const int inner = (int)(lenW(w0) / (size_t)(2 * dim));
+  (void)expansion;
   TC* wide = scratch<TC>("rfd4p.sw.wide", rows * (size_t)inner * 2);
   TC* gated = scratch<TC>("rfd4p.sw.gated", rows * (size_t)inner);
   const TC* in;
@@ -185,9 +228,22 @@ inline void swiGluTransitionT(const float* x, float* out, size_t rows, int dim, 
     narrowK<TC><<<blocks(rows * dim), 256, 0, STREAM>>>(x, xh, rows * dim);
     in = xh;
   }
-  linear<TC, TC>(in, wide, rows, dim, inner * 2, wn(pre + ".swish_linear.0.weight"), true);
-  swiGluSecondK<TC><<<blocks(rows * inner), 256, 0, STREAM>>>(wide, gated, rows, inner);
+  if (hasW(wn(pre + ".swish_linear.0.bias"))) {
+    float* wide32 = scratch<float>("rfd4p.sw.wide32", rows * (size_t)inner * 2);
+    linear<TC, float>(in, wide32, rows, dim, inner * 2, w0, true);
+    addBias(wide32, W(wn(pre + ".swish_linear.0.bias")), rows, inner * 2);
+    if constexpr (std::is_same_v<TC, float>) {
+      swiGluSecondK<float><<<blocks(rows * inner), 256, 0, STREAM>>>(wide32, gated, rows, inner);
+    } else {
+      narrowK<TC><<<blocks(rows * (size_t)inner * 2), 256, 0, STREAM>>>(wide32, wide, rows * (size_t)inner * 2);
+      swiGluSecondK<TC><<<blocks(rows * inner), 256, 0, STREAM>>>(wide, gated, rows, inner);
+    }
+  } else {
+    linear<TC, TC>(in, wide, rows, dim, inner * 2, w0, true);
+    swiGluSecondK<TC><<<blocks(rows * inner), 256, 0, STREAM>>>(wide, gated, rows, inner);
+  }
   linear<TC, float>(gated, out, rows, inner, dim, wn(pre + ".linear_out.weight"), true);
+  addOptBias(out, wn(pre + ".linear_out.bias"), rows, dim);
   if (rowMask) maskRowsK<<<blocks(rows * dim), 256, 0, STREAM>>>(out, rowMask, rows, dim);
 }
 
@@ -205,7 +261,8 @@ inline void swiGluTransition(const float* x, float* out, size_t rows, int dim, i
 template <class TZ>
 inline void pairBiasAttention(const float* nodes, const TZ* pair, const float* pairMask,
                               const float* tokenMask, float* out, const Dims& d,
-                              const std::string& pre, half** carry = nullptr, const std::string* nextPre = nullptr) {
+                              const std::string& pre, bool usePairBias = true,
+                              half** carry = nullptr, const std::string* nextPre = nullptr) {
   // (carry: this layer's pair bias if the layer before made it beside its own - pairbias.cuh; nextPre: the next
   //  layer's attention, when it will read the same pair tensor)
   const size_t n = d.n;
@@ -215,63 +272,87 @@ inline void pairBiasAttention(const float* nodes, const TZ* pair, const float* p
   // TF32 is half this card's f16 rate and the token track was still on it.
   float* normed32 = nullptr;
   half* normed16 = nullptr;
+  const float* nnW = optW(wn(pre + ".node_norm.weight"));
+  const float* nnB = optW(wn(pre + ".node_norm.bias"));
   if (F32_TF32) {
     normed16 = scratch<half>("rfd4p.at.norm16", n * W_);
-    rmsNorm<half>(nodes, normed16, n, W_, W(wn(pre + ".node_norm.weight")));
+    normSingle<half>(nodes, normed16, n, W_, nnW, nnB, d.normType);
   } else {
     normed32 = scratch<float>("rfd4p.at.norm", n * W_);
-    rmsNorm(nodes, normed32, n, W_, W(wn(pre + ".node_norm.weight")));
+    normSingle<float>(nodes, normed32, n, W_, nnW, nnB, d.normType);
   }
 
   // q, k, v and the gate are four projections of one normed input, so they are one [4W, W] GEMM and
   // one bias - and the result is already [q | k | v | g] per token, which is flash's own layout.
   const std::string qkvgW = stacked(wn(pre + ".qkvg~"),
                                      {wn(pre + ".to_qkv.weight"), wn(pre + ".to_g.weight")});
-  const std::string qkvgB = stacked(wn(pre + ".qkvgb~"),
-                                     {wn(pre + ".to_qkv.bias"), wn(pre + ".to_g.bias")});
   float* qkv = scratch<float>("rfd4p.at.qkv", n * (size_t)W_ * 4);
   if (F32_TF32) linear<half, float>(normed16, qkv, n, W_, W_ * 4, qkvgW, true);
   else linear<float, float>(normed32, qkv, n, W_, W_ * 4, qkvgW, true);
-  addBias(qkv, W(qkvgB), n, W_ * 4);
+  const bool hasQkvB = hasW(wn(pre + ".to_qkv.bias"));
+  const bool hasGB = hasW(wn(pre + ".to_g.bias"));
+  if (hasQkvB && hasGB) {
+    const std::string qkvgB = stacked(wn(pre + ".qkvgb~"),
+                                       {wn(pre + ".to_qkv.bias"), wn(pre + ".to_g.bias")});
+    addBias(qkv, W(qkvgB), n, W_ * 4);
+  } else if (hasQkvB || hasGB) {
+    // Separate bias when only one of to_qkv or to_g carries a bias.
+    const float* qb = hasQkvB ? W(wn(pre + ".to_qkv.bias")) : nullptr;
+    const float* gb = hasGB ? W(wn(pre + ".to_g.bias")) : nullptr;
+    for (size_t r = 0; r < n; ++r) {
+      if (qb) addBias(qkv + r * 4 * W_, qb, 1, 3 * W_);
+      if (gb) addBias(qkv + r * 4 * W_ + 3 * W_, gb, 1, W_);
+    }
+  }
 
-  // The pair bias: RMSNorm, project to `heads`, and lay out for flash, in one kernel.
+  // The pair bias: Norm, project to `heads`, and lay out for flash, in one kernel.
   const int stride = (d.n + 7) / 8 * 8;
+  const bool doQk = d.useQkln && hasW(wn(pre + ".q_layer_norm.weight")) && hasW(wn(pre + ".k_layer_norm.weight"));
+  const bool doPair = usePairBias && pair != nullptr && d.P > 0 && hasW(wn(pre + ".to_bias.weight"));
+  const float* pNormB = optW(wn(pre + ".pair_norm.bias"));
+  const float* pBiasB = optW(wn(pre + ".to_bias.bias"));
+  const bool fastPairOk = (d.normType == 0 && pNormB == nullptr && pBiasB == nullptr);
 
-  // 🔴 THE f32 KERNEL DEREFERENCES `mask` WITHOUT CHECKING IT (flash.cuh:1061), where the f16 ones
-  // take a MASKED template bool - so a null here is an illegal access, not an unmasked attention. It
-  // is a KEY mask, `mask[row * n + j]`, and with one grid row that is the token mask itself; the
-  // reference's per-PAIR masking rides in the bias above.
-  //
-  // The f16 arm is the whole point of --fast here: the f32 kernel is one thread a query and was
-  // 11.9% of the pass, where this one is on the tensor cores. It is the same call with half operands
-  // and the bias in the log2 domain.
-  const int biasFloats = (int)((size_t)d.H * d.n * stride);
+  const size_t biasFloats = (size_t)d.H * d.n * stride;
   const size_t packed = n * (size_t)W_ * 4;
   if (F32_TF32) {
     half* qkvg = scratch<half>("rfd4p.at.qkvg16", packed);
     half* bias = scratch<half>("rfd4p.at.bias16", biasFloats);
     bool biasDone = false;
-    if (carry && *carry) { bias = *carry; *carry = nullptr; biasDone = true; }
+    if (doPair && carry && *carry) { bias = *carry; *carry = nullptr; biasDone = true; }
     half* attn = scratch<half>("rfd4p.at.out16", n * W_);
-    rmsNorm<half>(qkv, qkvg, n, W_, W(wn(pre + ".q_layer_norm.weight")), 1e-5f, W_ * 4, W_ * 4);
-    rmsNorm<half>(qkv + W_, qkvg + W_, n, W_, W(wn(pre + ".k_layer_norm.weight")), 1e-5f, W_ * 4, W_ * 4);
-    packVGK<half><<<blocks(n * W_), 256, 0, STREAM>>>(qkv, qkvg, n, W_);
-    bool onCores = biasDone;      // (pairbias.cuh: the norm folded into the projection, on the tensor cores)
-    if constexpr (std::is_same_v<TZ, half>) {
-      if (!onCores && carry && nextPre) {
-        half* next = scratch<half>("rfd4p.at.bias16b", biasFloats);
-        onCores = pairBiasMma2(pair, wn(pre + ".pair_norm.weight"), wn(pre + ".to_bias.weight"),
-                               wn(*nextPre + ".pair_norm.weight"), wn(*nextPre + ".to_bias.weight"), pairMask, bias, next,
-                               d.n, stride, d.H, d.P, LOG2E);
-        if (onCores) *carry = next;
-      }
+    if (doQk) {
+      normSingle<half>(qkv, qkvg, n, W_, W(wn(pre + ".q_layer_norm.weight")),
+                       optW(wn(pre + ".q_layer_norm.bias")), d.normType, 1e-5f, W_ * 4, W_ * 4);
+      normSingle<half>(qkv + W_, qkvg + W_, n, W_, W(wn(pre + ".k_layer_norm.weight")),
+                       optW(wn(pre + ".k_layer_norm.bias")), d.normType, 1e-5f, W_ * 4, W_ * 4);
+    } else {
+      packQKK<half><<<blocks(n * W_), 256, 0, STREAM>>>(qkv, qkvg, n, W_);
     }
-    if constexpr (std::is_same_v<TZ, half>)
-      if (!onCores) onCores = pairBiasMma(pair, wn(pre + ".pair_norm.weight"), wn(pre + ".to_bias.weight"), pairMask, bias, d.n,
-                            stride, d.H, d.P, LOG2E);
-    if (!onCores)
-    pairBias<TZ, half>(pair, wn(pre + ".pair_norm.weight"), wn(pre + ".to_bias.weight"), pairMask,
-                       bias, d.n, stride, d.H, d.P, LOG2E);
+    packVGK<half><<<blocks(n * W_), 256, 0, STREAM>>>(qkv, qkvg, n, W_);
+    if (doPair) {
+      bool onCores = biasDone;      // (pairbias.cuh: the norm folded into the projection, on the tensor cores)
+      if constexpr (std::is_same_v<TZ, half>) {
+        if (!onCores && fastPairOk && carry && nextPre && hasW(wn(*nextPre + ".to_bias.weight")) &&
+            !hasW(wn(*nextPre + ".pair_norm.bias")) && !hasW(wn(*nextPre + ".to_bias.bias"))) {
+          half* next = scratch<half>("rfd4p.at.bias16b", biasFloats);
+          onCores = pairBiasMma2(pair, wn(pre + ".pair_norm.weight"), wn(pre + ".to_bias.weight"),
+                                 wn(*nextPre + ".pair_norm.weight"), wn(*nextPre + ".to_bias.weight"), pairMask, bias, next,
+                                 d.n, stride, d.H, d.P, LOG2E);
+          if (onCores) *carry = next;
+        }
+      }
+      if constexpr (std::is_same_v<TZ, half>) {
+        if (!onCores && fastPairOk)
+          onCores = pairBiasMma(pair, wn(pre + ".pair_norm.weight"), wn(pre + ".to_bias.weight"), pairMask, bias, d.n,
+                                stride, d.H, d.P, LOG2E);
+      }
+      if (!onCores)
+        pairBias<TZ, half>(pair, wn(pre + ".pair_norm.weight"), wn(pre + ".to_bias.weight"), pairMask,
+                           bias, d.n, stride, d.H, d.P, LOG2E, d.normType, pNormB, pBiasB);
+    } else {
+      CK(cudaMemsetAsync(bias, 0, biasFloats * sizeof(half), STREAM));
+    }
     flashGrid<half>(qkvg, bias, stride, tokenMask, attn, d.n, d.H, d.dimHead(), 0, 1, false,
                     1.f / sqrtf((float)d.dimHead()), nullptr);
     linear<half, float>(attn, out, n, W_, W_, wn(pre + ".to_out_node.weight"), true);
@@ -279,16 +360,26 @@ inline void pairBiasAttention(const float* nodes, const TZ* pair, const float* p
     float* qkvg = scratch<float>("rfd4p.at.qkvg", packed);
     float* bias = scratch<float>("rfd4p.at.bias", biasFloats);
     float* attn = scratch<float>("rfd4p.at.out", n * W_);
-    rmsNorm(qkv, qkvg, n, W_, W(wn(pre + ".q_layer_norm.weight")), 1e-5f, W_ * 4, W_ * 4);
-    rmsNorm(qkv + W_, qkvg + W_, n, W_, W(wn(pre + ".k_layer_norm.weight")), 1e-5f, W_ * 4, W_ * 4);
+    if (doQk) {
+      normSingle<float>(qkv, qkvg, n, W_, W(wn(pre + ".q_layer_norm.weight")),
+                        optW(wn(pre + ".q_layer_norm.bias")), d.normType, 1e-5f, W_ * 4, W_ * 4);
+      normSingle<float>(qkv + W_, qkvg + W_, n, W_, W(wn(pre + ".k_layer_norm.weight")),
+                        optW(wn(pre + ".k_layer_norm.bias")), d.normType, 1e-5f, W_ * 4, W_ * 4);
+    } else {
+      packQKK<float><<<blocks(n * W_), 256, 0, STREAM>>>(qkv, qkvg, n, W_);
+    }
     packVGK<float><<<blocks(n * W_), 256, 0, STREAM>>>(qkv, qkvg, n, W_);
-    pairBias<TZ, float>(pair, wn(pre + ".pair_norm.weight"), wn(pre + ".to_bias.weight"), pairMask,
-                        bias, d.n, stride, d.H, d.P, 1.f);
+    if (doPair) {
+      pairBias<TZ, float>(pair, wn(pre + ".pair_norm.weight"), wn(pre + ".to_bias.weight"), pairMask,
+                          bias, d.n, stride, d.H, d.P, 1.f, d.normType, pNormB, pBiasB);
+    } else {
+      CK(cudaMemsetAsync(bias, 0, biasFloats * sizeof(float), STREAM));
+    }
     flashGrid<float>(qkvg, bias, stride, tokenMask, attn, d.n, d.H, d.dimHead(), 0, 1, false,
                      1.f / sqrtf((float)d.dimHead()), nullptr);
     linear<float, float>(attn, out, n, W_, W_, wn(pre + ".to_out_node.weight"), true);
   }
-  addBias(out, W(wn(pre + ".to_out_node.bias")), n, W_);
+  addOptBias(out, wn(pre + ".to_out_node.bias"), n, W_);
 }
 
 // ---------------------------------------------------------------- the triangle
@@ -370,20 +461,19 @@ inline void triangleT(TZ* z, const TP* zNormIn, const float* pairMask, const Dim
   // 301 5.08 -> 4.80, 383 7.51 -> 6.76, 511 12.55 -> 11.49; 241..251 level.
   size_t ps = rows, prow = rows;
   unsigned gn = 0, gnp = 0;
-  if constexpr (FOLD) {
-    if (cZ == 384 || cZ == 256) {
-      if (n % 2 != 0 && n >= RFD4P_GRID_FROM && triInAvailable(cZ, cH) && triOutAvailable<TZ, TN>(nextNorm != nullptr, nextStats != nullptr, cZ, cH)) {
-        gn = (unsigned)n; gnp = (unsigned)(n + 1); prow = (size_t)gnp * gnp;
-      }
-      ps = gnp ? (prow + 63) / 64 * 64 : (rows + 15) / 16 * 16;
+  const bool useFold = FOLD && d.triMultGate == 0 && (cZ == 384 || cZ == 256);
+  if (useFold) {
+    if (n % 2 != 0 && n >= RFD4P_GRID_FROM && triInAvailable(cZ, cH) && triOutAvailable<TZ, TN>(nextNorm != nullptr, nextStats != nullptr, cZ, cH)) {
+      gn = (unsigned)n; gnp = (unsigned)(n + 1); prow = (size_t)gnp * gnp;
     }
+    ps = gnp ? (prow + 63) / 64 * 64 : (rows + 15) / 16 * 16;
   }
   TP* planes = scratch<TP>("rfd4p.tri.planes", (size_t)fusedOut * ps);
   // (triin.cuh: the projection, its gating and linear_g in one kernel - `gate` then arrives with a and b)
   bool fusedIn = false;
   half* gateIn = nullptr;
   if constexpr (FOLD) {
-    if (ps != rows || rows % 16 == 0) {
+    if (useFold && (ps != rows || rows % 16 == 0)) {
       gateIn = scratch<half>("rfd4p.tri.gate", ps * cZ);
       fusedIn = zStats ? triIn(z, pairMask, pre, planes, planes + 2 * ps * (size_t)cH, gateIn, prow, ps, cZ, cH, zStats, gn, gnp)
                        : triIn(zNorm, pairMask, pre, planes, planes + 2 * ps * (size_t)cH, gateIn, prow, ps, cZ, cH, nullptr, gn, gnp);
@@ -393,7 +483,8 @@ inline void triangleT(TZ* z, const TP* zNormIn, const float* pairMask, const Dim
   if (zStats && !fusedIn) { fprintf(stderr, "rfd4p: the triangle was handed norm statistics and has no fused input\n"); lfExit(1); }
   if (!fusedIn) {
     linearPlanes<TP>(zNorm, planes, ps, cZ, fusedOut, fused);
-    gatePlanes<TP>(planes, pairMask, rows, cH, ps);
+    if (d.triMultGate == 1) gatePlanes<TP, true>(planes, pairMask, rows, cH, ps);
+    else gatePlanes<TP, false>(planes, pairMask, rows, cH, ps);
   }
   const TP* aT = planes;
   const TP* bT = planes + 2 * ps * (size_t)cH;
@@ -412,7 +503,7 @@ inline void triangleT(TZ* z, const TP* zNormIn, const float* pairMask, const Dim
       xT, TXT, nc, (long long)ps, cH,
       std::is_same_v<TP, half> ? CUBLAS_COMPUTE_32F : computeType(), CUBLAS_GEMM_DEFAULT));
   if constexpr (FOLD) {
-    if ((cZ == 384 || cZ == 256)) {      // (triout.cuh fused output on Ampere+; lt16.cuh fallback)
+    if (useFold) {      // (triout.cuh fused output on Ampere+; lt16.cuh fallback)
       half* gate = gateIn ? gateIn : scratch<half>("rfd4p.tri.gate", ps * cZ);
       if (!fusedIn) linear<TP, TP>(zNorm, gate, ps, cZ, cZ, wn(pre + ".linear_g.weight"), true);
       if (triOut<TZ, TN>(xT, W(wn(pre + ".layer_norm_out.weight")), optW(wn(pre + ".layer_norm_out.bias")),
@@ -454,29 +545,23 @@ inline void triangleT(TZ* z, const TP* zNormIn, const float* pairMask, const Dim
   } else {
     linear<TP, TP>(xNorm, xProj16, rows, cH, cZ, wn(pre + ".linear_z.weight"), true);
   }
-  // Straight into z: the gate and the residual it always feeds, in one pass. Safe because `zNorm`
-  // was taken at the top, so nothing downstream of here reads z again. The gate arrives channel-major
-  // out of the fused projection, which costs the kernel an index and saves a whole GEMM.
-  // 🔴 WHETHER TO TRANSPOSE THE GATE FIRST DEPENDS ON THE LENGTH, AND IT INVERTS. The gate comes out
-  // of the fused projection channel-major, so reading it in place costs a transaction an element;
-  // that is cheap on a short chain and ruinous on a long one, where this kernel was 23.6% of the
-  // pass and 2.7x off its own bandwidth. Measured both ways, `--fast`, 6 recycles:
-  //
-  //        n=100          n=200          n=400
-  //   in place   49.8      147.8          555.9
-  //   transposed 54.8      149.2          513.3
-  //
-  // so the crossover is about 40,000 pairs and the rule is on `rows`, which is what sets the stride.
-  // The gate, the residual it feeds, and the LayerNorm the NEXT stage wants - one pass over z.
   if constexpr (LONG) {
     TP* gate = scratch<TP>("rfd4p.tri.gate", rows * cZ);
     linear<TP, TP>(zNorm, gate, rows, cZ, cZ, wn(pre + ".linear_g.weight"), true);
-    if (zBias) gateAddThenLn<float, TP, TZ, TN, false>(xProj32, gate, pairMask, z, nextNorm, nextW, nextB, rows, cZ);
-    else gateAddThenLn<TP, TP, TZ, TN, false>(xProj16, gate, pairMask, z, nextNorm, nextW, nextB, rows, cZ);
+    if (d.triMultGate == 1) {
+      if (zBias) gateAddThenLn<float, TP, TZ, TN, false, true>(xProj32, gate, pairMask, z, nextNorm, nextW, nextB, rows, cZ);
+      else gateAddThenLn<TP, TP, TZ, TN, false, true>(xProj16, gate, pairMask, z, nextNorm, nextW, nextB, rows, cZ);
+    } else {
+      if (zBias) gateAddThenLn<float, TP, TZ, TN, false, false>(xProj32, gate, pairMask, z, nextNorm, nextW, nextB, rows, cZ);
+      else gateAddThenLn<TP, TP, TZ, TN, false, false>(xProj16, gate, pairMask, z, nextNorm, nextW, nextB, rows, cZ);
+    }
+  } else if (d.triMultGate == 1) {
+    if (zBias) mulSigmoidAddPlaneGate<float, TP, TZ, true>(xProj32, gPlanes, pairMask, z, rows, cZ);
+    else mulSigmoidAddPlaneGate<TP, TP, TZ, true>(xProj16, gPlanes, pairMask, z, rows, cZ);
   } else if (zBias) {
-    mulSigmoidAddPlaneGate<float, TP, TZ>(xProj32, gPlanes, pairMask, z, rows, cZ);
+    mulSigmoidAddPlaneGate<float, TP, TZ, false>(xProj32, gPlanes, pairMask, z, rows, cZ);
   } else {
-    mulSigmoidAddPlaneGate<TP, TP, TZ>(xProj16, gPlanes, pairMask, z, rows, cZ);
+    mulSigmoidAddPlaneGate<TP, TP, TZ, false>(xProj16, gPlanes, pairMask, z, rows, cZ);
   }
 }
 
@@ -579,66 +664,77 @@ inline void hadamardWrite(const float* pij, const float* pairMask, TZ* z, int n,
 template <class TZ>
 inline void pairReprUpdate(const float* s, TZ* z, const float* mask, const float* pairMask,
                            const Dims& d, const std::string& pre) {
+  (void)mask;
   const size_t rows = d.pairs();
   const int n = d.n, P = d.P, D = d.D;
   float* xNorm = scratch<float>("rfd4p.pu.xn", (size_t)n * D);
-  layerNorm(s, xNorm, n, D, W(wn(pre + ".layer_norm_in.weight")), W(wn(pre + ".layer_norm_in.bias")));
+  layerNorm(s, xNorm, n, D, W(wn(pre + ".layer_norm_in.weight")), optW(wn(pre + ".layer_norm_in.bias")));
   float* pij = scratch<float>("rfd4p.pu.pij", (size_t)n * P * 2);
   linear<float, float>(xNorm, pij, n, D, P * 2, wn(pre + ".linear_x.weight"), true);
+  addOptBias(pij, wn(pre + ".linear_x.bias"), n, P * 2);
   // 🔴 EACH STAGE LEAVES BEHIND THE NORM THE NEXT ONE WANTS. The hadamard write, both triangles'
   // gated adds and the pair transition's residual each write z and were each followed by a pass
   // that read it straight back to norm it; fused, z is read once a stage instead of twice.
   using TP = std::conditional_t<std::is_same_v<TZ, half>, half, float>;
   const std::string tr = pre + ".transition_out";
-  const std::string firstNorm = d.useTriMult ? pre + ".tri_mult_out.layer_norm_in" : tr + ".layer_norm";
+  const bool doTri = d.useTriMult && hasW(wn(pre + ".tri_mult_out.linear_a_p.weight"));
+  const std::string firstNorm = doTri ? pre + ".tri_mult_out.layer_norm_in" : tr + ".layer_norm";
   TP* norm = scratch<TP>("rfd4p.pu.norm", (rows + 16) * P);      // (+16 rows: the triangle's GEMMs read a padded count)
 
   const bool fuse = longForm(rows, std::is_same_v<TZ, half>);
-  // 🔴 THE PAIR TRANSITION ON THE FP8 TENSOR CORES (fp8.cuh), reading its LayerNorm as e4m3 from whatever writes it.
-  const int hidden = (int)lenW(wn(tr + ".linear_1.bias"));
+  // Infer transition hidden width from weight shape so bias-free pair transitions work too.
+  const int hidden = (int)(lenW(wn(tr + ".linear_1.weight")) / (size_t)P);
   bool tr8 = false;
   if constexpr (std::is_same_v<TP, half>)
-    tr8 = transitionFp8() && P % 16 == 0 && hidden % 16 == 0 && (d.useTriMult || !fuse);
+    tr8 = transitionFp8() && P % 16 == 0 && hidden % 16 == 0 && (doTri || !fuse);
   F8* norm8 = tr8 ? scratch<F8>("rfd4p.pu.norm8", rows * P) : nullptr;
   // 🔴 THE TRIANGLES' INPUT NORMS ARE NEVER WRITTEN where the fused input kernel runs (triin.cuh's raw form): the
   // kernel that writes z leaves (mean, 1/std) a pair instead of the normed row, and the triangle's GEMM reads z.
   bool raw = false;
   if constexpr (std::is_same_v<TZ, half>)
-    raw = fuse && d.useTriMult && triInAvailable(P, d.TRI);
+    raw = fuse && doTri && d.triMultGate == 0 && triInAvailable(P, d.TRI);
   float2* st1 = raw ? scratch<float2>("rfd4p.pu.st1", rows) : nullptr;
   float2* st2 = raw ? scratch<float2>("rfd4p.pu.st2", rows) : nullptr;
   if (raw) {
-    hadamardThenLn<TZ, TP>(pij, pairMask, z, (TP*)nullptr, nullptr, nullptr, n, P, st1);
+    if (d.pairWrite == 1) hadamardThenLn<TZ, TP, true>(pij, pairMask, z, (TP*)nullptr, nullptr, nullptr, n, P, st1);
+    else hadamardThenLn<TZ, TP, false>(pij, pairMask, z, (TP*)nullptr, nullptr, nullptr, n, P, st1);
   } else if (fuse) {
-    hadamardThenLn<TZ, TP>(pij, pairMask, z, norm, W(wn(firstNorm + ".weight")),
-                           optW(wn(firstNorm + ".bias")), n, P);
+    if (d.pairWrite == 1)
+      hadamardThenLn<TZ, TP, true>(pij, pairMask, z, norm, W(wn(firstNorm + ".weight")),
+                                   optW(wn(firstNorm + ".bias")), n, P);
+    else
+      hadamardThenLn<TZ, TP, false>(pij, pairMask, z, norm, W(wn(firstNorm + ".weight")),
+                                    optW(wn(firstNorm + ".bias")), n, P);
   } else {
-    hadamardWrite<TZ>(pij, pairMask, z, n, P);
+    if (d.pairWrite == 1)
+      pairWriteGenericK<TZ, true><<<blocks((size_t)n * n * P), 256, 0, STREAM>>>(pij, pairMask, z, n, P);
+    else
+      hadamardWrite<TZ>(pij, pairMask, z, n, P);
   }
 
-  if (d.useTriMult) {
+  const float* trLnW = W(wn(tr + ".layer_norm.weight"));
+  const float* trLnB = optW(wn(tr + ".layer_norm.bias"));
+  if (doTri) {
     const std::string second = pre + ".tri_mult_in.layer_norm_in";
     TP* norm2 = fuse && !raw ? scratch<TP>("rfd4p.pu.norm2", (rows + 16) * P) : nullptr;
     if (raw)
       triangle<TZ, TP>(z, (const TP*)nullptr, pairMask, d, true, pre + ".tri_mult_out", (TP*)nullptr, nullptr, nullptr, st1, st2);
     else
-    triangle<TZ, TP>(z, fuse ? norm : nullptr, pairMask, d, true, pre + ".tri_mult_out", norm2,
-                     fuse ? W(wn(second + ".weight")) : nullptr,
-                     fuse ? optW(wn(second + ".bias")) : nullptr);
+      triangle<TZ, TP>(z, fuse ? norm : nullptr, pairMask, d, true, pre + ".tri_mult_out", norm2,
+                       fuse ? W(wn(second + ".weight")) : nullptr,
+                       fuse ? optW(wn(second + ".bias")) : nullptr);
     if (tr8 && fuse)
       triangle<TZ, TP, F8>(z, norm2, pairMask, d, false, pre + ".tri_mult_in", norm8,
-                           W(wn(tr + ".layer_norm.weight")), W(wn(tr + ".layer_norm.bias")), raw ? st2 : nullptr);
+                           trLnW, trLnB, raw ? st2 : nullptr);
     else
-    triangle<TZ, TP>(z, norm2, pairMask, d, false, pre + ".tri_mult_in", fuse ? norm : nullptr,
-                     fuse ? W(wn(tr + ".layer_norm.weight")) : nullptr,
-                     fuse ? W(wn(tr + ".layer_norm.bias")) : nullptr, raw ? st2 : nullptr);
+      triangle<TZ, TP>(z, norm2, pairMask, d, false, pre + ".tri_mult_in", fuse ? norm : nullptr,
+                       fuse ? trLnW : nullptr, fuse ? trLnB : nullptr, raw ? st2 : nullptr);
   }
   if (!fuse) {
     if (tr8)
-      layerNormIn<TZ, F8>(z, norm8, rows, P, W(wn(tr + ".layer_norm.weight")), W(wn(tr + ".layer_norm.bias")));
+      layerNormIn<TZ, F8>(z, norm8, rows, P, trLnW, trLnB);
     else
-    layerNormIn<TZ, TP>(z, norm, rows, P, W(wn(tr + ".layer_norm.weight")),
-                        W(wn(tr + ".layer_norm.bias")));
+      layerNormIn<TZ, TP>(z, norm, rows, P, trLnW, trLnB);
   }
   if (tr8) {
     if constexpr (std::is_same_v<TZ, half>)
@@ -651,14 +747,16 @@ inline void pairReprUpdate(const float* s, TZ* z, const float* mask, const float
   if constexpr (std::is_same_v<TZ, half>) {
     if (P % 8 == 0 && hidden % 8 == 0) {      // (lt16.cuh: the bias, the ReLU and the residual in the GEMMs)
       half* h = scratch<half>("rfd4p.pu.h", rows * (size_t)hidden);
-      ltH(hidden, (int)rows, P, Wh(wn(tr + ".linear_1.weight")), norm, 0.f, h, CUBLASLT_EPILOGUE_RELU_BIAS,
-          biasAs<half>(wn(tr + ".linear_1.bias")));
+      const half* b1 = biasAs<half>(wn(tr + ".linear_1.bias"));
+      ltH(hidden, (int)rows, P, Wh(wn(tr + ".linear_1.weight")), norm, 0.f, h,
+          b1 ? CUBLASLT_EPILOGUE_RELU_BIAS : CUBLASLT_EPILOGUE_RELU, b1);
       const half* b2 = biasAs<half>(wn(tr + ".linear_2.bias"));
+      const cublasLtEpilogue_t epi2 = b2 ? CUBLASLT_EPILOGUE_BIAS : CUBLASLT_EPILOGUE_DEFAULT;
       if (PAIRS_ALL_LIVE) {
-        ltH(P, (int)rows, hidden, Wh(wn(tr + ".linear_2.weight")), h, 1.f, z, CUBLASLT_EPILOGUE_BIAS, b2);
+        ltH(P, (int)rows, hidden, Wh(wn(tr + ".linear_2.weight")), h, 1.f, z, epi2, b2);
       } else {
         half* o = scratch<half>("rfd4p.pu.o16", rows * (size_t)P);
-        ltH(P, (int)rows, hidden, Wh(wn(tr + ".linear_2.weight")), h, 0.f, o, CUBLASLT_EPILOGUE_BIAS, b2);
+        ltH(P, (int)rows, hidden, Wh(wn(tr + ".linear_2.weight")), h, 0.f, o, epi2, b2);
         maskedAddHK<<<blocks(rows * (size_t)(P >> 1)), 256, 0, STREAM>>>((const __half2*)o, pairMask, (__half2*)z, rows, P >> 1);
       }
       return;
@@ -667,15 +765,16 @@ inline void pairReprUpdate(const float* s, TZ* z, const float* mask, const float
   float* o = scratch<float>("rfd4p.pu.o", rows * P);
   TP* h = scratch<TP>("rfd4p.pu.h", rows * (size_t)hidden);
   linear<TP, TP>(norm, h, rows, P, hidden, wn(tr + ".linear_1.weight"), true);
-  biasRelu<TP>(h, W(wn(tr + ".linear_1.bias")), rows, hidden);
+  biasRelu<TP>(h, optW(wn(tr + ".linear_1.bias")), rows, hidden);
   linear<TP, float>(h, o, rows, hidden, P, wn(tr + ".linear_2.weight"), true);
-  biasAdd<TZ>(o, W(wn(tr + ".linear_2.bias")), pairMask, z, rows, P);
+  biasAdd<TZ>(o, optW(wn(tr + ".linear_2.bias")), pairMask, z, rows, P);
 }
 
 // ---------------------------------------------------------------- one token layer
 template <class TZ>
 inline void tokenLayer(float* s, const TZ* z, const CondPack& cond, int layer, const float* mask,
-                       const float* pairMask, const Dims& d, const std::string& pre, half** carry = nullptr,
+                       const float* pairMask, const Dims& d, const std::string& pre,
+                       bool usePairBias = true, half** carry = nullptr,
                        const std::string* nextPre = nullptr) {
   const size_t n = d.n;
   const int D = d.D;
@@ -683,18 +782,18 @@ inline void tokenLayer(float* s, const TZ* z, const CondPack& cond, int layer, c
   float* attn = scratch<float>("rfd4p.l.attn", n * D);
 
   adaLnPacked(s, cond.at(layer, 0), cond.at(layer, 1),
-              W(wn(pre + ".mhba.adaln.to_gamma.0.bias")), ada, n, D, mask);
-  pairBiasAttention<TZ>(ada, z, pairMask, mask, attn, d, pre + ".mhba.mha", carry, nextPre);
+              optW(wn(pre + ".mhba.adaln.to_gamma.0.bias")), ada, n, D, mask, d.normType);
+  pairBiasAttention<TZ>(ada, z, pairMask, mask, attn, d, pre + ".mhba.mha", usePairBias, carry, nextPre);
   adaScaleAddK<<<blocks(n * D), 256, 0, STREAM>>>(
-      attn, cond.at(layer, 4), W(wn(pre + ".mhba.scale_output.to_adaln_zero_gamma.0.bias")), mask, s,
+      attn, cond.at(layer, 4), optW(wn(pre + ".mhba.scale_output.to_adaln_zero_gamma.0.bias")), mask, s,
       n, D);
 
   adaLnPacked(s, cond.at(layer, 2), cond.at(layer, 3),
-              W(wn(pre + ".transition.adaln.to_gamma.0.bias")), ada, n, D, mask);
+              optW(wn(pre + ".transition.adaln.to_gamma.0.bias")), ada, n, D, mask, d.normType);
   swiGluTransition(ada, attn, n, D, 4, mask, pre + ".transition.transition");
   adaScaleAddK<<<blocks(n * D), 256, 0, STREAM>>>(
       attn, cond.at(layer, 5),
-      W(wn(pre + ".transition.scale_output.to_adaln_zero_gamma.0.bias")), mask, s, n, D);
+      optW(wn(pre + ".transition.scale_output.to_adaln_zero_gamma.0.bias")), mask, s, n, D);
 }
 
 // ---------------------------------------------------------------- the whole trunk
@@ -734,6 +833,7 @@ inline void forwardT(Trunk& t, const float* seq, const float* cond0, const float
     float* c = scratch<float>(slot, n * C);
     float* tmp = scratch<float>("rfd4p.c.tmp", n * C);
     linear<float, float>(feats, c, n, d.condF, C, wn("nn.cond_factory.linear_out.weight"), true);
+    addOptBias(c, wn("nn.cond_factory.linear_out.bias"), n, C);
     swiGluTransition(c, tmp, n, C, 2, mask, "nn.transition_c_1");
     swiGluTransition(tmp, c, n, C, 2, mask, "nn.transition_c_2");
     return c;
@@ -747,89 +847,121 @@ inline void forwardT(Trunk& t, const float* seq, const float* cond0, const float
 
   float* sInit = scratch<float>("rfd4p.sInit", n * D);
   linear<float, float>(seq, sInit, n, d.seqF, D, wn("nn.init_repr_factory.linear_out.weight"), true);
+  addOptBias(sInit, wn("nn.init_repr_factory.linear_out.bias"), n, D);
   maskRowsK<<<blocks(n * D), 256, 0, STREAM>>>(sInit, mask, n, D);
   emit("o/sInit", sInit, n * D);
 
-  float* zInit = scratch<float>("rfd4p.zInit", pairs * P);
-  {
+  const bool hasPairTrack = (P > 0 && z != nullptr && hasW(wn("nn.pair_repr_builder.init_repr_factory.linear_out.weight")));
+  float* zInit = nullptr;
+  TZ* zInitZ = nullptr;
+  if (hasPairTrack) {
+    zInit = scratch<float>("rfd4p.zInit", pairs * P);
     float* raw = scratch<float>("rfd4p.zi.raw", pairs * P);
     linear<float, float>(pairF, raw, pairs, d.pairF, P,
                          wn("nn.pair_repr_builder.init_repr_factory.linear_out.weight"), true);
-    rmsNorm(raw, zInit, pairs, P, W(wn("nn.pair_repr_builder.init_repr_factory.ln_out.weight")));
+    addOptBias(raw, wn("nn.pair_repr_builder.init_repr_factory.linear_out.bias"), pairs, P);
+    normSingle(raw, zInit, pairs, P, optW(wn("nn.pair_repr_builder.init_repr_factory.ln_out.weight")),
+               optW(wn("nn.pair_repr_builder.init_repr_factory.ln_out.bias")), d.normType);
     maskRowsK<<<blocks(pairs * P), 256, 0, STREAM>>>(zInit, pairMask, pairs, P);
-    float* zCondRaw = scratch<float>("rfd4p.zi.craw", PC);
-    float* zCond = scratch<float>("rfd4p.zi.cond", PC);
-    linear<float, float>(pairCondF, zCondRaw, 1, d.pairCondF, PC,
-                         wn("nn.pair_repr_builder.cond_factory.linear_out.weight"), true);
-    rmsNorm(zCondRaw, zCond, 1, PC, W(wn("nn.pair_repr_builder.cond_factory.ln_out.weight")));
-    float* adaOut = scratch<float>("rfd4p.zi.ada", pairs * P);
-    adaLn(zInit, zCond, adaOut, pairs, P, 1, PC, pairMask, "nn.pair_repr_builder.adaln");
-    CK(cudaMemcpyAsync(zInit, adaOut, pairs * P * sizeof(float), cudaMemcpyDeviceToDevice, STREAM));
-  }
-  emit("o/zInit", zInit, pairs * P);
-  TZ* zInitZ = (TZ*)zInit;
-  if constexpr (std::is_same_v<TZ, half>) {
-    zInitZ = scratch<half>("rfd4p.zInit16", pairs * P);
-    toHalfK<<<blocks(pairs * P), 256, 0, STREAM>>>(zInit, zInitZ, pairs * P);
+    if (hasW(wn("nn.pair_repr_builder.cond_factory.linear_out.weight"))) {
+      float* zCondRaw = scratch<float>("rfd4p.zi.craw", PC);
+      float* zCond = scratch<float>("rfd4p.zi.cond", PC);
+      linear<float, float>(pairCondF, zCondRaw, 1, d.pairCondF, PC,
+                           wn("nn.pair_repr_builder.cond_factory.linear_out.weight"), true);
+      addOptBias(zCondRaw, wn("nn.pair_repr_builder.cond_factory.linear_out.bias"), 1, PC);
+      normSingle(zCondRaw, zCond, 1, PC, optW(wn("nn.pair_repr_builder.cond_factory.ln_out.weight")),
+                 optW(wn("nn.pair_repr_builder.cond_factory.ln_out.bias")), d.normType);
+      float* adaOut = scratch<float>("rfd4p.zi.ada", pairs * P);
+      adaLn(zInit, zCond, adaOut, pairs, P, 1, PC, pairMask, "nn.pair_repr_builder.adaln", d.normType);
+      CK(cudaMemcpyAsync(zInit, adaOut, pairs * P * sizeof(float), cudaMemcpyDeviceToDevice, STREAM));
+    }
+    emit("o/zInit", zInit, pairs * P);
+    zInitZ = (TZ*)zInit;
+    if constexpr (std::is_same_v<TZ, half>) {
+      zInitZ = scratch<half>("rfd4p.zInit16", pairs * P);
+      toHalfK<<<blocks(pairs * P), 256, 0, STREAM>>>(zInit, zInitZ, pairs * P);
+    }
   }
 
   CK(cudaMemsetAsync(t.s, 0, n * D * sizeof(float), STREAM));
-  CK(cudaMemsetAsync(z, 0, pairs * P * sizeof(TZ), STREAM));
-  const int cycles = std::max(1, nRecycle);
+  if (hasPairTrack) CK(cudaMemsetAsync(z, 0, pairs * P * sizeof(TZ), STREAM));
+  const bool hasSCycle = d.hasRecycle && hasW(wn("nn.s_cycle_proj.weight"));
+  const bool hasZCycle = hasPairTrack && d.hasRecycle && hasW(wn("nn.z_cycle_proj.weight"));
+  const int cycles = hasSCycle ? std::max(1, nRecycle) : 1;
   for (int cycle = 0; cycle < cycles; ++cycle) {
-    // s = s_init + Lin(RMS(s)), z = z_init + Lin(RMS(z)); both are zero on the first cycle, so the
-    // projection of a zero row is a zero row and this is s_init / z_init exactly.
-    float* norm = scratch<float>("rfd4p.cy.norm", std::max(n * D, pairs * P));
-    rmsNorm(t.s, norm, n, D, W(wn("nn.s_cycle_norm.weight")));
-    float* delta = scratch<float>("rfd4p.cy.delta", std::max(n * D, pairs * P));
-    linear<float, float>(norm, delta, n, D, D, wn("nn.s_cycle_proj.weight"), true);
-    CK(cudaMemcpyAsync(t.s, sInit, n * D * sizeof(float), cudaMemcpyDeviceToDevice, STREAM));
-    addIntoK<<<blocks(n * D), 256, 0, STREAM>>>(t.s, delta, n * D);
+    // s = s_init + Lin(Norm(s)), z = z_init + Lin(Norm(z)); both are zero on the first cycle.
+    if (hasSCycle) {
+      float* norm = scratch<float>("rfd4p.cy.norm", std::max(n * D, hasPairTrack ? pairs * P : (size_t)1));
+      normSingle(t.s, norm, n, D, optW(wn("nn.s_cycle_norm.weight")), optW(wn("nn.s_cycle_norm.bias")), d.normType);
+      float* delta = scratch<float>("rfd4p.cy.delta", std::max(n * D, hasPairTrack ? pairs * P : (size_t)1));
+      linear<float, float>(norm, delta, n, D, D, wn("nn.s_cycle_proj.weight"), true);
+      addOptBias(delta, wn("nn.s_cycle_proj.bias"), n, D);
+      CK(cudaMemcpyAsync(t.s, sInit, n * D * sizeof(float), cudaMemcpyDeviceToDevice, STREAM));
+      addIntoK<<<blocks(n * D), 256, 0, STREAM>>>(t.s, delta, n * D);
 
-    rmsNormIn<TZ, float>(z, norm, pairs, P, W(wn("nn.z_cycle_norm.weight")), nullptr);
-    linear<float, float>(norm, delta, pairs, P, P, wn("nn.z_cycle_proj.weight"), true);
-    CK(cudaMemcpyAsync(z, zInitZ, pairs * P * sizeof(TZ), cudaMemcpyDeviceToDevice, STREAM));
-    addIntoTK<TZ><<<blocks(pairs * P), 256, 0, STREAM>>>(z, delta, pairs * P);
+      if (hasZCycle) {
+        normSingleIn<TZ, float>(z, norm, pairs, P, optW(wn("nn.z_cycle_norm.weight")),
+                                optW(wn("nn.z_cycle_norm.bias")), d.normType);
+        linear<float, float>(norm, delta, pairs, P, P, wn("nn.z_cycle_proj.weight"), true);
+        addOptBias(delta, wn("nn.z_cycle_proj.bias"), pairs, P);
+        CK(cudaMemcpyAsync(z, zInitZ, pairs * P * sizeof(TZ), cudaMemcpyDeviceToDevice, STREAM));
+        addIntoTK<TZ><<<blocks(pairs * P), 256, 0, STREAM>>>(z, delta, pairs * P);
+      } else if (hasPairTrack) {
+        CK(cudaMemcpyAsync(z, zInitZ, pairs * P * sizeof(TZ), cudaMemcpyDeviceToDevice, STREAM));
+      }
+    } else {
+      CK(cudaMemcpyAsync(t.s, sInit, n * D * sizeof(float), cudaMemcpyDeviceToDevice, STREAM));
+      if (hasPairTrack) CK(cudaMemcpyAsync(z, zInitZ, pairs * P * sizeof(TZ), cudaMemcpyDeviceToDevice, STREAM));
+    }
 
     const CondPack& pack = cycle == 0 ? pack0 : pack1;
     const bool last = cycle == cycles - 1;
     half* carry = nullptr;
     for (int i = 0; i < d.nlayers; ++i) {
-      // (the next layer reads the same pair tensor unless this layer is followed by a pair update)
-      const bool updates = d.updatePairRepr && i < d.nlayers - 1 && i % d.everyN == 0;
+      const bool updates = hasPairTrack && d.layerUpdatesPair(i);
+      const bool layerBias = hasPairTrack && d.layerHasPairBias(i);
+      const bool nextBias = hasPairTrack && (i + 1 < d.nlayers) && d.layerHasPairBias(i + 1);
       const std::string nextPre = "nn.transformer_layers." + std::to_string(i + 1) + ".mhba.mha";
       tokenLayer<TZ>(t.s, z, pack, i, mask, pairMask, d,
-                     "nn.transformer_layers." + std::to_string(i), &carry,
-                     !updates && i + 1 < d.nlayers ? &nextPre : nullptr);
+                     "nn.transformer_layers." + std::to_string(i), layerBias, &carry,
+                     (!updates && layerBias && nextBias) ? &nextPre : nullptr);
       if (updates) {
         pairReprUpdate<TZ>(t.s, z, mask, pairMask, d,
                            "nn.pair_update_layers." + std::to_string(i));
       }
       if (last) {
         emit(("o/s" + std::to_string(i)).c_str(), t.s, n * D);
-        emitPair("o/z" + std::to_string(i), z, pairs * P);
+        if (hasPairTrack) emitPair("o/z" + std::to_string(i), z, pairs * P);
       }
     }
   }
 
-  // The three heads, each a norm and a projection off the finished single track.
+  // The heads, each a norm and a projection off the finished single track.
   float* normed = scratch<float>("rfd4p.head.n", n * D);
-  rmsNorm(t.s, normed, n, D, W(wn("nn.ca_linear.0.weight")));
+  normSingle(t.s, normed, n, D, optW(wn("nn.ca_linear.0.weight")), optW(wn("nn.ca_linear.0.bias")), d.normType);
   linear<float, float>(normed, t.bbCa, n, D, 3, wn("nn.ca_linear.1.weight"), true);
-  rmsNorm(t.s, normed, n, D, W(wn("nn.local_latents_linear.0.weight")));
+  addOptBias(t.bbCa, wn("nn.ca_linear.1.bias"), n, 3);
+  normSingle(t.s, normed, n, D, optW(wn("nn.local_latents_linear.0.weight")),
+             optW(wn("nn.local_latents_linear.0.bias")), d.normType);
   linear<float, float>(normed, t.localLatents, n, D, d.latent, wn("nn.local_latents_linear.1.weight"), true);
-  rmsNorm(t.s, normed, n, D, W(wn("nn.sequence_readout.0.weight")));
-  linear<float, float>(normed, t.logits, n, D, d.classes, wn("nn.sequence_readout.1.weight"), true);
+  addOptBias(t.localLatents, wn("nn.local_latents_linear.1.bias"), n, d.latent);
+  if (d.hasSeqReadout && t.logits && hasW(wn("nn.sequence_readout.1.weight"))) {
+    normSingle(t.s, normed, n, D, optW(wn("nn.sequence_readout.0.weight")),
+               optW(wn("nn.sequence_readout.0.bias")), d.normType);
+    linear<float, float>(normed, t.logits, n, D, d.classes, wn("nn.sequence_readout.1.weight"), true);
+    addOptBias(t.logits, wn("nn.sequence_readout.1.bias"), n, d.classes);
+  }
 
-  emitPair("o/z", z, pairs * P);
+  if (hasPairTrack) emitPair("o/z", z, pairs * P);
 
-  // The insertion head: plain projections of s, no norm, logits q k^T / sqrt(D). See the 🔴 in
-  // cpu/rfd4p/reference.js - this was skipped there for a wrong tensor name and nothing noticed.
-  if (wantInsertion && t.insertion && hasW(wn("nn.insertion_q_proj.weight"))) {
+  // The insertion head: plain projections of s, no norm, logits q k^T / sqrt(D).
+  if (wantInsertion && t.insertion && hasW(wn("nn.insertion_q_proj.weight")) && hasW(wn("nn.insertion_k_proj.weight"))) {
     float* q = scratch<float>("rfd4p.ins.q", n * D);
     float* k = scratch<float>("rfd4p.ins.k", n * D);
     linear<float, float>(t.s, q, n, D, D, wn("nn.insertion_q_proj.weight"), true);
+    addOptBias(q, wn("nn.insertion_q_proj.bias"), n, D);
     linear<float, float>(t.s, k, n, D, D, wn("nn.insertion_k_proj.weight"), true);
+    addOptBias(k, wn("nn.insertion_k_proj.bias"), n, D);
     const float alpha = 1.f / sqrtf((float)D), beta = 0.f;
     CB(cublasGemmEx(H, CUBLAS_OP_T, CUBLAS_OP_N, (int)n, (int)n, D, &alpha, k, CUDA_R_32F, D,
                     q, CUDA_R_32F, D, &beta, t.insertion, CUDA_R_32F, (int)n,
