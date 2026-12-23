@@ -81,6 +81,10 @@ inline void simulationStep(float* x, const float* v, float* x1, const float* eps
   const int mode = step.mode == "vf" ? 1 : step.mode == "sc" ? 2 : 0;
   const double r = mode == 0 ? tsrRatio(t, step.tsrK, step.tsrSigma) : 1.5;
   const bool stochastic = isStochastic(t, step);
+  if (stochastic && !eps) {
+    fprintf(stderr, "rfd4p: stochastic simulation step at t=%.6g missing noise buffer\n", t);
+    lfExit(1);
+  }
   const double sd = stochastic ? std::sqrt(2 * gt * step.scScaleNoise * dt) : 0.0;
   simulationStepK<<<blocks(count), 256, 0, STREAM>>>(x, v, x1, eps, emit, count, dim, t, dt, gt, r,
                                                      sd, stochastic ? 1 : 0, mode, param);

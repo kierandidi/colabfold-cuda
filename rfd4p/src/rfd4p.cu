@@ -108,7 +108,15 @@ rfd4p::GenOut postprocessDecoded(int n, int nTypes, int nTokenTypes, bool absCoo
                                                        : -3.4028234663852886e38f;
       if (v > bestV) { bestV = v; best = r; }
     }
+    if (seq[i] < 0 || seq[i] >= nTypes) {
+      fprintf(stderr, "rfd4p: conditioned residue type condSeq[%d]=%d out of range [0, %d)\n", i, seq[i], nTypes);
+      lfExit(1);
+    }
     const int rt = seq[i] != 0 ? seq[i] : best;
+    if (rt < 0 || (size_t)(rt + 1) * 37 > legal.size()) {
+      fprintf(stderr, "rfd4p: residue type %d out of bounds for legal table (%zu)\n", rt, legal.size());
+      lfExit(1);
+    }
     out.residueType[i] = rt;
     for (int a = 0; a < 37; ++a) {
       const bool required = coordGroup[(size_t)i * 37 + a] >= 0;
@@ -185,15 +193,18 @@ int run(const Opts& o) {
   if (d.P > 0) {
     d.hasPairUpdate.resize((size_t)d.nlayers, 0);
     d.hasPairToSingle.resize((size_t)d.nlayers, 0);
+    d.triInBiasMask.resize((size_t)d.nlayers, 0);
     const bool pairUpdateAllLayers = M.meta("meta/pairUpdateAllLayers", 0) != 0;
     for (int i = 0; i < d.nlayers; ++i) {
       const bool scheduled =
           d.updatePairRepr &&
           (pairUpdateAllLayers || (i < d.nlayers - 1 && d.everyN > 0 && i % d.everyN == 0));
-      d.hasPairUpdate[i] =
-          (scheduled && hasW(rfd4p::wn("nn.pair_update_layers." + std::to_string(i) + ".linear_x.weight")))
-              ? 1
-              : 0;
+      const std::string pu = "nn.pair_update_layers." + std::to_string(i);
+      d.hasPairUpdate[i] = (scheduled && hasW(rfd4p::wn(pu + ".linear_x.weight"))) ? 1 : 0;
+      if (d.hasPairUpdate[i] && d.useTriMult) {
+        d.triInBiasMask[i] =
+            (uint8_t)(rfd4p::triBiasBits(pu + ".tri_mult_out") | (rfd4p::triBiasBits(pu + ".tri_mult_in") << 2));
+      }
       d.hasPairToSingle[i] =
           hasW(rfd4p::wn("nn.transformer_layers." + std::to_string(i) + ".mhba.mha.to_bias.weight")) ? 1 : 0;
     }
@@ -305,10 +316,15 @@ int run(const Opts& o) {
     ed.latent = d.latent;
     ed.fdim = (int)M.meta("meta/encFeatDim");
     ed.ttDim = (int)M.meta("meta/encTtDim");
-    ed.elDim = (int)M.meta("meta/encElDim", 0);
+    ed.elDim = (int)(M.has("meta/encElDim") ? M.meta("meta/encElDim") : M.meta("meta/elDim", 0));
     ed.chargeDim = (int)M.meta("meta/encChargeDim");
     ed.nTokenTypes = d.nTokenTypes;
     ed.pairF = (int)M.meta("meta/encPairFeatDim", 0);
+    ed.TRI = (int)M.meta("meta/encTriMultC", 0);
+    ed.useAttnPairBias = M.meta("meta/encUseAttnPairBias", 0) != 0;
+    ed.useTriMult = M.meta("meta/encUseTriMult", 1) != 0;
+    ed.triMultGate = (int)M.meta("meta/encTriMultGate", 0);
+    ed.pairWrite = (int)M.meta("meta/encPairWrite", 1);
     ed.hasCondFeats = M.meta("meta/encHasCondFeats", 0) != 0;
     ed.normType = aeBlockNormType("meta/encNormType", "autoencoder.encoder");
     const int offsets[7] = {
@@ -320,10 +336,11 @@ int run(const Opts& o) {
     float* logScale = scratch<float>("rfd4p.enc.ls", (size_t)ed.n * ed.latent);
     float* zLat = scratch<float>("rfd4p.enc.z", (size_t)ed.n * ed.latent);
     const float* encPairIn = M.has("e/pair") ? Fdev("e/pair") : nullptr;
+    const size_t encPairLen = M.has("e/pair") ? M.len("e/pair") : 0;
     rfd4p::encode(ed, Fdev("e/coorsNm"), Fdev("e/atomMask"), Idev("in/tokenType"),
                   Fdev("e/chainIid"), Fdev("e/bondCounts"), Idev("e/element"), Idev("e/charge"),
                   Fdev("in/mask"), Fdev("in/attnMask"), Fdev("e/emit"), nullptr, mean, logScale,
-                  zLat, offsets, o.encOracle.empty() ? nullptr : tap, encPairIn, t.pairMask);
+                  zLat, offsets, o.encOracle.empty() ? nullptr : tap, encPairIn, t.pairMask, encPairLen);
     CK(cudaStreamSynchronize(STREAM));
     if (!o.encOracle.empty()) {
       finishChecks();
@@ -339,6 +356,12 @@ int run(const Opts& o) {
   for (int b = 0; b < d.recycleCondDim; ++b) {
     const std::string key = "in/condRem" + std::to_string(b);
     if (!M.has(key)) break;
+    const size_t need = (size_t)d.n * (size_t)d.condF;
+    if (M.len(key) < need) {
+      fprintf(stderr, "rfd4p: %s has %zu floats, need at least %zu (%d x %d)\n",
+              key.c_str(), M.len(key), need, d.n, d.condF);
+      return 1;
+    }
     condBuckets.push_back(Fdev(key));
   }
   const float* pairIn = (d.P > 0 && M.has("in/pair")) ? Fdev("in/pair") : nullptr;
@@ -366,6 +389,11 @@ int run(const Opts& o) {
     dd.latent = d.latent;
     dd.fdim = (int)M.meta("meta/decFeatDim", 0);
     dd.pairF = (int)M.meta("meta/decPairFeatDim", 0);
+    dd.TRI = (int)M.meta("meta/decTriMultC", 0);
+    dd.useAttnPairBias = M.meta("meta/decUseAttnPairBias", 0) != 0;
+    dd.useTriMult = M.meta("meta/decUseTriMult", 1) != 0;
+    dd.triMultGate = (int)M.meta("meta/decTriMultGate", 0);
+    dd.pairWrite = (int)M.meta("meta/decPairWrite", 1);
     dd.hasCondFeats = M.meta("meta/decHasCondFeats", 0) != 0;
     dd.normType = aeBlockNormType("meta/decNormType", "autoencoder.decoder");
     decNTypes = dd.nTypes;
@@ -373,8 +401,9 @@ int run(const Opts& o) {
     dCoorsOut = scratch<float>("rfd4p.out.coors", n * 111);
     dPresenceOut = scratch<float>("rfd4p.out.presence", n * 37);
     const float* decPairIn = M.has("in/decPair") ? Fdev("in/decPair") : nullptr;
+    const size_t decPairLen = M.has("in/decPair") ? M.len("in/decPair") : 0;
     rfd4p::decode(dd, Fdev("in/caNm"), Fdev("in/zLatent"), Idev("in/tokenType"), Idev("in/decSeq"),
-                  Fdev("in/attnMask"), dLogitsOut, dCoorsOut, dPresenceOut, tap, decPairIn, t.pairMask);
+                  Fdev("in/attnMask"), dLogitsOut, dCoorsOut, dPresenceOut, tap, decPairIn, t.pairMask, decPairLen);
   }
 
   if (tap) {
@@ -539,10 +568,15 @@ int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t) {
     ed.latent = latent;
     ed.fdim = (int)M.meta("meta/encFeatDim");
     ed.ttDim = (int)M.meta("meta/encTtDim");
-    ed.elDim = (int)M.meta("meta/encElDim", 0);
+    ed.elDim = (int)(M.has("meta/encElDim") ? M.meta("meta/encElDim") : M.meta("meta/elDim", 0));
     ed.chargeDim = (int)M.meta("meta/encChargeDim");
     ed.nTokenTypes = d.nTokenTypes;
     ed.pairF = (int)M.meta("meta/encPairFeatDim", 0);
+    ed.TRI = (int)M.meta("meta/encTriMultC", 0);
+    ed.useAttnPairBias = M.meta("meta/encUseAttnPairBias", 0) != 0;
+    ed.useTriMult = M.meta("meta/encUseTriMult", 1) != 0;
+    ed.triMultGate = (int)M.meta("meta/encTriMultGate", 0);
+    ed.pairWrite = (int)M.meta("meta/encPairWrite", 1);
     ed.hasCondFeats = M.meta("meta/encHasCondFeats", 0) != 0;
     ed.normType = aeBlockNormType("meta/encNormType", "autoencoder.encoder");
     const int offsets[7] = {
@@ -561,10 +595,11 @@ int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t) {
                        cudaMemcpyHostToDevice, STREAM));
     at += (size_t)n * latent;
     const float* encPairIn = M.has("e/pair") ? Fdev("e/pair") : nullptr;
+    const size_t encPairLen = M.has("e/pair") ? M.len("e/pair") : 0;
     rfd4p::encode(ed, Fdev("e/coorsNm"), Fdev("e/atomMask"), Idev("in/tokenType"),
                   Fdev("e/chainIid"), Fdev("e/bondCounts"), Idev("e/element"), Idev("e/charge"),
                   Fdev("in/mask"), Fdev("in/attnMask"), Fdev("g/emitLl"), encEps, mean, logScale,
-                  zLat, offsets, nullptr, encPairIn, t.pairMask);
+                  zLat, offsets, nullptr, encPairIn, t.pairMask, encPairLen);
     CK(cudaStreamSynchronize(STREAM));
     std::vector<float> z = download(zLat, (size_t)n * latent);
 
@@ -714,6 +749,10 @@ int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t) {
     }
     std::vector<int> seq(M.i("g/condSeq"), M.i("g/condSeq") + n);
     for (int i = 0; i < n; ++i) {
+      if (seq[i] < 0 || seq[i] >= nTypes) {
+        fprintf(stderr, "rfd4p: condSeq[%d]=%d out of range [0, %d)\n", i, seq[i], nTypes);
+        return 1;
+      }
       if (!emitLl[i] || seq[i] != 0) continue;
       const int tt = tokenType[i];
       int best = 0;
@@ -740,17 +779,25 @@ int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t) {
     dd.latent = d.latent;
     dd.fdim = (int)M.meta("meta/decFeatDim", 0);
     dd.pairF = (int)M.meta("meta/decPairFeatDim", 0);
+    dd.TRI = (int)M.meta("meta/decTriMultC", 0);
+    dd.useAttnPairBias = M.meta("meta/decUseAttnPairBias", 0) != 0;
+    dd.useTriMult = M.meta("meta/decUseTriMult", 1) != 0;
+    dd.triMultGate = (int)M.meta("meta/decTriMultGate", 0);
+    dd.pairWrite = (int)M.meta("meta/decPairWrite", 1);
     dd.hasCondFeats = M.meta("meta/decHasCondFeats", 0) != 0;
     dd.normType = aeBlockNormType("meta/decNormType", "autoencoder.decoder");
     float* dLogits = scratch<float>("gen.dlogits", (size_t)n * nTypes);
     float* dCoors = scratch<float>("gen.dcoors", (size_t)n * 111);
     float* dPresence = scratch<float>("gen.dpresence", (size_t)n * 37);
     const float* decPairIn = M.has("in/decPair") ? Fdev("in/decPair") : nullptr;
+    const size_t decPairLen = M.has("in/decPair") ? M.len("in/decPair") : 0;
     rfd4p::decode(dd, xBb, xLl, M.i("in/tokenType") ? Idev("in/tokenType") : nullptr, seqDev,
-                  Fdev("in/attnMask"), dLogits, dCoors, dPresence, nullptr, decPairIn, t.pairMask);
+                  Fdev("in/attnMask"), dLogits, dCoors, dPresence, nullptr, decPairIn, t.pairMask, decPairLen);
     CK(cudaStreamSynchronize(STREAM));
 
-    const bool absCoors = M.meta("meta/absCoors", 1) != 0;
+    // Legacy configless float32 exports omit meta/absCoors and use CA-relative coordinates (0);
+    // bundles with config.json/manifest always populate meta/absCoors (stock default 1).
+    const bool absCoors = M.meta("meta/absCoors", 0) != 0;
     rfd4p::GenOut g = postprocessDecoded(
         n, nTypes, nTokenTypes, absCoors, download(dLogits, (size_t)n * nTypes),
         download(dCoors, (size_t)n * 111), download(dPresence, (size_t)n * 37),
@@ -1105,6 +1152,22 @@ int generate(const Opts& o, const rfd4p::Dims& d, rfd4p::Trunk& t) {
   const bool alignsChirality = M.meta("meta/alignChirality", 0) != 0;
   const int chirOff = (int)M.meta("meta/chirOff", -1);
   const int chiralF = (int)M.meta("meta/chiralFrameWidth", 0);
+
+  const size_t condStepNeed = (size_t)steps * (size_t)n * (size_t)condDim;
+  if (M.len("g/cond") < condStepNeed || M.len("g/cond1") < condStepNeed) {
+    fprintf(stderr, "rfd4p: g/cond (%zu) or g/cond1 (%zu) shorter than %zu (%d steps x %d tokens x %d condDim)\n",
+            M.len("g/cond"), M.len("g/cond1"), condStepNeed, steps, n, condDim);
+    return 1;
+  }
+  for (int b = 0; b < d.recycleCondDim; ++b) {
+    const std::string key = "g/condRem" + std::to_string(b);
+    if (!M.has(key)) break;
+    if (M.len(key) < condStepNeed) {
+      fprintf(stderr, "rfd4p: %s has %zu floats, need at least %zu (%d steps x %d tokens x %d condDim)\n",
+              key.c_str(), M.len(key), condStepNeed, steps, n, condDim);
+      return 1;
+    }
+  }
 
   for (int s = 0; s < steps; ++s) {
     rfd4p::writeStateK<<<(unsigned)n, 256, 0, STREAM>>>(seqF, xBb, xLl, n, d.seqF, d.latent);

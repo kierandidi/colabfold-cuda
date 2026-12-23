@@ -21,7 +21,7 @@ struct DecDims {
   int n = 0, D = 0, P = 0, C = 0, H = 0, nlayers = 0;
   int nTypes = 147, nTokenTypes = 7, latent = 32, ttDim = 32, seqDim = 0, fdim = 0;
   int pairF = 0, TRI = 0, triMultGate = 0, pairWrite = 1;
-  bool useTriMult = false, hasCondFeats = false;
+  bool useAttnPairBias = false, useTriMult = true, hasCondFeats = false;
   int normType = 1;  // 0: rmsnorm, 1: layernorm
   int dimHead() const { return H > 0 ? D / H : 0; }
 };
@@ -36,9 +36,9 @@ inline std::string aew(const std::string& root, const std::string& name) {
 inline std::string dwn(const std::string& name) { return aew("autoencoder.decoder", name); }
 
 // Optional autoencoder pair representation (`pair_rep_factory`) and fail-fast checks for
-// unsupported non-empty AE conditioning features or missing AE pair features.
+// unsupported non-empty AE conditioning features or missing/mismatched AE pair features/weights.
 inline float* prepareAePair(const std::string& root, const DecDims& d, const float* pairFeats,
-                            const float* pairMask, const char* tag) {
+                            size_t pairFeatsLen, const float* pairMask, const char* tag) {
   if (d.hasCondFeats || hasW(aew(root, "cond_factory.linear_out.weight"))) {
     fprintf(stderr, "rfd4p: %s non-empty feats_cond_seq is not supported\n", root.c_str());
     lfExit(1);
@@ -46,10 +46,12 @@ inline float* prepareAePair(const std::string& root, const DecDims& d, const flo
   const std::string pairW = aew(root, "pair_rep_factory.linear_out.weight");
   const bool hasPairFactory = hasW(pairW);
   const bool hasPairBias = hasW(aew(root, "transformer_layers.0.mhba.mha.to_bias.weight"));
-  if (d.P <= 0 || (!hasPairFactory && !hasPairBias)) return nullptr;
-  if (!hasPairFactory || !pairFeats) {
-    fprintf(stderr, "rfd4p: %s requires pair features and pair_rep_factory weights for pair track (P=%d)\n",
-            root.c_str(), d.P);
+  if (!d.useAttnPairBias && (d.P <= 0 || (!hasPairFactory && !hasPairBias))) return nullptr;
+  if (d.P <= 0 || !hasPairFactory || !hasPairBias || !pairFeats) {
+    fprintf(stderr,
+            "rfd4p: %s pair track enabled (use_attn_pair_bias=%d, P=%d) requires pair features, "
+            "pair_rep_factory weights, and attention pair-bias weights\n",
+            root.c_str(), (int)d.useAttnPairBias, d.P);
     lfExit(1);
   }
   const size_t pairs = (size_t)d.n * d.n;
@@ -57,6 +59,12 @@ inline float* prepareAePair(const std::string& root, const DecDims& d, const flo
   if (pairF <= 0 || lenW(pairW) != (size_t)pairF * (size_t)d.P) {
     fprintf(stderr, "rfd4p: %s invalid pair_rep_factory shape (%zu vs %d x %d)\n",
             root.c_str(), lenW(pairW), pairF, d.P);
+    lfExit(1);
+  }
+  const size_t expectedLen = pairs * (size_t)pairF;
+  if (pairFeatsLen != expectedLen) {
+    fprintf(stderr, "rfd4p: %s pair features length %zu != n*n*pairF (%zu = %d*%d*%d)\n",
+            root.c_str(), pairFeatsLen, expectedLen, d.n, d.n, pairF);
     lfExit(1);
   }
   float* raw = scratch<float>(std::string("rfd4p.") + tag + ".pair.raw", pairs * (size_t)d.P);
@@ -71,6 +79,29 @@ inline float* prepareAePair(const std::string& root, const DecDims& d, const flo
   }
   if (pairMask) maskRowsK<<<blocks(pairs * (size_t)d.P), 256, 0, STREAM>>>(zPair, pairMask, pairs, d.P);
   return zPair;
+}
+
+inline Dims aePairUpdateDims(const std::string& root, const DecDims& d) {
+  Dims pu;
+  pu.n = d.n; pu.D = d.D; pu.P = d.P; pu.TRI = d.TRI;
+  pu.useTriMult = d.useTriMult; pu.triMultGate = d.triMultGate; pu.pairWrite = d.pairWrite;
+  pu.triInBiasMask.resize((size_t)d.nlayers, 0);
+  for (int i = 0; i < d.nlayers; ++i) {
+    const std::string layerPre = root + ".pair_update_layers." + std::to_string(i);
+    if (!hasW(wn(layerPre + ".linear_x.weight"))) continue;
+    const std::string triOutW = wn(layerPre + ".tri_mult_out.linear_a_p.weight");
+    if (pu.useTriMult && hasW(triOutW)) {
+      if (pu.TRI <= 0 && pu.P > 0) pu.TRI = (int)(lenW(triOutW) / (size_t)pu.P);
+      if (pu.TRI <= 0 || lenW(triOutW) != (size_t)pu.TRI * (size_t)pu.P) {
+        fprintf(stderr, "rfd4p: %s invalid tri_mult_out shape (%zu vs %d x %d)\n",
+                layerPre.c_str(), lenW(triOutW), pu.TRI, pu.P);
+        lfExit(1);
+      }
+      pu.triInBiasMask[(size_t)i] =
+          (uint8_t)(triBiasBits(layerPre + ".tri_mult_out") | (triBiasBits(layerPre + ".tri_mult_in") << 2));
+    }
+  }
+  return pu;
 }
 
 // The decoder's input features, `[n, 3 + latent + ttDim + seqDim]` in `feats_seq` order: the CA position in
@@ -257,7 +288,8 @@ inline void decode(const DecDims& d, const float* caNm, const float* z, const in
                    const int* seq, const float* attnMask, float* logits, float* coors,
                    float* presence,
                    const std::function<void(const char*, const float*, size_t)>& tap = nullptr,
-                   const float* pairFeats = nullptr, const float* pairMask = nullptr) {
+                   const float* pairFeats = nullptr, const float* pairMask = nullptr,
+                   size_t pairFeatsLen = 0) {
   // 🔴 THE DECODER RUNS IN f32 EVEN UNDER --fast, AND IT IS FREE. It is ONE pass at the end of a
   // generation against the trunk's nlayers x recycles x nsteps, so its share of the wall clock is
   // a fraction of a percent - and reduced precision costs it far more than it costs the trunk,
@@ -278,17 +310,51 @@ inline void decode(const DecDims& d, const float* caNm, const float* z, const in
   const int D = d.D, C = d.C;
   auto emit = [&](const char* name, const float* p, size_t count) { if (tap) tap(name, p, count); };
 
-  float* zPair = prepareAePair("autoencoder.decoder", d, pairFeats, pairMask, "dec");
+  float* zPair = prepareAePair("autoencoder.decoder", d, pairFeats, pairFeatsLen, pairMask, "dec");
   float* cond = aeConditioning("autoencoder.decoder", d.nlayers, C, D, "dec", d.normType);
   auto condAt = [&](int layer, int slot) { return cond + ((size_t)layer * 6 + slot) * D; };
 
   const std::string ttEmbName = dwn("init_repr_factory.feat_creators.2.embedding.weight");
   const std::string seqEmbName = dwn("init_repr_factory.feat_creators.3.embedding.weight");
+  const std::string linOutName = dwn("init_repr_factory.linear_out.weight");
   const bool hasTtEmb = hasW(ttEmbName);
   const bool hasSeqEmb = hasW(seqEmbName);
-  const int ttDim = hasTtEmb && d.nTokenTypes > 0 ? (int)(lenW(ttEmbName) / (size_t)d.nTokenTypes) : (hasTtEmb ? d.ttDim : 0);
-  const int seqDim = d.seqDim > 0 ? d.seqDim : (hasSeqEmb && d.nTypes > 0 ? (int)(lenW(seqEmbName) / (size_t)d.nTypes) : 0);
-  const int fdim = d.fdim > 0 ? d.fdim : (int)(lenW(dwn("init_repr_factory.linear_out.weight")) / (size_t)D);
+  int ttDim = 0;
+  if (hasTtEmb) {
+    if (d.nTokenTypes <= 0 || lenW(ttEmbName) % (size_t)d.nTokenTypes != 0) {
+      fprintf(stderr, "rfd4p: decoder token_type embedding length %zu not divisible by nTokenTypes=%d\n",
+              lenW(ttEmbName), d.nTokenTypes);
+      lfExit(1);
+    }
+    ttDim = (int)(lenW(ttEmbName) / (size_t)d.nTokenTypes);
+  }
+  int seqDim = 0;
+  if (hasSeqEmb) {
+    if (d.nTypes <= 0 || lenW(seqEmbName) % (size_t)d.nTypes != 0) {
+      fprintf(stderr, "rfd4p: decoder seq embedding length %zu not divisible by nTypes=%d\n",
+              lenW(seqEmbName), d.nTypes);
+      lfExit(1);
+    }
+    seqDim = (int)(lenW(seqEmbName) / (size_t)d.nTypes);
+    if (d.seqDim > 0 && d.seqDim != seqDim) {
+      fprintf(stderr, "rfd4p: decoder seqDim=%d disagrees with seq embedding width %d\n", d.seqDim, seqDim);
+      lfExit(1);
+    }
+  }
+  const size_t linLen = lenW(linOutName);
+  if (D <= 0 || linLen == 0 || linLen % (size_t)D != 0) {
+    fprintf(stderr, "rfd4p: decoder init_repr_factory.linear_out.weight length %zu not divisible by D=%d\n",
+            linLen, D);
+    lfExit(1);
+  }
+  const int weightInDim = (int)(linLen / (size_t)D);
+  const int fdim = 3 + d.latent + ttDim + seqDim;
+  if (fdim != weightInDim) {
+    fprintf(stderr,
+            "rfd4p: decoder input feature width mismatch (creators 3+%d+%d+%d=%d vs linear_out cols %d)\n",
+            d.latent, ttDim, seqDim, fdim, weightInDim);
+    lfExit(1);
+  }
   float* feats = scratch<float>("rfd4p.dec.feats", n * (size_t)fdim);
   decoderFeatsK<<<(unsigned)n, 256, 0, STREAM>>>(
       caNm, z, tokenType, seq, hasTtEmb ? W(ttEmbName) : nullptr,
@@ -297,7 +363,7 @@ inline void decode(const DecDims& d, const float* caNm, const float* z, const in
   emit("d/feats", feats, n * (size_t)fdim);
 
   float* s = scratch<float>("rfd4p.dec.s", n * D);
-  linear<float, float>(feats, s, n, fdim, D, dwn("init_repr_factory.linear_out.weight"), true);
+  linear<float, float>(feats, s, n, fdim, D, linOutName, true);
   addOptBias(s, dwn("init_repr_factory.linear_out.bias"), n, D);
   maskRowsK<<<blocks(n * D), 256, 0, STREAM>>>(s, attnMask, n, D);
   emit("d/sInit", s, n * D);
@@ -314,16 +380,14 @@ inline void decode(const DecDims& d, const float* caNm, const float* z, const in
     CK(cudaMemsetAsync(zeroBias, 0, biasFloats * sizeof(float), STREAM));
   }
 
-  Dims puDims;
-  puDims.n = d.n; puDims.D = d.D; puDims.P = d.P; puDims.TRI = d.TRI;
-  puDims.useTriMult = d.useTriMult; puDims.triMultGate = d.triMultGate; puDims.pairWrite = d.pairWrite;
+  Dims puDims = zPair ? aePairUpdateDims("autoencoder.decoder", d) : Dims{};
   for (int i = 0; i < d.nlayers; ++i) {
     aeLayer("autoencoder.decoder", s, condAt(i, 0), condAt(i, 1), condAt(i, 2), condAt(i, 3), condAt(i, 4),
             condAt(i, 5), attnMask, (const float*)zeroBias, stride, d,
             "transformer_layers." + std::to_string(i), i == 0 ? tap : nullptr, zPair, pairMask);
     if (zPair && hasW(dwn("pair_update_layers." + std::to_string(i) + ".linear_x.weight"))) {
       pairReprUpdate<float>(s, zPair, attnMask, pairMask, puDims,
-                            "autoencoder.decoder.pair_update_layers." + std::to_string(i));
+                            "autoencoder.decoder.pair_update_layers." + std::to_string(i), i);
     }
     emit(("d/s" + std::to_string(i)).c_str(), s, n * D);
   }

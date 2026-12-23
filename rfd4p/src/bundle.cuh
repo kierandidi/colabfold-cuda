@@ -109,6 +109,15 @@ inline void loadConfigMeta(const std::string& dir) {
       const Json* v = o ? o->get(k) : nullptr;
       return v && v->t == Json::STR ? v->str : std::string(fallback);
     };
+    auto strictOptStr = [](const Json* o, const char* k, const char* fallback, const char* field) -> std::string {
+      const Json* v = o ? o->get(k) : nullptr;
+      if (!v || v->t == Json::NUL) return std::string(fallback);
+      if (v->t != Json::STR) {
+        fprintf(stderr, "rfd4p: invalid %s (expected string or null)\n", field);
+        lfExit(1);
+      }
+      return v->str;
+    };
     auto hasNonEmptyArr = [](const Json* o, const char* k) -> bool {
       const Json* v = o ? o->get(k) : nullptr;
       return v && v->t == Json::ARR && !v->arr.empty();
@@ -117,7 +126,7 @@ inline void loadConfigMeta(const std::string& dir) {
       std::string s;
       s.reserve(raw.size());
       for (unsigned char c : raw) s.push_back((char)std::tolower(c));
-      if (s.empty() || s == "layer_norm" || s == "layernorm" || s == "ln") return 1.0;
+      if (s == "layer_norm" || s == "layernorm" || s == "ln") return 1.0;
       if (s == "rmsnorm_torch" || s == "rmsnorm_torch_fused" || s == "rmsnorm_apex" ||
           s == "rmsnorm" || s == "rms_norm" || s == "rms") return 0.0;
       fprintf(stderr, "rfd4p: unknown norm_type '%s'\n", raw.c_str());
@@ -130,14 +139,19 @@ inline void loadConfigMeta(const std::string& dir) {
       return (s == "sum" || s == "outer_sum" || s == "add") ? 1.0 : 0.0;
     };
     auto outParamId = [](const std::string& s) -> double {
-      if (s.empty() || s == "v") return 0.0;
+      if (s == "v") return 0.0;
       if (s == "x_1" || s == "x1") return 1.0;
       fprintf(stderr, "rfd4p: unknown output_parameterization '%s'\n", s.c_str());
       lfExit(1);
     };
     const Json* readout = nn->get("sequence_readout");
     const Json* recycle = nn->get("recycle");
-    const Json* outParam = nn->get("output_parameterization");
+    const Json* outParamRaw = nn->get("output_parameterization");
+    if (outParamRaw && outParamRaw->t != Json::NUL && outParamRaw->t != Json::OBJ) {
+      fprintf(stderr, "rfd4p: invalid output_parameterization (expected object or null)\n");
+      lfExit(1);
+    }
+    const Json* outParam = (outParamRaw && outParamRaw->t == Json::OBJ) ? outParamRaw : nullptr;
     const double condDim = num(nn, "dim_cond", 256);
     const double recycleCondDim = std::max(1.0, num(recycle, "conditioning_dim", 1));
     int recycleCondOff = -1;
@@ -170,12 +184,12 @@ inline void loadConfigMeta(const std::string& dir) {
         {"meta/updatePairEveryN", num(nn, "update_pair_repr_every_n", 2)},
         {"meta/useQkln", flag(nn, "use_qkln", 1)},
         {"meta/useTriMult", flag(nn, "use_tri_mult", 1)},
-        {"meta/normType", normId(str(nn, "norm_type", "layer_norm"))},
+        {"meta/normType", normId(strictOptStr(nn, "norm_type", "layer_norm", "nn.norm_type"))},
         {"meta/triMultGate", gateId(str(nn, "tri_mult_gate", "sigmoid"))},
         {"meta/pairWrite", pairWriteId(str(nn, "pair_write", "sum"))},
         {"meta/recycleCondDim", recycleCondDim},
-        {"meta/outParamBb", outParamId(str(outParam, "bb_ca", "v"))},
-        {"meta/outParamLl", outParamId(str(outParam, "local_latents", "v"))},
+        {"meta/outParamBb", outParamId(strictOptStr(outParam, "bb_ca", "v", "output_parameterization.bb_ca"))},
+        {"meta/outParamLl", outParamId(strictOptStr(outParam, "local_latents", "v", "output_parameterization.local_latents"))},
         {"meta/seqReadoutClasses", num(readout, "num_classes", 147)},
         {"meta/latentDim", num(nnAe, "latent_z_dim", num(nn, "latent_z_dim", 32))},
         {"meta/decLayers", decLayers},
@@ -183,9 +197,13 @@ inline void loadConfigMeta(const std::string& dir) {
         {"meta/decHeads", decHeads},
         {"meta/decPairDim", decPairDim},
         {"meta/decCondDim", decCondDim},
-        {"meta/decNormType", normId(str(dec, "norm_type", "layer_norm"))},
+        {"meta/decNormType", normId(strictOptStr(dec, "norm_type", "layer_norm", "decoder.norm_type"))},
         {"meta/decUseAttnPairBias", flag(dec, "use_attn_pair_bias", 0)},
         {"meta/decUseQkln", flag(dec, "use_qkln", 0)},
+        {"meta/decTriMultC", num(dec, "tri_mult_c", 256)},
+        {"meta/decUseTriMult", flag(dec, "use_tri_mult", 1)},
+        {"meta/decTriMultGate", gateId(str(dec, "tri_mult_gate", "sigmoid"))},
+        {"meta/decPairWrite", pairWriteId(str(dec, "pair_write", "sum"))},
         {"meta/decHasCondFeats", hasNonEmptyArr(dec, "feats_cond_seq") ? 1.0 : 0.0},
         {"meta/absCoors", flag(dec, "abs_coors", 1)},
         {"meta/decoderLayers", decLayers},
@@ -207,12 +225,18 @@ inline void loadConfigMeta(const std::string& dir) {
           {"meta/encHeads", num(enc, "nheads", 12)},
           {"meta/encPairDim", num(enc, "pair_repr_dim", 0)},
           {"meta/encCondDim", num(enc, "dim_cond", 128)},
-          {"meta/encNormType", normId(str(enc, "norm_type", "layer_norm"))},
+          {"meta/encNormType", normId(strictOptStr(enc, "norm_type", "layer_norm", "encoder.norm_type"))},
           {"meta/encUseAttnPairBias", flag(enc, "use_attn_pair_bias", 0)},
           {"meta/encUseQkln", flag(enc, "use_qkln", 0)},
+          {"meta/encTriMultC", num(enc, "tri_mult_c", 256)},
+          {"meta/encUseTriMult", flag(enc, "use_tri_mult", 1)},
+          {"meta/encTriMultGate", gateId(str(enc, "tri_mult_gate", "sigmoid"))},
+          {"meta/encPairWrite", pairWriteId(str(enc, "pair_write", "sum"))},
           {"meta/encHasCondFeats", hasNonEmptyArr(enc, "feats_cond_seq") ? 1.0 : 0.0},
       };
       for (const auto& [key, value] : encMeta) M.index[key] = Entry{'m', 0, 0, value, 0};
+      const double encElDim = num(enc, "element_emb_dim", 0);
+      if (encElDim > 0) M.index["meta/encElDim"] = Entry{'m', 0, 0, encElDim, 0};
     }
   }
 }
@@ -229,6 +253,10 @@ inline void loadBlob(const std::string& dir) {
     for (const auto& [rec, shape] : shapes) {
       const size_t slash = rec.rfind('/');
       if (slash == std::string::npos || !rec.compare(0, 9, "__meta__/")) continue;
+      if (shape.size() == 2 && shape[1] > 0 && !rec.compare(0, 20, "autoencoder.encoder.") &&
+          rec.substr(slash + 1) == "element_embedding.weight" && !M.index.count("meta/encElDim")) {
+        M.index["meta/encElDim"] = Entry{'m', 0, 0, (double)shape[1], 0};
+      }
       long long n = 1;
       for (long long d : shape) n *= d;
       lines.push_back("b w/" + rec.substr(0, slash) + "." + rec.substr(slash + 1) + " " + rec + " 0 " + std::to_string(n));

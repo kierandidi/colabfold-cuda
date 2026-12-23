@@ -26,15 +26,37 @@ _WEIGHTS_ENV = os.environ.get("COLABFOLD_WEIGHTS_DIR", "").strip()
 WEIGHTS_ROOT = Path(_WEIGHTS_ENV) if _WEIGHTS_ENV else None
 
 
+def _parse_gpu_cc(smi_output: str, visible: str | None) -> int:
+    rows: list[tuple[str, str, int]] = []
+    for line in smi_output.strip().splitlines():
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) < 3:
+            continue
+        tok = parts[2].replace(".", "").strip()
+        if tok.isdigit():
+            rows.append((parts[0], parts[1], int(tok)))
+    if not rows:
+        return 0
+    if visible is None:
+        return rows[0][2]
+    vis = visible.strip()
+    if not vis or vis == "-1":
+        return 0
+    first = vis.split(",")[0].strip()
+    for idx, uuid, cc in rows:
+        if first == idx or first == uuid or (first.startswith("GPU-") and uuid.startswith(first)):
+            return cc
+    return 0
+
+
 def _gpu_cc() -> int:
     r = subprocess.run(
-        ["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader"],
+        ["nvidia-smi", "--query-gpu=index,uuid,compute_cap", "--format=csv,noheader"],
         capture_output=True, text=True, timeout=10,
     )
     if r.returncode != 0 or not r.stdout.strip():
         return 0
-    tok = r.stdout.strip().splitlines()[0].replace(".", "").strip()
-    return int(tok) if tok.isdigit() else 0
+    return _parse_gpu_cc(r.stdout, os.environ.get("CUDA_VISIBLE_DEVICES"))
 
 
 def _read(rel: str) -> str:
@@ -69,16 +91,41 @@ def _read(rel: str) -> str:
         ("af3/src/af3.cu", ["pairOntoRank0", "hostFence()"]),
         ("af2/src/templates.cuh", ["sameChain"]),
         ("af2/src/af2.cu", ["ca < 0 || cb < 0", "seqMask"]),
-        ("bioemu2/src/bioemu2.cu", ["--resampling-group-size=", "rigidAlign", "steeredFold"]),
-        ("rfd4p/src/bundle.cuh", ["readBlobMetaRecord", "unknown norm_type", "meta/absCoors", "meta/outParamBb"]),
+        ("bioemu2/src/bioemu2.cu", ["--resampling-group-size=", "rigidAlign", "steeredFold", "struct DevBuf", "struct FkcGuard"]),
+        ("rfd4p/src/bundle.cuh", ["readBlobMetaRecord", "unknown norm_type", "meta/absCoors", "meta/outParamBb", "strictOptStr"]),
         ("rfd4p/src/sampler.cuh", ["int param = 0", "1.0 - t + 1e-5"]),
-        ("rfd4p/src/rfd4p.cu", ["aeBlockNormType", "postprocessDecoded"]),
+        ("rfd4p/src/trunk.cuh", ["triInBiasMask", "triBiasBits"]),
+        ("rfd4p/src/rfd4p.cu", ["aeBlockNormType", "postprocessDecoded", 'M.meta("meta/absCoors", 0)']),
     ],
 )
 def test_static_hardening_and_generality_markers(rel: str, required: list[str]) -> None:
     text = _read(rel)
     for token in required:
         assert token in text, f"{rel} missing expected token: {token}"
+
+
+def test_rfd4p_triin_has_no_per_call_weight_map_lookups() -> None:
+    text = _read("rfd4p/src/triin.cuh")
+    body = text.split("inline bool triIn(", 1)[1]
+    assert "hasW(" not in body, "triIn() must use precomputed hasInBias instead of per-call hasW lookups"
+
+
+@pytest.mark.parametrize(
+    ("visible", "expected"),
+    [
+        (None, 86),
+        ("0", 86),
+        ("1", 89),
+        ("1,0", 89),
+        ("GPU-aaaa-1111", 89),
+        ("", 0),
+        ("-1", 0),
+        ("9", 0),
+    ],
+)
+def test_gpu_cc_honors_cuda_visible_devices(visible: str | None, expected: int) -> None:
+    smi = "0, GPU-0000-0000, 8.6\n1, GPU-aaaa-1111, 8.9\n"
+    assert _parse_gpu_cc(smi, visible) == expected
 
 
 def test_serve_jobs_catches_job_failure() -> None:
@@ -163,6 +210,9 @@ CLI_INVALID_CASES: list[tuple[str, list[str], str]] = [
     ("cf-rfd4p", ["--job=dummy.json", "--designs=0"], "--designs"),
     ("cf-rfd4p", ["--job=dummy.json", "--designs=2147483647"], "--designs"),
     ("cf-rfd4p", ["--job=dummy.json", "--seed=-1"], "--seed"),
+    ("cf-bioemu2", ["dummy_in", "--sampler=edm_gd", "--samples=5", "--resampling-group-size=2"], "--resampling-group-size"),
+    ("cf-bioemu2", ["dummy_in", "--sampler=edm_fk", "--samples=5", "--resampling-group-size=2"], "--resampling-group-size"),
+    ("cf-bioemu2", ["dummy_in", "--sampler=edm_fkc", "--samples=5", "--resampling-group-size=2"], "--resampling-group-size"),
 ]
 
 
@@ -744,7 +794,10 @@ def test_gpu_rfd4p_tri_mult_biases_and_recycle_buckets(tmp_path: Path) -> None:
         ("wrapped_manifest_json", None),
         ("blob_meta_manifest", None),
         ("bad_norm_type", "unknown norm_type"),
+        ("bad_norm_type_int", "invalid nn.norm_type"),
         ("bad_out_param", "unknown output_parameterization"),
+        ("bad_out_param_bool", "invalid output_parameterization.bb_ca"),
+        ("bad_out_param_nonobj", "invalid output_parameterization"),
     ],
 )
 def test_gpu_rfd4p_bundle_config_and_refusals(mode: str, expect_err: str | None, tmp_path: Path) -> None:
@@ -781,8 +834,14 @@ def test_gpu_rfd4p_bundle_config_and_refusals(mode: str, expect_err: str | None,
     }
     if mode == "bad_norm_type":
         cfg_inner["nn"]["norm_type"] = "group_norm"  # type: ignore[index]
+    elif mode == "bad_norm_type_int":
+        cfg_inner["nn"]["norm_type"] = 7  # type: ignore[index]
     elif mode == "bad_out_param":
         cfg_inner["nn"]["output_parameterization"] = {"bb_ca": "eps"}  # type: ignore[index]
+    elif mode == "bad_out_param_bool":
+        cfg_inner["nn"]["output_parameterization"] = {"bb_ca": False}  # type: ignore[index]
+    elif mode == "bad_out_param_nonobj":
+        cfg_inner["nn"]["output_parameterization"] = "v"  # type: ignore[index]
 
     cfg_text = json.dumps({"config": cfg_inner} if mode == "wrapped_manifest_json" else cfg_inner)
     blob_dir = tmp_path / f"blob_{mode}"
@@ -910,3 +969,484 @@ def test_gpu_rfd4p_decoder_pair_and_cond_refusal(has_cond_feats: bool, tmp_path:
         for fname in ("dlogits.f32", "dcoors.f32", "dpresence.f32"):
             vals = _read_f32(out_dir / fname)
             assert vals and all(math.isfinite(v) for v in vals) and max(abs(v) for v in vals) > 1e-6
+
+
+def _append_tensors(
+    d: Path,
+    f32: dict[str, list[float]] | None = None,
+    i32: dict[str, list[int]] | None = None,
+    meta: dict[str, float] | None = None,
+) -> None:
+    idx_path, bin_path = d / "model.idx", d / "model.bin"
+    raw = bytearray(bin_path.read_bytes()) if bin_path.exists() else bytearray()
+    lines = idx_path.read_text(encoding="utf-8").splitlines() if idx_path.exists() else []
+    if f32:
+        for k, vals in f32.items():
+            off = len(raw) // 4
+            raw.extend(array.array("f", vals).tobytes())
+            lines.append(f"t {k} {off} {len(vals)}")
+    if i32:
+        for k, vals in i32.items():
+            off = len(raw) // 4
+            raw.extend(array.array("i", vals).tobytes())
+            lines.append(f"i {k} {off} {len(vals)}")
+    if meta:
+        for k, v in meta.items():
+            lines.append(f"m {k} {v}")
+    idx_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    bin_path.write_bytes(bytes(raw))
+
+
+@pytest.mark.skipif(not GPU_ENABLED, reason="set COLABFOLD_GPU_TESTS=1 for GPU verification")
+def test_gpu_rfd4p_missing_multibucket_recycle_fails_fast(tmp_path: Path) -> None:
+    exe = ROOT / "cf-rfd4p"
+    if not exe.exists():
+        pytest.skip("cf-rfd4p not built")
+    in_dir, w_dir = _build_synthetic_rfd4p(
+        tmp_path / "missing_rem", n=8, D=64, H=2, P=64,
+        meta_overrides={"meta/recycleCondDim": 3, "meta/nRecycle": 3},
+    )
+    r = subprocess.run(
+        [str(exe), str(in_dir), f"--weights={w_dir}", "--f32"],
+        cwd=tmp_path, capture_output=True, text=True, timeout=60,
+    )
+    assert r.returncode != 0, "expected fail-fast when recycleCondDim>1 lacks condRem* and recycleCondOff"
+    assert "recycle_remaining" in r.stderr.lower() and "condrem" in r.stderr.lower(), r.stderr[-400:]
+
+
+@pytest.mark.skipif(not GPU_ENABLED, reason="set COLABFOLD_GPU_TESTS=1 for GPU verification")
+@pytest.mark.parametrize(
+    ("enc_el_meta", "expect_err"),
+    [
+        ({}, None),
+        ({"meta/elDim": 8}, None),
+        ({"meta/encElDim": 12}, "overlaps next feature block"),
+    ],
+)
+def test_gpu_rfd4p_encoder_eldim_non_last_block(
+    enc_el_meta: dict[str, float], expect_err: str | None, tmp_path: Path
+) -> None:
+    exe = ROOT / "cf-rfd4p"
+    if not exe.exists():
+        pytest.skip("cf-rfd4p not built")
+    # Place atom37_element_charge_embedding BEFORE atom37_coords so (fdim - offElCh) is divisible
+    # by 37 and previously produced elDim=12 instead of 8, overlapping atom37_coords.
+    n, D, H, C, LAT, TTDIM, ELDIM, CHDIM, NEL, NCH, NTT = 4, 32, 2, 16, 8, 32, 8, 16, 120, 11, 7
+    off_elch = TTDIM
+    off_abs = off_elch + 37 * (ELDIM + CHDIM)
+    fdim = off_abs + 148
+    ones = lambda k: [1.0] * k
+    small = lambda k: [0.02 * ((i % 7) - 3) + 0.005 for i in range(k)]
+
+    tag = "ok" if not enc_el_meta else next(iter(enc_el_meta)).replace("/", "_")
+    in_dir, w_dir = _build_synthetic_rfd4p(
+        tmp_path / f"enc_{tag}", n=n, D=D, H=H, P=0, nlayers=1, norm_type=1, opt_heads=False,
+        meta_overrides={
+            "meta/nTokenTypes": NTT, "meta/encLayers": 1, "meta/encTokenDim": D,
+            "meta/encHeads": H, "meta/encPairDim": 0, "meta/encCondDim": C,
+            "meta/encFeatDim": fdim, "meta/encTtDim": TTDIM, "meta/encChargeDim": CHDIM,
+            "meta/encOffAbs": off_abs, "meta/encOffRel": -1, "meta/encOffChain": -1,
+            "meta/encOffBonds": -1, "meta/encOffElCh": off_elch,
+            "meta/encTtCreator": 0, "meta/encElChCreator": 1,
+            **enc_el_meta,
+        },
+        in_overrides={"in/attnMask": ones(n)},
+    )
+    _append_tensors(in_dir, i32={"in/tokenType": [i % NTT for i in range(n)]})
+    enc_dir = tmp_path / f"enc_in_{tag}"
+    enc_dir.mkdir()
+    _append_tensors(
+        enc_dir,
+        f32={
+            "e/coorsNm": small(n * 37 * 3), "e/atomMask": ones(n * 37),
+            "e/chainIid": [0.0] * n, "e/bondCounts": [0.0] * (n * 37 * 4), "e/emit": ones(n),
+        },
+        i32={
+            "e/element": [i % NEL for i in range(n * 37)],
+            "e/charge": [i % NCH for i in range(n * 37)],
+        },
+    )
+    ep = "w/autoencoder.encoder"
+    _append_tensors(
+        w_dir,
+        f32={
+            f"{ep}.transition_c_1.swish_linear.0.weight": small(4 * C * C),
+            f"{ep}.transition_c_1.linear_out.weight": small(C * 2 * C),
+            f"{ep}.transition_c_2.swish_linear.0.weight": small(4 * C * C),
+            f"{ep}.transition_c_2.linear_out.weight": small(C * 2 * C),
+            f"{ep}.init_repr_factory.feat_creators.0.embedding.weight": small(NTT * TTDIM),
+            f"{ep}.init_repr_factory.feat_creators.1.element_embedding.weight": small(NEL * ELDIM),
+            f"{ep}.init_repr_factory.feat_creators.1.charge_embedding.weight": small(NCH * CHDIM),
+            f"{ep}.init_repr_factory.linear_out.weight": small(D * fdim),
+            f"{ep}.transformer_layers.0.mhba.adaln.norm_cond.weight": ones(C),
+            f"{ep}.transformer_layers.0.mhba.adaln.to_gamma.0.weight": small(D * C),
+            f"{ep}.transformer_layers.0.mhba.adaln.to_gamma.0.bias": small(D),
+            f"{ep}.transformer_layers.0.mhba.adaln.to_beta.weight": small(D * C),
+            f"{ep}.transformer_layers.0.transition.adaln.norm_cond.weight": ones(C),
+            f"{ep}.transformer_layers.0.transition.adaln.to_gamma.0.weight": small(D * C),
+            f"{ep}.transformer_layers.0.transition.adaln.to_gamma.0.bias": small(D),
+            f"{ep}.transformer_layers.0.transition.adaln.to_beta.weight": small(D * C),
+            f"{ep}.transformer_layers.0.mhba.scale_output.to_adaln_zero_gamma.0.weight": small(D * C),
+            f"{ep}.transformer_layers.0.mhba.scale_output.to_adaln_zero_gamma.0.bias": small(D),
+            f"{ep}.transformer_layers.0.transition.scale_output.to_adaln_zero_gamma.0.weight": small(D * C),
+            f"{ep}.transformer_layers.0.transition.scale_output.to_adaln_zero_gamma.0.bias": small(D),
+            f"{ep}.transformer_layers.0.mhba.mha.node_norm.weight": ones(D),
+            f"{ep}.transformer_layers.0.mhba.mha.node_norm.bias": [0.0] * D,
+            f"{ep}.transformer_layers.0.mhba.mha.to_qkv.weight": small(3 * D * D),
+            f"{ep}.transformer_layers.0.mhba.mha.to_g.weight": small(D * D),
+            f"{ep}.transformer_layers.0.mhba.mha.to_out_node.weight": small(D * D),
+            f"{ep}.transformer_layers.0.transition.transition.swish_linear.0.weight": small(4 * D * D),
+            f"{ep}.transformer_layers.0.transition.transition.linear_out.weight": small(D * 2 * D),
+            f"{ep}.latent_decoder_mean_n_log_scale.0.weight": ones(D),
+            f"{ep}.latent_decoder_mean_n_log_scale.0.bias": [0.0] * D,
+            f"{ep}.latent_decoder_mean_n_log_scale.1.weight": small(2 * LAT * D),
+        },
+    )
+    r = subprocess.run(
+        [str(exe), str(in_dir), f"--weights={w_dir}", f"--encoder={enc_dir}", "--f32"],
+        cwd=tmp_path, capture_output=True, text=True, timeout=60,
+    )
+    if expect_err is not None:
+        assert r.returncode != 0, "expected encoder elDim overlap failure"
+        assert expect_err in r.stderr.lower(), r.stderr[-400:]
+    else:
+        assert r.returncode == 0, f"encoder with non-last el/ch block failed: {r.stderr[-400:]}"
+
+
+def _build_synthetic_decoder_case(
+    base_dir: Path,
+    *,
+    meta_extra: dict[str, float] | None = None,
+    dec_pair_len: int | None = None,
+    lin_out_cols: int | None = None,
+    include_to_bias: bool = True,
+    include_pair_update: bool = False,
+    nlayers: int = 1,
+) -> tuple[Path, Path]:
+    n, D, H, P, C, LAT, NRES, NTT, TTDIM, SEQDIM, PF, TRI = 6, 64, 2, 32, 32, 8, 12, 9, 12, 10, 8, 16
+    fdim = 3 + LAT + TTDIM + SEQDIM
+    ones = lambda k: [1.0] * k
+    small = lambda k: [0.03 * ((i % 7) - 3) + 0.01 for i in range(k)]
+
+    meta: dict[str, float] = {
+        "meta/nTokenTypes": NTT, "meta/nResidueTypes": NRES,
+        "meta/decLayers": nlayers, "meta/decTokenDim": D, "meta/decHeads": H,
+        "meta/decPairDim": P, "meta/decCondDim": C, "meta/decNormType": 0,
+        "meta/decUseAttnPairBias": 1, "meta/decPairFeatDim": PF,
+        "meta/decTriMultC": TRI, "meta/decUseTriMult": 1, "meta/decPairWrite": 1,
+        "meta/decFeatDim": fdim,
+    }
+    if meta_extra:
+        meta.update(meta_extra)
+    pair_len = n * n * PF if dec_pair_len is None else dec_pair_len
+    in_dir, w_dir = _build_synthetic_rfd4p(
+        base_dir, n=n, D=D, H=H, P=0, nlayers=1, norm_type=0, opt_heads=False,
+        meta_overrides=meta,
+        in_overrides={
+            "in/caNm": small(n * 3), "in/zLatent": small(n * LAT),
+            "in/attnMask": ones(n), "in/decPair": small(pair_len),
+        },
+    )
+    _append_tensors(
+        in_dir,
+        i32={"in/tokenType": [i % NTT for i in range(n)], "in/decSeq": [i % NRES for i in range(n)]},
+    )
+    dp = "w/autoencoder.decoder"
+    cols = fdim if lin_out_cols is None else lin_out_cols
+    dwt: dict[str, list[float]] = {
+        f"{dp}.transition_c_1.swish_linear.0.weight": small(4 * C * C),
+        f"{dp}.transition_c_1.linear_out.weight": small(C * 2 * C),
+        f"{dp}.transition_c_2.swish_linear.0.weight": small(4 * C * C),
+        f"{dp}.transition_c_2.linear_out.weight": small(C * 2 * C),
+        f"{dp}.pair_rep_factory.linear_out.weight": small(P * PF),
+        f"{dp}.pair_rep_factory.ln_out.weight": ones(P),
+        f"{dp}.init_repr_factory.feat_creators.2.embedding.weight": small(NTT * TTDIM),
+        f"{dp}.init_repr_factory.feat_creators.3.embedding.weight": small(NRES * SEQDIM),
+        f"{dp}.init_repr_factory.linear_out.weight": small(D * cols),
+        f"{dp}.logit_linear.0.weight": ones(D), f"{dp}.logit_linear.0.bias": small(D),
+        f"{dp}.logit_linear.1.weight": small(NRES * D),
+        f"{dp}.struct_linear.0.weight": ones(D), f"{dp}.struct_linear.0.bias": small(D),
+        f"{dp}.struct_linear.1.weight": small(111 * D),
+        f"{dp}.atom_presence_linear.0.weight": ones(D), f"{dp}.atom_presence_linear.0.bias": small(D),
+        f"{dp}.atom_presence_linear.1.weight": small(37 * D),
+    }
+    for i in range(nlayers):
+        tp = f"{dp}.transformer_layers.{i}"
+        dwt.update({
+            f"{tp}.mhba.adaln.norm_cond.weight": ones(C),
+            f"{tp}.mhba.adaln.to_gamma.0.weight": small(D * C),
+            f"{tp}.mhba.adaln.to_gamma.0.bias": small(D),
+            f"{tp}.mhba.adaln.to_beta.weight": small(D * C),
+            f"{tp}.transition.adaln.norm_cond.weight": ones(C),
+            f"{tp}.transition.adaln.to_gamma.0.weight": small(D * C),
+            f"{tp}.transition.adaln.to_gamma.0.bias": small(D),
+            f"{tp}.transition.adaln.to_beta.weight": small(D * C),
+            f"{tp}.mhba.scale_output.to_adaln_zero_gamma.0.weight": small(D * C),
+            f"{tp}.mhba.scale_output.to_adaln_zero_gamma.0.bias": small(D),
+            f"{tp}.transition.scale_output.to_adaln_zero_gamma.0.weight": small(D * C),
+            f"{tp}.transition.scale_output.to_adaln_zero_gamma.0.bias": small(D),
+            f"{tp}.mhba.mha.node_norm.weight": ones(D),
+            f"{tp}.mhba.mha.to_qkv.weight": small(3 * D * D),
+            f"{tp}.mhba.mha.to_g.weight": small(D * D),
+            f"{tp}.mhba.mha.to_out_node.weight": small(D * D),
+            f"{tp}.mhba.mha.pair_norm.weight": ones(P),
+            f"{tp}.transition.transition.swish_linear.0.weight": small(4 * D * D),
+            f"{tp}.transition.transition.linear_out.weight": small(D * 2 * D),
+        })
+        if include_to_bias:
+            dwt[f"{tp}.mhba.mha.to_bias.weight"] = small(H * P)
+        if include_pair_update and i == 0:
+            pp = f"{dp}.pair_update_layers.{i}"
+            dwt.update({
+                f"{pp}.layer_norm_in.weight": ones(D),
+                f"{pp}.linear_x.weight": small(2 * P * D),
+                f"{pp}.transition_out.layer_norm.weight": ones(P),
+                f"{pp}.transition_out.linear_1.weight": small(2 * P * P),
+                f"{pp}.transition_out.linear_2.weight": small(P * 2 * P),
+            })
+            for tm in ("tri_mult_out", "tri_mult_in"):
+                dwt.update({
+                    f"{pp}.{tm}.layer_norm_in.weight": ones(P),
+                    f"{pp}.{tm}.linear_a_p.weight": small(TRI * P),
+                    f"{pp}.{tm}.linear_a_g.weight": small(TRI * P),
+                    f"{pp}.{tm}.linear_b_p.weight": small(TRI * P),
+                    f"{pp}.{tm}.linear_b_g.weight": small(TRI * P),
+                    f"{pp}.{tm}.linear_g.weight": small(P * P),
+                    f"{pp}.{tm}.layer_norm_out.weight": ones(TRI),
+                    f"{pp}.{tm}.linear_z.weight": small(P * TRI),
+                })
+    _append_tensors(w_dir, f32=dwt)
+    return in_dir, w_dir
+
+
+@pytest.mark.skipif(not GPU_ENABLED, reason="set COLABFOLD_GPU_TESTS=1 for GPU verification")
+@pytest.mark.parametrize(
+    ("case", "kwargs", "expect_err"),
+    [
+        ("stale_dec_feat_dim", {"meta_extra": {"meta/decFeatDim": 23}}, None),
+        ("mismatched_linear_out", {"lin_out_cols": 23}, "feature width mismatch"),
+        ("missing_pair_bias_weights", {"include_to_bias": False}, "pair track enabled"),
+        ("truncated_dec_pair", {"dec_pair_len": 16}, "pair features length"),
+    ],
+)
+def test_gpu_rfd4p_decoder_fdim_and_pair_guards(
+    case: str, kwargs: dict[str, object], expect_err: str | None, tmp_path: Path
+) -> None:
+    exe = ROOT / "cf-rfd4p"
+    if not exe.exists():
+        pytest.skip("cf-rfd4p not built")
+    in_dir, w_dir = _build_synthetic_decoder_case(tmp_path / case, **kwargs)  # type: ignore[arg-type]
+    out_dir = tmp_path / f"dump_{case}"
+    r = subprocess.run(
+        [str(exe), str(in_dir), f"--weights={w_dir}", "--f32", f"--dump-sample={out_dir}"],
+        cwd=tmp_path, capture_output=True, text=True, timeout=60,
+    )
+    if expect_err is not None:
+        assert r.returncode != 0, f"{case} unexpectedly succeeded"
+        assert expect_err in r.stderr.lower(), f"{case} stderr: {r.stderr[-400:]}"
+    else:
+        assert r.returncode == 0, f"{case} failed: {r.stderr[-400:]}"
+        vals = _read_f32(out_dir / "dlogits.f32")
+        assert vals and all(math.isfinite(v) for v in vals) and max(abs(v) for v in vals) > 1e-6
+
+
+@pytest.mark.skipif(not GPU_ENABLED, reason="set COLABFOLD_GPU_TESTS=1 for GPU verification")
+def test_gpu_rfd4p_decoder_pair_update_config_honored(tmp_path: Path) -> None:
+    exe = ROOT / "cf-rfd4p"
+    if not exe.exists():
+        pytest.skip("cf-rfd4p not built")
+    dumps: dict[str, list[float]] = {}
+    for tag, meta_extra in (
+        ("tri1_sum", {"meta/decUseTriMult": 1, "meta/decPairWrite": 1}),
+        ("tri0_sum", {"meta/decUseTriMult": 0, "meta/decPairWrite": 1}),
+        ("tri1_had", {"meta/decUseTriMult": 1, "meta/decPairWrite": 0}),
+    ):
+        in_dir, w_dir = _build_synthetic_decoder_case(
+            tmp_path / tag, meta_extra=meta_extra, include_pair_update=True, nlayers=2,
+        )
+        out_dir = tmp_path / f"dump_{tag}"
+        r = subprocess.run(
+            [str(exe), str(in_dir), f"--weights={w_dir}", "--f32", f"--dump-sample={out_dir}"],
+            cwd=tmp_path, capture_output=True, text=True, timeout=60,
+        )
+        assert r.returncode == 0, f"{tag} failed: {r.stderr[-400:]}"
+        dumps[tag] = _read_f32(out_dir / "dlogits.f32")
+        assert all(math.isfinite(v) for v in dumps[tag])
+    assert _rel_rms(dumps["tri1_sum"], dumps["tri0_sum"]) > 1e-6, "AE useTriMult had no effect"
+    assert _rel_rms(dumps["tri1_sum"], dumps["tri1_had"]) > 1e-6, "AE pairWrite had no effect"
+
+
+@pytest.mark.skipif(not GPU_ENABLED, reason="set COLABFOLD_GPU_TESTS=1 for GPU verification")
+@pytest.mark.parametrize("case", ["abs_coors_legacy_vs_bundle", "truncated_cond_rem", "oob_cond_seq"])
+def test_gpu_rfd4p_generate_abs_coors_and_bounds(case: str, tmp_path: Path) -> None:
+    exe = ROOT / "cf-rfd4p"
+    if not exe.exists():
+        pytest.skip("cf-rfd4p not built")
+
+    n, D, H, C, LAT, F, NRES, NTT, TTDIM = 4, 32, 2, 16, 8, 16, 16, 7, 12
+    steps = 2
+    fdim = 3 + LAT + TTDIM
+    ones = lambda k: [1.0] * k
+    zeros = lambda k: [0.0] * k
+    small = lambda k: [0.02 * ((i % 7) - 3) + 0.005 for i in range(k)]
+
+    in_dir, w_dir = _build_synthetic_rfd4p(
+        tmp_path / case, n=n, D=D, H=H, P=0, nlayers=1, norm_type=1, opt_heads=True,
+        meta_overrides={
+            "meta/nTokenTypes": NTT, "meta/nResidueTypes": NRES, "meta/seqReadoutClasses": NRES,
+            "meta/decLayers": 1, "meta/decTokenDim": D, "meta/decHeads": H,
+            "meta/decPairDim": 0, "meta/decCondDim": C, "meta/decNormType": 1,
+            "meta/decFeatDim": fdim,
+            "meta/recycleCondDim": 2 if case == "truncated_cond_rem" else 1,
+        },
+        in_overrides={"in/attnMask": ones(n)},
+    )
+    _append_tensors(in_dir, i32={"in/tokenType": [0] * n})
+    dp = "w/autoencoder.decoder"
+    # Zero struct_linear weights so decoder emits 0.0 for all atoms:
+    # absCoors=0 -> non-CA atom = 0 + CA*10 (matches CA); absCoors=1 -> non-CA atom = 0.0!
+    _append_tensors(
+        w_dir,
+        f32={
+            f"{dp}.transition_c_1.swish_linear.0.weight": small(4 * C * C),
+            f"{dp}.transition_c_1.linear_out.weight": small(C * 2 * C),
+            f"{dp}.transition_c_2.swish_linear.0.weight": small(4 * C * C),
+            f"{dp}.transition_c_2.linear_out.weight": small(C * 2 * C),
+            f"{dp}.init_repr_factory.feat_creators.2.embedding.weight": small(NTT * TTDIM),
+            f"{dp}.init_repr_factory.linear_out.weight": small(D * fdim),
+            f"{dp}.transformer_layers.0.mhba.adaln.norm_cond.weight": ones(C),
+            f"{dp}.transformer_layers.0.mhba.adaln.to_gamma.0.weight": small(D * C),
+            f"{dp}.transformer_layers.0.mhba.adaln.to_gamma.0.bias": small(D),
+            f"{dp}.transformer_layers.0.mhba.adaln.to_beta.weight": small(D * C),
+            f"{dp}.transformer_layers.0.transition.adaln.norm_cond.weight": ones(C),
+            f"{dp}.transformer_layers.0.transition.adaln.to_gamma.0.weight": small(D * C),
+            f"{dp}.transformer_layers.0.transition.adaln.to_gamma.0.bias": small(D),
+            f"{dp}.transformer_layers.0.transition.adaln.to_beta.weight": small(D * C),
+            f"{dp}.transformer_layers.0.mhba.scale_output.to_adaln_zero_gamma.0.weight": small(D * C),
+            f"{dp}.transformer_layers.0.mhba.scale_output.to_adaln_zero_gamma.0.bias": small(D),
+            f"{dp}.transformer_layers.0.transition.scale_output.to_adaln_zero_gamma.0.weight": small(D * C),
+            f"{dp}.transformer_layers.0.transition.scale_output.to_adaln_zero_gamma.0.bias": small(D),
+            f"{dp}.transformer_layers.0.mhba.mha.node_norm.weight": ones(D),
+            f"{dp}.transformer_layers.0.mhba.mha.node_norm.bias": zeros(D),
+            f"{dp}.transformer_layers.0.mhba.mha.to_qkv.weight": small(3 * D * D),
+            f"{dp}.transformer_layers.0.mhba.mha.to_g.weight": small(D * D),
+            f"{dp}.transformer_layers.0.mhba.mha.to_out_node.weight": small(D * D),
+            f"{dp}.transformer_layers.0.transition.transition.swish_linear.0.weight": small(4 * D * D),
+            f"{dp}.transformer_layers.0.transition.transition.linear_out.weight": small(D * 2 * D),
+            f"{dp}.logit_linear.0.weight": ones(D), f"{dp}.logit_linear.0.bias": zeros(D),
+            f"{dp}.logit_linear.1.weight": small(NRES * D),
+            f"{dp}.struct_linear.0.weight": ones(D), f"{dp}.struct_linear.0.bias": zeros(D),
+            f"{dp}.struct_linear.1.weight": zeros(111 * D),
+            f"{dp}.atom_presence_linear.0.weight": ones(D), f"{dp}.atom_presence_linear.0.bias": zeros(D),
+            f"{dp}.atom_presence_linear.1.weight": zeros(37 * D),
+            f"{dp}.atom_presence_linear.1.bias": ones(37),
+        },
+    )
+
+    gen_dir = tmp_path / f"gen_{case}"
+    gen_dir.mkdir()
+    allowed = [1] * (NTT * NRES)
+    legal = [1] * (NRES * 37)
+    cond_seq = [NRES] + [0] * (n - 1) if case == "oob_cond_seq" else [1] * n
+    gen_f32: dict[str, list[float]] = {
+        "g/emitBb": ones(n), "g/emitLl": ones(n),
+        "g/cond": small(steps * n * F), "g/cond1": small(steps * n * F),
+        # Non-zero initial noise so CA != (0, 0, 0).
+        "g/noise": [0.5 + 0.1 * (i % 5) for i in range(512)],
+    }
+    if case == "truncated_cond_rem":
+        gen_f32["g/condRem0"] = small(n * F)  # only 1 step instead of 2!
+    _append_tensors(
+        gen_dir,
+        f32=gen_f32,
+        i32={
+            "g/depths": [1] * steps,
+            "g/stochastic": [1] * (2 * steps),
+            "g/coordCond": [0] * n,
+            "g/moleculeIid": [0] * n,
+            "g/condSeq": cond_seq,
+            "g/coordGroup": [-1] * (n * 37),
+            "g/allowedTypes": allowed,
+            "g/atom37Legal": legal,
+            "g/chainOf": [0] * n,
+            "g/isInsertion": [0] * n,
+            "g/crdSource": [-1] * (n * 37),
+        },
+        meta={
+            "meta/steps": steps, "meta/centeringScale": 1.0,
+            "meta/nCrd": 0, "meta/crdOff": -1,
+        },
+    )
+    atom_names = ["N", "CA", "C", "CB", "O"] + [f"A{k}" for k in range(5, 37)]
+    res_names = ["ALA"] * NRES
+    (gen_dir / "names.txt").write_text(" ".join(atom_names) + "\n" + " ".join(res_names) + "\n", encoding="utf-8")
+
+    if case in ("truncated_cond_rem", "oob_cond_seq"):
+        r = subprocess.run(
+            [str(exe), str(in_dir), f"--weights={w_dir}", f"--generate={gen_dir}", "--f32",
+             f"--out={tmp_path / 'bad.pdb'}"],
+            cwd=tmp_path, capture_output=True, text=True, timeout=60,
+        )
+        assert r.returncode != 0, f"{case} unexpectedly succeeded"
+        want = "condrem0" if case == "truncated_cond_rem" else "condseq"
+        assert want in r.stderr.lower(), f"{case} stderr: {r.stderr[-400:]}"
+        return
+
+    # Legacy configless export (no meta/absCoors, no config.json): absCoors must default to 0 (CA-relative).
+    pdb_legacy = tmp_path / "legacy.pdb"
+    r0 = subprocess.run(
+        [str(exe), str(in_dir), f"--weights={w_dir}", f"--generate={gen_dir}", "--f32", f"--out={pdb_legacy}"],
+        cwd=tmp_path, capture_output=True, text=True, timeout=60,
+    )
+    assert r0.returncode == 0, f"legacy generate failed: {r0.stderr[-400:]}"
+
+    # Bundle with config.json omitting abs_coors: absCoors must default to stock 1 (absolute).
+    wt: dict[str, list[float]] = {}
+    raw_bin = (w_dir / "model.bin").read_bytes()
+    for line in (w_dir / "model.idx").read_text(encoding="utf-8").splitlines():
+        parts = line.split()
+        if parts[0] == "t":
+            off, ln = int(parts[2]), int(parts[3])
+            wt[parts[1]] = list(array.array("f", raw_bin[off * 4 : (off + ln) * 4]))
+    blob_dir = tmp_path / "blob_abs"
+    blob_dir.mkdir()
+    _write_zst_blob(blob_dir / "rfd4p.f32.bin.zst", wt)
+    (blob_dir / "config.json").write_text(json.dumps({
+        "nn": {
+            "nlayers": 1, "token_dim": D, "nheads": H, "pair_repr_dim": 0, "dim_cond": 32,
+            "update_pair_repr": False, "use_tri_mult": False, "use_qkln": True, "norm_type": "layer_norm",
+            "sequence_readout": {"num_classes": NRES}, "latent_z_dim": LAT,
+        },
+        "autoencoder_config": {
+            "nn_ae": {
+                "latent_z_dim": LAT, "n_residue_types": NRES, "n_token_types": NTT,
+                "decoder": {
+                    "nlayers": 1, "token_dim": D, "nheads": H, "pair_repr_dim": 0, "dim_cond": C,
+                    "norm_type": "layer_norm",
+                },
+            }
+        },
+    }), encoding="utf-8")
+    pdb_bundle = tmp_path / "bundle.pdb"
+    r1 = subprocess.run(
+        [str(exe), str(in_dir), f"--int8={blob_dir}", f"--generate={gen_dir}", "--f32", f"--out={pdb_bundle}"],
+        cwd=tmp_path, capture_output=True, text=True, timeout=60,
+    )
+    assert r1.returncode == 0, f"bundle generate failed: {r1.stderr[-400:]}"
+
+    def _first_n_and_ca(pdb_path: Path) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
+        atoms: dict[str, tuple[float, float, float]] = {}
+        for line in pdb_path.read_text(encoding="utf-8").splitlines():
+            if line.startswith("ATOM"):
+                aname = line[12:16].strip()
+                if aname not in atoms:
+                    atoms[aname] = (float(line[30:38]), float(line[38:46]), float(line[46:54]))
+        return atoms["N"], atoms["CA"]
+
+    n_leg, ca_leg = _first_n_and_ca(pdb_legacy)
+    n_bun, ca_bun = _first_n_and_ca(pdb_bundle)
+    assert max(abs(c) for c in ca_leg) > 1.0
+    # Legacy absCoors=0: N = 0 + CA -> matches CA.
+    assert all(abs(a - b) < 1e-2 for a, b in zip(n_leg, ca_leg)), (n_leg, ca_leg)
+    # Bundle absCoors=1: N = 0.0 -> at origin, distinct from CA.
+    assert max(abs(c) for c in n_bun) < 1e-2 and max(abs(c) for c in ca_bun) > 1.0, (n_bun, ca_bun)

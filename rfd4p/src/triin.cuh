@@ -182,14 +182,10 @@ inline bool triInAvailable(int C, int H) { return ccOf() >= 80 && C == 384 && H 
 // `stats` non-null: X is the raw z and its layer_norm_in is folded (triInK's RAW form).
 // gn, gnp: the padded grid (triInK); `pairs` is then its gnp * gnp places.
 inline bool triIn(const half* X, const float* mask, const std::string& pre, half* a, half* b, half* t2, size_t pairs,
-                  size_t cs, int C, int H, const float2* stats = nullptr, unsigned gn = 0, unsigned gnp = 0) {
+                  size_t cs, int C, int H, const float2* stats = nullptr, unsigned gn = 0, unsigned gnp = 0,
+                  bool hasInBias = false) {
   constexpr size_t smem = triInGemmSmem();
-  if (!triInAvailable(C, H)) return false;
-  if (hasW("w/" + pre + ".linear_a_p.bias") || hasW("w/" + pre + ".linear_a_g.bias") ||
-      hasW("w/" + pre + ".linear_b_p.bias") || hasW("w/" + pre + ".linear_b_g.bias") ||
-      hasW("w/" + pre + ".linear_g.bias")) {
-    return false;
-  }
+  if (hasInBias || !triInAvailable(C, H)) return false;
   const TriInW w = triInWeights(pre, C, H, stats != nullptr);
   const size_t rowTiles = (pairs + 127) / 128;
   constexpr int NT = 256 / 32 + 384 / 128;

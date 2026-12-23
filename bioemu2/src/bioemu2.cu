@@ -143,9 +143,20 @@ static std::vector<std::vector<float>> steeredFold(const Denoiser& d, const Samp
     for (int p = 0; p < n; ++p)
       for (size_t i = 0; i < per; ++i) comp[p][i] = (*companions)[p][i];
   }
+  struct DevBuf {
+    float* p = nullptr;
+    explicit DevBuf(size_t n = 0) : p(n ? dalloc(n) : nullptr) {}
+    ~DevBuf() { if (p) cudaFree(p); }
+    DevBuf(const DevBuf&) = delete;
+    DevBuf& operator=(const DevBuf&) = delete;
+  };
+  if (o.resamplingGroupSize > 0 && n % o.resamplingGroupSize != 0) {
+    throw std::runtime_error("--resampling-group-size=" + std::to_string(o.resamplingGroupSize) +
+                             " must divide --samples=" + std::to_string(n));
+  }
   const int batch = std::max(1, std::min(n, BATCH_SAMPLES));
-  float* dx = dalloc(per * batch); float* dd = dalloc(per * batch);
-  float* dc = companions ? dalloc(per * batch) : nullptr;
+  DevBuf dxBuf(per * batch), ddBuf(per * batch), dcBuf(companions ? per * batch : 0);
+  float* dx = dxBuf.p; float* dd = ddBuf.p; float* dc = dcBuf.p;
   std::vector<float> hx(per * batch), hd(per * batch), hc(companions ? per * batch : 0);
   double denoiseMs = 0;
   Denoise denoiser = [&](const Particles& xs, double sigma, const Particles* c) {
@@ -185,14 +196,19 @@ static std::vector<std::vector<float>> steeredFold(const Denoiser& d, const Samp
     double vjpMs = 0;
     size_t held = 0;
     Denoiser de = exact ? exact() : Denoiser{};
+    struct FkcGuard {
+      Denoiser* de; bool own;
+      ~FkcGuard() { be2vjp::ARENA.release(); if (own) freeDenoiser(*de); }
+    } fkcGuard{&de, (bool)exact};
     const Denoiser& dv = exact ? de : d;
     DenoiseGrad withGrad = [&](const Particles& xs, double sigma, const Particles* c, double tHat) {
       auto t0 = std::chrono::steady_clock::now();
       DenoisedGrad r;
       const StepParams prm = stepParameters(tHat, specs);
       const std::vector<double> ones(specs.size(), 1.0);
-      float* xd = dalloc(per);
-      float* cd = c ? dalloc(per) : nullptr;
+      DevBuf xdBuf(per), cdBuf(c ? per : 0);
+      float* xd = xdBuf.p;
+      float* cd = cdBuf.p;
       std::vector<float> hxf(per), hcf(c ? per : 0);
       for (size_t p = 0; p < xs.size(); ++p) {
         for (size_t i = 0; i < per; ++i) hxf[i] = (float)xs[p][i];
@@ -214,8 +230,6 @@ static std::vector<std::vector<float>> steeredFold(const Denoiser& d, const Samp
         r.gs.push_back(v.gs);
         held = std::max(held, v.bytes);
       }
-      CK(cudaFree(xd));
-      if (cd) CK(cudaFree(cd));
       vjpMs += ms(t0);
       return r;
     };
@@ -226,9 +240,6 @@ static std::vector<std::vector<float>> steeredFold(const Denoiser& d, const Samp
     printf("steered (edm_fkc, %zu potentials): the denoiser and its VJP %.1f ms (%.2f GB a tape), the host %.1f ms%s\n",
            specs.size(), vjpMs, held / 1e9, ms(t0) - vjpMs,
            nonFinite >= 0 ? (", a NON-FINITE weight from step " + std::to_string(nonFinite)).c_str() : "");
-    be2vjp::ARENA.release();
-    if (exact) freeDenoiser(de);
-    CK(cudaFree(dx)); CK(cudaFree(dd)); if (dc) CK(cudaFree(dc));
     return finish(x);
   }
   SteerSettings so;
@@ -242,7 +253,6 @@ static std::vector<std::vector<float>> steeredFold(const Denoiser& d, const Samp
          " realignment %.1f)\n", o.sampler.c_str(), specs.size(), denoiseMs, total - denoiseMs, STEER_TIMES.energies,
          STEER_TIMES.guidance, STEER_TIMES.align);
   STEER_TIMES = {};
-  CK(cudaFree(dx)); CK(cudaFree(dd)); if (dc) CK(cudaFree(dc));
   return finish(x);
 }
 
@@ -609,7 +619,7 @@ static bool optsValid(Opts& o) {
     fprintf(stderr, "Error: BioEmu2 sampler %s: edm, edm_gd, edm_fk or edm_fkc\n", o.sampler.c_str());
     return false;
   }
-  if (o.resamplingGroupSize > 0 && o.samples > 0 && (o.sampler == "edm_fk" || o.sampler == "edm_fkc") &&
+  if (o.resamplingGroupSize > 0 && o.samples > 0 && o.sampler != "edm" &&
       o.samples % o.resamplingGroupSize != 0) {
     fprintf(stderr, "Error: --resampling-group-size=%d must divide --samples=%d\n", o.resamplingGroupSize, o.samples);
     return false;
@@ -641,8 +651,8 @@ static int foldMain(int argc, char** argv) {
     else if (int r = flagInto(a, o)) { if (r < 0) return 1; }
     else { fprintf(stderr, "Error: unknown flag %s (--help lists every flag)\n", argv[i]); return 1; }
   }
-  if (weights.empty()) { fprintf(stderr, "--weights=<dir holding bioemu2*.bin.zst>\n"); return 1; }
   if (!optsValid(o)) return 1;
+  if (weights.empty()) { fprintf(stderr, "--weights=<dir holding bioemu2*.bin.zst>\n"); return 1; }
   auto tStart = std::chrono::steady_clock::now();
   M.loadBundle(weights, "w");
   for (int sgi = 0; sgi < (int)M.segs.size(); ++sgi) M.upload(sgi);

@@ -23,7 +23,7 @@ struct EncDims {
   int n = 0, D = 0, P = 0, C = 0, H = 0, nlayers = 0;
   int latent = 32, fdim = 0, ttDim = 32, elDim = 0, chargeDim = 16, nTokenTypes = 7;
   int pairF = 0, TRI = 0, triMultGate = 0, pairWrite = 1;
-  bool useTriMult = false, hasCondFeats = false;
+  bool useAttnPairBias = false, useTriMult = true, hasCondFeats = false;
   int normType = 1;  // 0: rmsnorm, 1: layernorm
   int dimHead() const { return H > 0 ? D / H : 0; }
 };
@@ -131,7 +131,8 @@ inline void encode(const EncDims& d, const float* coorsNm, const float* atomMask
                    const float* emit, const float* eps, float* mean, float* logScale, float* z,
                    const int* offsets,
                    const std::function<void(const char*, const float*, size_t)>& tap = nullptr,
-                   const float* pairFeats = nullptr, const float* pairMask = nullptr) {
+                   const float* pairFeats = nullptr, const float* pairMask = nullptr,
+                   size_t pairFeatsLen = 0) {
   const bool wasTf32 = F32_TF32;
   F32_TF32 = false;
   CB(cublasSetMathMode(H, CUBLAS_PEDANTIC_MATH));
@@ -152,8 +153,9 @@ inline void encode(const EncDims& d, const float* coorsNm, const float* atomMask
   DecDims ld;
   ld.n = d.n; ld.D = d.D; ld.P = d.P; ld.C = d.C; ld.H = d.H; ld.nlayers = d.nlayers;
   ld.pairF = d.pairF; ld.TRI = d.TRI; ld.triMultGate = d.triMultGate; ld.pairWrite = d.pairWrite;
-  ld.useTriMult = d.useTriMult; ld.hasCondFeats = d.hasCondFeats; ld.normType = d.normType;
-  float* zPair = prepareAePair(root, ld, pairFeats, pairMask, "enc");
+  ld.useAttnPairBias = d.useAttnPairBias; ld.useTriMult = d.useTriMult;
+  ld.hasCondFeats = d.hasCondFeats; ld.normType = d.normType;
+  float* zPair = prepareAePair(root, ld, pairFeats, pairFeatsLen, pairMask, "enc");
   float* cond = aeConditioning(root, d.nlayers, C, D, "enc", d.normType);
   auto condAt = [&](int layer, int slot) { return cond + ((size_t)layer * 6 + slot) * D; };
 
@@ -161,15 +163,37 @@ inline void encode(const EncDims& d, const float* coorsNm, const float* atomMask
   const std::string elName = ewn("init_repr_factory.feat_creators." + std::to_string(offsets[6]) + ".element_embedding.weight");
   const std::string chName = ewn("init_repr_factory.feat_creators." + std::to_string(offsets[6]) + ".charge_embedding.weight");
   const int nTokenTypes = d.ttDim > 0 ? (int)(lenW(ttName) / (size_t)d.ttDim) : d.nTokenTypes;
+  // Bound the element+charge block by the next following feature block offset so elDim can never
+  // overlap a subsequent coordinate or bond block when atom37_element_charge_embedding is not last.
+  int endElCh = d.fdim;
+  if (offsets[4] >= 0) {
+    for (int k = 0; k < 4; ++k) {
+      if (offsets[k] > offsets[4]) endElCh = std::min(endElCh, offsets[k]);
+    }
+  }
   int elDim = d.elDim;
   if (elDim <= 0) {
-    if (M.has("meta/encNElements") && M.meta("meta/encNElements") > 0) {
+    if (M.has("meta/elDim") && M.meta("meta/elDim") > 0) {
+      elDim = (int)M.meta("meta/elDim");
+    } else if (M.has("meta/encNElements") && M.meta("meta/encNElements") > 0) {
       elDim = (int)(lenW(elName) / (size_t)M.meta("meta/encNElements"));
-    } else if (offsets[4] >= 0 && d.fdim > offsets[4] && (d.fdim - offsets[4]) % 37 == 0) {
-      const int rem = (d.fdim - offsets[4]) / 37 - d.chargeDim;
+    } else if (offsets[4] >= 0 && endElCh > offsets[4] && (endElCh - offsets[4]) % 37 == 0) {
+      const int rem = (endElCh - offsets[4]) / 37 - d.chargeDim;
       if (rem > 0 && lenW(elName) % (size_t)rem == 0) elDim = rem;
     }
     if (elDim <= 0) elDim = 8;
+  }
+  if (offsets[4] >= 0) {
+    if (elDim <= 0 || lenW(elName) % (size_t)elDim != 0) {
+      fprintf(stderr, "rfd4p: encoder element_embedding length %zu not divisible by elDim=%d\n",
+              lenW(elName), elDim);
+      lfExit(1);
+    }
+    if (offsets[4] + 37 * (elDim + d.chargeDim) > endElCh) {
+      fprintf(stderr, "rfd4p: encoder element+charge block [%d, %d) overlaps next feature block at %d\n",
+              offsets[4], offsets[4] + 37 * (elDim + d.chargeDim), endElCh);
+      lfExit(1);
+    }
   }
   const int nElements = elDim > 0 ? (int)(lenW(elName) / (size_t)elDim) : 0;
   const int nCharges = d.chargeDim > 0 ? (int)(lenW(chName) / (size_t)d.chargeDim) : 11;
@@ -193,16 +217,14 @@ inline void encode(const EncDims& d, const float* coorsNm, const float* atomMask
   float* zeroBias = scratch<float>("rfd4p.enc.bias", biasFloats);
   CK(cudaMemsetAsync(zeroBias, 0, biasFloats * sizeof(float), STREAM));
 
-  Dims puDims;
-  puDims.n = d.n; puDims.D = d.D; puDims.P = d.P; puDims.TRI = d.TRI;
-  puDims.useTriMult = d.useTriMult; puDims.triMultGate = d.triMultGate; puDims.pairWrite = d.pairWrite;
+  Dims puDims = zPair ? aePairUpdateDims(root, ld) : Dims{};
   for (int i = 0; i < d.nlayers; ++i) {
     aeLayer(root, s, condAt(i, 0), condAt(i, 1), condAt(i, 2), condAt(i, 3), condAt(i, 4),
             condAt(i, 5), attnMask, zeroBias, stride, ld,
             "transformer_layers." + std::to_string(i), nullptr, zPair, pairMask);
     if (zPair && hasW(ewn("pair_update_layers." + std::to_string(i) + ".linear_x.weight"))) {
       pairReprUpdate<float>(s, zPair, attnMask, pairMask, puDims,
-                            root + ".pair_update_layers." + std::to_string(i));
+                            root + ".pair_update_layers." + std::to_string(i), i);
     }
     emitTap(("e/s" + std::to_string(i)).c_str(), s, n * D);
   }
