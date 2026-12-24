@@ -137,21 +137,25 @@ inline std::vector<float> sample(const Denoiser& d, const SamplerSettings& s, ui
 inline void writePdb(const std::string& templatePath, const std::string& out, const std::vector<float>& x,
                      const std::vector<float>* bfactor = nullptr) {
   std::ifstream in(templatePath);
-  if (!in) { fprintf(stderr, "no %s (cpp/featurise/ef2-featurise writes it)\n", templatePath.c_str()); lfExit(1); }
+  if (!in) lfFailJob("no " + templatePath + " (cpp/featurise/ef2-featurise writes it)");
   FILE* f = openOut(out, "w");
-  if (!f) { fprintf(stderr, "cannot write %s: %s\n", out.c_str(), strerror(errno)); lfExit(1); }
   std::string line;
   while (std::getline(in, line)) {
     if ((line.rfind("ATOM", 0) == 0 || line.rfind("HETATM", 0) == 0) && line.size() >= 66) {
       int atom = (int)lround(atof(line.substr(30, 8).c_str())) * 1000 + (int)lround(atof(line.substr(38, 8).c_str()));
+      if (atom < 0 || (size_t)atom * 3 + 2 >= x.size() || (bfactor && (size_t)atom >= bfactor->size())) {
+        fclose(f);
+        lfFailJob("pdb.template atom index " + std::to_string(atom) + " out of range (" + std::to_string(x.size() / 3) + ")");
+      }
       char coords[64];
-      snprintf(coords, sizeof coords, "%8.3f%8.3f%8.3f  1.00%6.2f", x[atom * 3], x[atom * 3 + 1], x[atom * 3 + 2],
-               bfactor ? (*bfactor)[atom] : 0.0);
+      snprintf(coords, sizeof coords, "%8.3f%8.3f%8.3f  1.00%6.2f", x[(size_t)atom * 3], x[(size_t)atom * 3 + 1],
+               x[(size_t)atom * 3 + 2], bfactor ? (*bfactor)[(size_t)atom] : 0.0);
       line = line.substr(0, 30) + coords + line.substr(66);
     }
     fprintf(f, "%s\n", line.c_str());
   }
-  fclose(f);
+  bool failed = ferror(f);
+  if (fclose(f) || failed) lfFailJob("cannot finish writing " + out);
 }
 
 
@@ -186,5 +190,5 @@ inline void writeStructure(const std::string& dir, const std::string& out, const
     if (components.count(token)) a.comp = components.at(token);
   }
   try { writeCif(out, x, bfactor.data(), atoms, pdbLinks(dir + "/pdb.template")); }   // (a file it cannot write: named, and the job ends - #6)
-  catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); lfExit(1); }
+  catch (const std::exception& e) { lfFailJob(std::string("Error: ") + e.what()); }
 }

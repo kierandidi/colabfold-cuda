@@ -409,9 +409,8 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
   std::vector<double> levels(steps + 1);
   if (SAMPLER_SIGMA_MAX > 0) sigmaMax = SAMPLER_SIGMA_MAX;
   if (M.flag("trunk.dialect.chaiSampler")) {
-    if (opt.multistep || opt.splitAt > 0) {
-      fprintf(stderr, "chai-1's sampler takes --schedule, --update, --no-churn and --step-scale, not --update=multistep or --schedule-split\n"); lfExit(1);
-    }
+    if (opt.multistep || opt.splitAt > 0)
+      lfFailJob("chai-1's sampler takes --schedule, --update, --no-churn and --step-scale, not --update=multistep or --schedule-split");
     auto inpainted = [&](const float* noisy, float tHat, const float* level) {
       const float* d = denoiseFn(noisy, tHat, level);
       return !opt.motifSlots.empty() && tHat > opt.motifUntil ? inpaintMotif(d, opt, atoms) : d;
@@ -425,7 +424,8 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
     levels[k] = opt.geometric ? 16 * std::exp(std::log(sigmaMax) + (double)k / steps * (std::log(sigmaMin) - std::log(sigmaMax)))
                               : noiseSchedule((double)k / steps, 16, sigmaMin, sigmaMax, rho);
   if (opt.splitAt > 0) {      // two geometric segments, in A: 16 sigmaMax -> splitAt in splitAbove steps, then -> 16 sigmaMin
-    if (opt.splitAbove >= steps) { fprintf(stderr, "--schedule-split: %d steps above, of %d\n", opt.splitAbove, steps); lfExit(1); }
+    if (opt.splitAbove >= steps)
+      lfFailJob("--schedule-split: " + std::to_string(opt.splitAbove) + " steps above, of " + std::to_string(steps));
     const double top = std::log(16 * sigmaMax), mid = std::log(opt.splitAt), bottom = std::log(16 * sigmaMin);
     for (int k = 0; k <= steps; ++k)
       levels[k] = std::exp(k <= opt.splitAbove ? top + (double)k / opt.splitAbove * (mid - top)
@@ -433,8 +433,8 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
   }
   if (tail != 0) {
     if (opt.splitAt > 0) {
-      fprintf(stderr, "this model's schedule ends its own way (scheduleTail %d): --schedule-split counts AlphaFold 3's "
-                      "endpoints\n", tail); lfExit(1);
+      lfFailJob("this model's schedule ends its own way (scheduleTail " + std::to_string(tail) +
+                "): --schedule-split counts AlphaFold 3's endpoints");
     }
     // (its points on whichever schedule the fold runs - Karras, or the geometric default - then its own ending)
     const int points = tail == 1 ? steps : steps + 1;

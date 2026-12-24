@@ -502,12 +502,21 @@ static int foldInput(const Opts& given) {
     memReport("sampler");
     printf("sampler %.1f ms (%d sample(s), %d steps)\n", ms(t0), (int)out.size(), ss.steps);
     const std::string stem = stemOf(o.out);
-    for (size_t k = 0; k < out.size(); ++k) {
-      std::string path = k == 0 ? o.out : stem + "_sample-" + std::to_string(k) + (cifPath(o.out) ? ".cif" : ".pdb");
-      try { writeStructure(o.dir, path, out[k]); }   // (a structure it cannot write: named, and the job ends - #6)
-      catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); lfExit(1); }
+    auto freeJob = [&]() {
+      freeDenoiser(d);
+      for (float* p : {sInputs, s, z}) if (p) CK(cudaFree(p));
+      releaseScratch();
+    };
+    try {
+      for (size_t k = 0; k < out.size(); ++k) {
+        std::string path = k == 0 ? o.out : stem + "_sample-" + std::to_string(k) + (cifPath(o.out) ? ".cif" : ".pdb");
+        writeStructure(o.dir, path, out[k]);
+      }
+      writeConfidences(o.dir, o.out, T, contacts);
+    } catch (const std::exception& e) {
+      freeJob();
+      lfFailJob(std::string("Error: ") + e.what());
     }
-    writeConfidences(o.dir, o.out, T, contacts);
     printf("-> %s%s\n", o.out.c_str(), out.size() > 1 ? (" (+" + std::to_string(out.size() - 1) + " more samples)").c_str() : "");
   }
   freeDenoiser(d);
@@ -602,9 +611,14 @@ static int foldMain(int argc, char** argv) {
       }
       if (!optsValid(j)) return 1;
       int seg = (int)M.segs.size();
-      M.load(input);
-      int code = foldInput(j);
+      int code = 1;
+      try {
+        M.load(input);
+        code = foldInput(j);
+      } catch (const JobFailure& e) { fprintf(stderr, "%s\n", e.what()); code = e.code; }
+      catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); code = 1; }
       CK(cudaStreamSynchronize(STREAM));
+      releaseScratch();
       forgetEntries(M.unload(seg));
       return code;
     });

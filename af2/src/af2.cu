@@ -229,7 +229,7 @@ void writeConfidences(const std::string& pdb, const float* pair, int L, const fl
     contact = download(cp, pairs);
   }
   if (saveDistogram) {   // the distogram head's probabilities (L x L x 64, softmax over the bins), as cf-af3 writes them
-    if (!M.has("w/distogram_head/half_logits/weights")) { fprintf(stderr, "--save-distogram: this checkpoint has no distogram head\n"); lfExit(1); }
+    if (!M.has("w/distogram_head/half_logits/weights")) lfFailJob("--save-distogram: this checkpoint has no distogram head");
     distogramChunked(pair, L, stem + "_distogram.npy");
   }
   auto chainId = [&](int i) { return cifPath(pdb) ? chainLabel(asym[i] - firstAsym + 1) : std::string(1, pdbChain(asym[i] - firstAsym)); };
@@ -494,6 +494,32 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
   CK(cudaMemset(prevRow, 0, (size_t)L * 256 * 4)); CK(cudaMemset(tight ? t.pair : prevPair, 0, pairs * 128 * 4));
   CK(cudaMemset(prevPos, 0, (size_t)L * 37 * 3 * 4));
   float* single = dalloc((size_t)L * 384);
+  cudaGraphExec_t graph = nullptr;
+  // the fold's own buffers (scratch is kept for the next fold, by name): a served process folds many
+  bool released = false;
+  auto release = [&] {
+    if (released) return;
+    released = true;
+    const bool unwinding = std::uncaught_exceptions() > 0;
+    if (unwinding) cudaStreamSynchronize(STREAM);
+    for (float** p : {&t.msa, &t.extra, &t.pair, &t.pairMask, &prevRow, &prevPair, &prevPos, &single}) {
+      if (*p) {
+        const cudaError_t e = lfFree(*p);
+        *p = nullptr;
+        if (!unwinding) CK(e);
+      }
+    }
+    if (graph) {
+      const cudaError_t e = cudaGraphExecDestroy(graph);
+      graph = nullptr;
+      if (!unwinding) CK(e);
+    }
+    SLOT_CAPTURED.clear();      // (no graph holds them now: a later fold short of room may give them back)
+  };
+  struct ReleaseGuard {
+    decltype(release)& fn;
+    ~ReleaseGuard() { fn(); }
+  } releaseGuard{release};
   // --frames: the pass tap (see FRAMES_DIR) - host copies of what a pass's PDB needs, taken once
   std::vector<int> hAatype, hRi, hAsym; int hFirstAsym = 0;
   std::vector<double> passReference; double passCentre[3] = {};
@@ -675,7 +701,6 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
       checkOracle("distogram logits", dg, pairs * 64, "o/full/distogram_logits");
     }
   };
-  cudaGraphExec_t graph = nullptr;
   // every pass after the first replays one graph of the pass's ~1,500-1,700 kernels: a replay closes the gaps between
   // launches, ~2 ms a pass at any length (A100: 68 residues 63.8 -> 57.7 ms over 4 passes, 261 301.5 -> 294.3). The
   // graph is captured right after pass 0 is LAUNCHED, while the GPU runs it - capturing is ~5 ms of host time and
@@ -845,12 +870,6 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
   CK(cudaStreamSynchronize(STREAM));
   double foldMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tf).count();
   if (tapPasses) TAP().shrink((size_t)64 << 20);   // (every pass's line and files out before the fold says it is done)
-  // the fold's own buffers (scratch is kept for the next fold, by name): a served process folds many
-  auto release = [&] {
-    for (float* p : {t.msa, t.extra, t.pair, t.pairMask, prevRow, prevPair, prevPos, single}) CK(lfFree(p));
-    if (graph) CK(cudaGraphExecDestroy(graph));
-    SLOT_CAPTURED.clear();      // (no graph holds them now: a later fold short of room may give them back)
-  };
   if (embeddingsOnly && !warm) { release(); return 0; }
   if (warm) {
     if (!AF2_TIGHT && paeLogits) {
@@ -964,7 +983,7 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
       if (asym[i] == asym[i - 1] && modelRi[i] == modelRi[i - 1] + 1 && carbon[i - 1] >= 0 && nitrogen[i] >= 0)
         links.push_back({(size_t)carbon[i - 1], (size_t)nitrogen[i]});
     try { writeCif(out, pos, bfactor.data(), atoms, links); }   // (a file it cannot write: named, and the job ends - #6)
-    catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); lfExit(1); }
+    catch (const std::exception& e) { lfFailJob(std::string("Error: ") + e.what()); }
   } else {
   FILE* f = openOut(out, "w");
   if (!f) { fprintf(stderr, "cannot write %s: %s\n", out.c_str(), strerror(errno)); return 1; }
@@ -1125,9 +1144,14 @@ static int foldMain(int argc, char** argv) {
       if (jobDropout.enabled && jobDropout.seed < 0) jobDropout.seed = dropout.seed;
       if (!FRAMES_DIR.empty() && !framesDirReady(FRAMES_DIR)) return 1;
       int seg = (int)M.segs.size();
-      M.load(input); loadChainNames(input);   // (the job's chain ids, which the output files name chains by: structure.h)
-      int code = foldInput("", jobOut, jobRecycles, false, false, std::chrono::steady_clock::now(), jobDropout);
+      int code = 1;
+      try {
+        M.load(input); loadChainNames(input);   // (the job's chain ids, which the output files name chains by: structure.h)
+        code = foldInput("", jobOut, jobRecycles, false, false, std::chrono::steady_clock::now(), jobDropout);
+      } catch (const JobFailure& e) { fprintf(stderr, "%s\n", e.what()); code = e.code; }
+      catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); code = 1; }
       CK(cudaStreamSynchronize(STREAM));
+      releaseScratch();
       forgetEntries(M.unload(seg));
       return code;
     });

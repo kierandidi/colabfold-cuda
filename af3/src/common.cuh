@@ -5,6 +5,7 @@
 #include <cuda_bf16.h>
 #include <cerrno>
 #include <charconv>
+#include <stdexcept>
 #include <dirent.h>
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -91,11 +92,23 @@ namespace lfdone { inline LF_TLS std::string path, log; inline LF_TLS int consol
   _exit(code);
 }
 
+// Recoverable per-job failure: inside --serve (lfdone::path set), throw so the server cleans up the
+// job, writes its .done with `code`, and stays up for the next job; in a cold run, print and exit.
+struct JobFailure : std::runtime_error {
+  int code;
+  JobFailure(const std::string& msg, int c = 1) : std::runtime_error(msg), code(c) {}
+};
+[[noreturn]] inline void lfFailJob(const std::string& msg, int code = 1) {
+  if (!lfdone::path.empty()) throw JobFailure(msg, code);
+  fprintf(stderr, "%s\n", msg.c_str());
+  lfExit(code);
+}
+
 // a file a fold writes its results to, or a sentence naming it and the job's end (colabfold-cuda#6: an unchecked fopen
 // crashed the process when --out named a folder that did not exist)
 inline FILE* openOut(const std::string& path, const char* mode) {
   FILE* f = fopen(path.c_str(), mode);
-  if (!f) { fprintf(stderr, "Error: cannot write %s: %s\n", path.c_str(), strerror(errno)); lfExit(1); }
+  if (!f) lfFailJob("Error: cannot write " + path + ": " + strerror(errno));
   return f;
 }
 // ---------------------------------------------------------------- process settings
@@ -622,7 +635,7 @@ inline FILE* openNpy(const std::string& path, const std::vector<size_t>& shape) 
 }
 inline void closeNpy(FILE* f, const std::string& path) {
   bool failed = ferror(f);
-  if (fclose(f) || failed) { fprintf(stderr, "cannot finish writing %s\n", path.c_str()); lfExit(1); }
+  if (fclose(f) || failed) lfFailJob("cannot finish writing " + path);
 }
 inline void writeNpy(const std::string& path, const std::vector<float>& data, const std::vector<size_t>& shape) {
   FILE* f = openNpy(path, shape);
@@ -2170,10 +2183,15 @@ inline void serveJobs(const std::string& dir, const char* name,
     auto noLog = [&] { fprintf(stderr, "Error: cannot write %s.log: %s\n", base.c_str(), strerror(errno)); return 1; };
     lfdone::path = base + ".done";    // (a fatal error writes it: lfExit)
     SHORT_PAIR_OWN = 0;                // (every port: a job's own room, never its predecessor's - shortPair)
+    auto runFold = [&]() {
+      try { return fold(input, flags); }
+      catch (const JobFailure& e) { fprintf(stderr, "%s\n", e.what()); return e.code; }
+      catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); return 1; }
+    };
     if (lfio::perThread) {             // (--multi: this thread's lines to its job's log; the others' stay theirs)
       if (FILE* log = fopen((base + ".log").c_str(), "w")) {
         lfio::log = log;
-        code = fold(input, flags);
+        code = runFold();
         fclose(log); lfio::log = nullptr;
       } else code = noLog();
       CK(cudaStreamSynchronize(STREAM));    // (its own stream: a device-wide sync would wait on the other threads' folds)
@@ -2184,7 +2202,7 @@ inline void serveJobs(const std::string& dir, const char* name,
         int saved = dup(1), savedErr = dup(2);
         dup2(log, 1); dup2(log, 2); close(log);
         lfdone::log = base + ".log"; lfdone::console = savedErr;
-        code = fold(input, flags);
+        code = runFold();
         lfdone::console = -1;
         fflush(stdout); fflush(stderr); dup2(saved, 1); dup2(savedErr, 2); close(saved); close(savedErr);
       }
@@ -2905,9 +2923,16 @@ inline void bestRotation(const std::vector<double>& moving, const std::vector<do
 // intermediate result is a picture, and the fold never waits for one.
 struct AsyncTap {
   struct Slot { char* dev = nullptr; char* host = nullptr; size_t cap = 0; cudaEvent_t ready{}, copied{}; bool busy = false; };
-  struct Job { int slot; std::vector<size_t> offsets; std::function<void(const char*, const std::vector<size_t>&)> done; FILE* log = nullptr; };
+  struct Job {
+    int slot;
+    std::vector<size_t> offsets;
+    std::function<void(const char*, const std::vector<size_t>&)> done;
+    FILE* log = nullptr;
+    std::string donePath;
+  };
   std::vector<Slot> slots; cudaStream_t copy = nullptr;
   std::mutex mu; std::condition_variable cv; std::deque<Job> queue; bool stopping = false; int pending = 0;
+  std::exception_ptr error;
   std::thread writer; int dropped = 0;
   // at least `count` slots of at least `bytes` each (allocating, so: before a fold)
   void reserve(int count, size_t bytes) {
@@ -2929,6 +2954,18 @@ struct AsyncTap {
   }
   bool offer(const std::vector<std::pair<const void*, size_t>>& parts,
              std::function<void(const char*, const std::vector<size_t>&)> done) {
+    {
+      std::exception_ptr err;
+      {
+        std::unique_lock<std::mutex> lock(mu);
+        if (error) {
+          cv.wait(lock, [this] { return pending == 0; });
+          err = error;
+          error = nullptr;
+        }
+      }
+      if (err) std::rethrow_exception(err);
+    }
     size_t total = 0; std::vector<size_t> offsets;
     for (auto& p : parts) { offsets.push_back(total); total += (p.second + 255) / 256 * 256; }
     int k = -1;
@@ -2942,7 +2979,7 @@ struct AsyncTap {
     CK(cudaStreamWaitEvent(copy, sl.ready, 0));
     CK(cudaMemcpyAsync(sl.host, sl.dev, total, cudaMemcpyDeviceToHost, copy));
     CK(cudaEventRecord(sl.copied, copy));
-    { std::lock_guard<std::mutex> lock(mu); queue.push_back({k, offsets, std::move(done), lfio::log}); }   // (the offering thread's log)
+    { std::lock_guard<std::mutex> lock(mu); queue.push_back({k, offsets, std::move(done), lfio::log, lfdone::path}); }   // (the offering thread's log)
     cv.notify_one();
     return true;
   }
@@ -2960,20 +2997,44 @@ struct AsyncTap {
   }
   // every offered job handed over (the end of a fold, before its outputs are declared written)
   void drain() {
-    std::unique_lock<std::mutex> lock(mu);
-    cv.wait(lock, [this] { return pending == 0; });
+    std::exception_ptr err;
+    {
+      std::unique_lock<std::mutex> lock(mu);
+      cv.wait(lock, [this] { return pending == 0; });
+      err = error;
+      error = nullptr;
+    }
+    if (err) std::rethrow_exception(err);
   }
   void loop() {
     for (;;) {
       Job job;
+      bool skip = false;
       { std::unique_lock<std::mutex> lock(mu); cv.wait(lock, [this] { return stopping || !queue.empty(); });
-        if (queue.empty()) return; job = std::move(queue.front()); queue.pop_front(); }
+        if (queue.empty()) return;
+        job = std::move(queue.front()); queue.pop_front();
+        skip = (error != nullptr); }
       Slot& sl = slots[job.slot];
-      CK(cudaEventSynchronize(sl.copied));                // (this thread waits; the fold does not)
-      lfio::log = job.log;                                 // (its lines in the job's log: --multi's threads each have one)
-      job.done(sl.host, job.offsets);
-      lfio::log = nullptr;
-      { std::lock_guard<std::mutex> lock(mu); sl.busy = false; --pending; }
+      std::exception_ptr caught;
+      if (!skip) {
+        cudaError_t se = cudaEventSynchronize(sl.copied);     // (this thread waits; the fold does not)
+        if (se != cudaSuccess) {
+          caught = std::make_exception_ptr(JobFailure(std::string("AsyncTap CUDA error: ") + cudaGetErrorString(se)));
+        } else {
+          lfio::log = job.log;                                // (its lines in the job's log: --multi's threads each have one)
+          lfdone::path = job.donePath;
+          try {
+            job.done(sl.host, job.offsets);
+          } catch (...) {
+            caught = std::current_exception();
+          }
+          lfio::log = nullptr;
+          lfdone::path.clear();
+        }
+      }
+      { std::lock_guard<std::mutex> lock(mu);
+        if (caught && !error) error = caught;
+        sl.busy = false; --pending; }
       cv.notify_all();
     }
   }
