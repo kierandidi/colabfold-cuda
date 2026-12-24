@@ -983,27 +983,47 @@ struct Model {
   std::map<std::string, Entry> index;
   std::set<std::string> hostOnly;         // entries a file's device copy leaves out (read with f() alone)
   std::deque<Segment> segs;          // (a deque: an upload thread holds a reference while another file loads)
-  void load(const std::string& dir) {
+  bool tryLoad(const std::string& dir, std::string& err) {
     std::ifstream idx(dir + "/model.idx");
-    if (!idx) { fprintf(stderr, "no %s/model.idx\n", dir.c_str()); lfExit(1); }
-    int seg = (int)segs.size();
+    if (!idx) { err = "no " + dir + "/model.idx"; return false; }
+    const int seg = (int)segs.size();
+    auto rollback = [&](int fd, const std::string& msg) {
+      if (fd >= 0) close(fd);
+      for (auto it = index.begin(); it != index.end();) {
+        if (it->second.seg == seg) it = index.erase(it);
+        else ++it;
+      }
+      err = msg;
+      return false;
+    };
     std::string line;
     while (std::getline(idx, line)) {
-      std::istringstream in(line); char kind; std::string name; in >> kind >> name;
+      if (line.empty()) continue;
+      std::istringstream in(line); char kind = 0; std::string name;
+      if (!(in >> kind >> name)) return rollback(-1, "malformed line in " + dir + "/model.idx");
       Entry e{kind, 0, 0, 0, seg};
-      if (kind == 'm') in >> e.value; else in >> e.offset >> e.length;
-      if (index.count(name)) { fprintf(stderr, "%s is in two model directories\n", name.c_str()); lfExit(1); }
+      if (kind == 'm') {
+        if (!(in >> e.value)) return rollback(-1, "malformed metadata line for " + name + " in " + dir + "/model.idx");
+      } else {
+        if (!(in >> e.offset >> e.length))
+          return rollback(-1, "malformed tensor line for " + name + " in " + dir + "/model.idx");
+      }
+      if (index.count(name)) return rollback(-1, name + " is in two model directories");
       index[name] = e;
     }
     // neither read nor mapped yet (a 1.4 GB read into a host vector was 1.7 s of every run)
     int fd = open((dir + "/model.bin").c_str(), O_RDONLY);
-    if (fd < 0) { fprintf(stderr, "no %s/model.bin\n", dir.c_str()); lfExit(1); }
-    struct stat st; fstat(fd, &st);
+    if (fd < 0) return rollback(-1, "no " + dir + "/model.bin");
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size < 0) return rollback(fd, "cannot stat " + dir + "/model.bin");
     size_t bytes = (size_t)st.st_size;
     Segment sg{nullptr, bytes, nullptr};
     sg.fd = fd;
+    const size_t maxWords = bytes / 4;
     std::vector<Entry*> ts;
     for (auto& [name, e] : index) if (e.seg == seg && e.kind != 'm') {
+      if (e.length > maxWords || e.offset > maxWords - e.length)
+        return rollback(fd, dir + "/model.bin is shorter than its index");
       if (hostOnly.count(name)) { e.devOffset = DROPPED; continue; }      // (read on the host alone: no device copy)
       ts.push_back(&e);
     }
@@ -1013,17 +1033,25 @@ struct Model {
       if (!sg.runs.empty() && e->offset < end) {
         const Run& r = sg.runs.back();
         e->devOffset = (r.dst + (e->offset * 4 - r.src)) / 4;
-        if (e->offset + e->length > end) { fprintf(stderr, "%s/model.bin: overlapping tensors\n", dir.c_str()); lfExit(1); }
+        if (e->offset + e->length > end) return rollback(fd, dir + "/model.bin: overlapping tensors");
         continue;
       }
+      if (at > SIZE_MAX - 3) return rollback(fd, dir + "/model.bin index overflow");
       at = (at + 3) / 4 * 4;
+      if (e->length > SIZE_MAX / 4 || at > SIZE_MAX / 4 - e->length)
+        return rollback(fd, dir + "/model.bin device size overflow");
       e->devOffset = at;
       sg.runs.push_back({e->offset * 4, at * 4, e->length * 4});
       at += e->length; end = e->offset + e->length;
-      if (end * 4 > bytes) { fprintf(stderr, "%s/model.bin is shorter than its index\n", dir.c_str()); lfExit(1); }
+      if (end > maxWords) return rollback(fd, dir + "/model.bin is shorter than its index");
     }
     sg.deviceBytes = at * 4;
     segs.push_back(sg);
+    return true;
+  }
+  void load(const std::string& dir) {
+    std::string err;
+    if (!tryLoad(dir, err)) { fprintf(stderr, "%s\n", err.c_str()); lfExit(1); }
   }
   // af3-any-model's blob in `dir` (and a companion <model>.lm.npz beside it) under `prefix/`: every record as
   // `prefix/<scope>/<name>` with its rank and dims (`#r`, `#k`).
@@ -1362,16 +1390,20 @@ struct Model {
   // returns the names it held so the caches keyed on them can be cleared too
   std::vector<std::string> unload(int seg) {
     std::vector<std::string> names;
+    if (seg < 0) return names;
     for (auto it = index.begin(); it != index.end();) {
-      if (it->second.seg == seg) { names.push_back(it->first); it = index.erase(it); }
+      if (it->second.seg >= seg) { names.push_back(it->first); it = index.erase(it); }
       else ++it;
     }
-    Segment& s = segs[seg];
-    if (s.device) { lfDeviceSynchronize(); lfFree(s.device); s.device = nullptr; }
-    for (auto& [g, h] : s.halfMirrors) lfFree(h);
-    s.halfMirrors.clear();
-    if (s.data) { munmap((void*)s.data, std::max<size_t>(s.bytes, 1)); s.data = nullptr; }
-    if (s.fd >= 0) { close(s.fd); s.fd = -1; }
+    for (size_t si = (size_t)seg; si < segs.size(); ++si) {
+      Segment& s = segs[si];
+      if (s.device) { lfDeviceSynchronize(); lfFree(s.device); s.device = nullptr; }
+      for (auto& [g, h] : s.halfMirrors) lfFree(h);
+      s.halfMirrors.clear();
+      if (s.data) { munmap((void*)s.data, std::max<size_t>(s.bytes, 1)); s.data = nullptr; }
+      if (s.fd >= 0) { close(s.fd); s.fd = -1; }
+    }
+    if ((size_t)seg < segs.size()) segs.resize((size_t)seg);
     return names;
   }
   // the whole directory's device copy now (af3 --wait-input does this while the input is exported)
