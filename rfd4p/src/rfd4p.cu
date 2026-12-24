@@ -295,8 +295,18 @@ int run(const Opts& o) {
     if (!o.encOracle.empty()) {
       pending = {"e/mean", "e/zLatent"};
     } else {
-      pending = {"o/bbCa", "o/localLatents", "o/logits", "o/s", "o/z"};
-      if (hasW(rfd4p::wn("nn.insertion_q_proj.weight"))) pending.insert("o/insertion");
+      pending = {"o/bbCa", "o/localLatents", "o/s"};
+      if (t.logits) pending.insert("o/logits");
+      else if (M.has("o/logits")) {
+        fprintf(stderr, "oracle expects o/logits but the checkpoint has no sequence readout\n");
+        return 1;
+      }
+      if (t.z) pending.insert("o/z");
+      else if (M.has("o/z")) {
+        fprintf(stderr, "oracle expects o/z but the checkpoint has no pair representation\n");
+        return 1;
+      }
+      if (d.hasInsertion) pending.insert("o/insertion");
       else if (M.has("o/insertion")) {
         fprintf(stderr, "oracle expects o/insertion but the checkpoint has no insertion head\n");
         return 1;
