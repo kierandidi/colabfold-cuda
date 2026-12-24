@@ -690,11 +690,13 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
 // its end returns while the driver releases this process's device (0.14 s of exit; ef2/fold does)
 static bool DETACH = false;
 // --inputs-window=<atoms>: the atom inputs' attention window, 128 (biohub's, the default) or 0 for dense
-static bool inputsWindowFlag(const char* f) {
-  if (strncmp(f, "--inputs-window=", 16)) return false;
-  const int w = atoi(f + 16);
+static int inputsWindowFlag(const char* f) {
+  if (strncmp(f, "--inputs-window=", 16)) return 0;
+  int w = 0;
+  if (!lf::intFlag("--inputs-window", f + 16, w, 0, 100000)) return -1;
+  if (w == 1) { fprintf(stderr, "--inputs-window takes 0 (dense) or an integer >= 2, not 1\n"); return -1; }
   INPUTS_HALF_WINDOW = w > 0 ? w / 2 : 1 << 30;
-  return true;
+  return 1;
 }
 // --samples=N, 1 <= N <= 64, and --seed=N: read strictly (cpp/featurise/run_flags.h)
 static bool samplesFlag(const char* v, int& n) { return lf::samplesFlag(v, n, 64); }
@@ -725,17 +727,16 @@ static int foldMain(int argc, char** argv) {
     else if (!strcmp(argv[i], "--detach-output")) DETACH = true;
     else if (!strncmp(argv[i], "--frames=", 9)) FRAMES_DIR = argv[i] + 9;   // stream the trunk's contacts and the sampler's frames
     else if (!strncmp(argv[i], "--seed=", 7)) { if (!lf::seedFlag(argv[i] + 7, seed)) return 1; seedGiven = true; }
-    else if (!strncmp(argv[i], "--steps=", 8)) { sampler.steps = atoi(argv[i] + 8); stepsGiven = true; }
+    else if (!strncmp(argv[i], "--steps=", 8)) { if (!lf::intFlag("--steps", argv[i] + 8, sampler.steps, 1, 100000)) return 1; stepsGiven = true; }
     else if (!strncmp(argv[i], "--samples=", 10)) { if (!samplesFlag(argv[i] + 10, samples)) return 1; }
     else if (!strcmp(argv[i], "--defaults")) defaults = true;         // biohub's fold(): 21 passes (RUN_DEFAULT_PASSES)
     else if (!strncmp(argv[i], "--passes=", 9)) {                     // the trunk's passes (the bundle's when absent)
-      passes = atoi(argv[i] + 9);
-      if (passes < 1) { fprintf(stderr, "--passes=N takes N >= 1\n"); return 1; }
+      if (!lf::intFlag("--passes", argv[i] + 9, passes, 1, 1000)) return 1;
     }
     else if (int r = options.flag(argv[i])) { if (r < 0) return 1; }
     else if (int r = samplerFlag(argv[i], sampler)) { if (r < 0) return 1; }                         // --schedule=, --update=, --no-churn (sampler.cuh)
     else if (!strncmp(argv[i], "--serve=", 8)) serveDir = argv[i] + 8;   // stay up, folding each job dropped there
-    else if (inputsWindowFlag(argv[i])) {}                             // --inputs-window=128: biohub's (the default); 0: dense
+    else if (int r = inputsWindowFlag(argv[i])) { if (r < 0) return 1; }  // --inputs-window=128: biohub's (the default); 0: dense
     else if (msaDrawFlag(argv[i])) {}                                  // --msa-draw=slot|native (msa.cuh)
     else { fprintf(stderr, "Error: unknown flag %s (--help lists every flag)\n", argv[i]); return 1; }
   }
@@ -858,18 +859,17 @@ static int foldMain(int argc, char** argv) {
       for (auto& f : flags) {
         if (!f.compare(0, 6, "--out=")) j.out = f.substr(6);
         else if (!f.compare(0, 7, "--seed=")) { if (!lf::seedFlag(f.c_str() + 7, j.seed)) return 1; j.seedGiven = true; }
-        else if (!f.compare(0, 8, "--steps=")) { j.sampler.steps = atoi(f.c_str() + 8); j.stepsGiven = true; }
+        else if (!f.compare(0, 8, "--steps=")) { if (!lf::intFlag("--steps", f.c_str() + 8, j.sampler.steps, 1, 100000)) return 1; j.stepsGiven = true; }
         else if (!f.compare(0, 10, "--samples=")) { if (!samplesFlag(f.c_str() + 10, j.samples)) return 1; }
         else if (f == "--defaults") jobDefaults = true;
         else if (!f.compare(0, 9, "--passes=")) {
+          if (!lf::intFlag("--passes", f.c_str() + 9, j.passes, 1, 1000)) return 1;
           jobPasses = true;
-          j.passes = atoi(f.c_str() + 9);
-          if (j.passes < 1) { fprintf(stderr, "--passes=N takes N >= 1\n"); return 1; }
         }
         else if (int r = j.options.flag(f)) { if (r < 0) return 1; }
         else if (int r = samplerFlag(f.c_str(), j.sampler)) { if (r < 0) return 1; }
         else if (!f.compare(0, 9, "--frames=")) FRAMES_DIR = f.substr(9);
-        else if (inputsWindowFlag(f.c_str())) {}
+        else if (int r = inputsWindowFlag(f.c_str())) { if (r < 0) return 1; }
         else if (msaDrawFlag(f.c_str())) {}
         else if (f == "--profile") j.profile = true;
         else if (int p = jobPrecisionFlag(f, !FAST)) { if (p < 0) return 1; }   // (--f32 as the server's; common.cuh)
