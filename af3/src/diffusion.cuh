@@ -6226,6 +6226,23 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
                              tc.optA12Persist && tc.biasHalf[b] &&
                              (((uintptr_t)qkvg | (uintptr_t)tc.biasHalf[b]) & 15u) == 0;
 #endif
+      struct FlashQGuard {
+        ~FlashQGuard() { FLASH_QLO = FLASH_QHI = FLASH_BIAS_ROWS = 0; }
+      } flashQGuard;
+      struct DiffAttnTlsGuard {
+        ~DiffAttnTlsGuard() {
+          tk90::TOK90_E8 = 0.f; tk90::TOK90_BIASPRE = false; tk90::TOK90_V512 = false;
+          tk90::TOK90_VT8 = nullptr; tk90::TOK90_VT8_SCALE = 0.f; tk90::TOK90_QK8 = nullptr; tk90::TOK90_BIAS_E8 = false;
+#if LF_DIFF_ATTN80 && LF_DIFF_BSTORE80
+          diffattn80::CUR_BIAS8 = nullptr;
+          diffattn80::CUR_BIAS8_SC = nullptr;
+          diffattn80::CUR_BIAS8_STRIDE = 0;
+#endif
+#if LF_DIFF_BIAS_E8_SM89 && LF_FG2R48_L2_SM12 && LF_FG2R48_L2_SM89 && defined(LF_AF3_MAIN_TU)
+          FG2R48_BIAS_E8 = false;
+#endif
+        }
+      };
       if (shardedQ) { FLASH_QLO = sh::DLO; FLASH_QHI = sh::DLO + sh::DROWS; FLASH_BIAS_ROWS = sh::DROWS; }
       // (a Hopper card's FP8 forms: the attention's output e4m3 at x2 straight out of tok90 - its own instantiation - for an FP8
       // output projection below. 5CAJ is 0.02 A from the exact fold with it; emulated at x0.5 to x8 the same; x16 clips and
@@ -6274,6 +6291,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         fl90::PV_HACC_USED = true;
         tokw8::launch(j, tri90::smCount(), STREAM, pdlUse());
       } else if (useO8) {
+        DiffAttnTlsGuard attnTlsGuard;
         o8 = scratch<uint8_t>("dt.o8", prows * Wd);
         zeroOnce(o8, prows * Wd);
         tk90::TOK90_E8 = 2.f; tk90::TOK90_RAN = false; tk90::TOK90_V512 = useTokV512;
@@ -6289,6 +6307,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         if (!tk90::TOK90_RAN) { fprintf(stderr, "diffusion: tok90 did not take the attention it was asked to write e4m3\n"); lfExit(1); }
         if (vtBlk && !tk90::TOK90_VT8_RAN) { fprintf(stderr, "diffusion: tok90 did not consume TOK90_VT8\n"); lfExit(1); }
       } else if (qkvOnly) {
+        DiffAttnTlsGuard attnTlsGuard;
         tk90::TOK90_RAN = false; tk90::TOK90_BIAS_E8 = tc.biasIsE8;
         tk90::TOK90_BIASPRE = qkvEarly && !(tc.pn16 && (tc.oneBlock || b / perSuper >= tc.kept));
         tk90::run<true>(qkvg, biasPtr, tc.stride, o, n, heads, NS, 1.f / sqrtf((float)D), W(B + ".qBias"));
@@ -6383,6 +6402,7 @@ void diffusionTransformer(float* act, const float* cond, const float* mask, int 
         }
 #endif
         if (!dcDone) {
+          DiffAttnTlsGuard attnTlsGuard;
           tk90::TOK90_RAN = false; tk90::TOK90_BIAS_E8 = tc.biasIsE8;
           tk90::TOK90_BIASPRE = qkvEarly && !shardedQ && !(tc.pn16 && (tc.oneBlock || b / perSuper >= tc.kept));
           tk90::TOK90_V512 = useTokV512;
@@ -8179,6 +8199,9 @@ inline float* denoiseCore(DiffusionFold& f, const float* positionsNoisy, float n
   const bool wantSide = (forkOn & 1) || ((forkOn & 2) && (ccOf() == 120 || M.flag("diffusion.transformer.noResidual")));
   const bool sideOk = sideForCapture(wantSide && DIFF_HALF && !tok && !needTap && sh::DLO < 0);
   const bool fork = (forkOn & 1) && sideOk;
+  struct DtForkGuard {
+    ~DtForkGuard() { DT_PHASE = 0; DT_FORK = DT_FORK_PLAN = false; }
+  } dtForkGuard;
   DT_FORK = (forkOn & 2) && sideOk;
   DT_FORK_PLAN = GRAPHS && !STAGES && (forkOn & 2) && DIFF_HALF && !tok && !needTap && sh::DLO < 0;
   if (fork) {

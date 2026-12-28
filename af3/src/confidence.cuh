@@ -1238,9 +1238,9 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
   Pair16Scope scope(p16);
   if (p16 && !CONF_HALF) { fprintf(stderr, "a bf16 confidence pair wants the f16 head (--fast)\n"); lfExit(1); }
   static const bool confForkOn = true;
-  const bool prevFork = ST_FORK, prevEager = ST_EAGER_LOOP;
   const bool useConfFork = confForkOn && CONF_HALF && p16 && nb > 1 && mg::WORLD == 1 && !STAGES && !shortPair(pairs, C);
-  if (useConfFork) { ST_FORK = true; ST_EAGER_LOOP = true; }
+  ScopedSet<bool> confForkGuard(ST_FORK, useConfFork ? true : ST_FORK);
+  ScopedSet<bool> confEagerGuard(ST_EAGER_LOOP, useConfFork ? true : ST_EAGER_LOOP);
 #if LF_TC5_ATTN2 && defined(LF_AF3_MAIN_TU)
   tc5attn2::Conf16Scope tc5Conf16Scope;
 #endif
@@ -1286,7 +1286,7 @@ inline ConfidenceOut confidenceHead(const float* trunkPair, const float* trunkSi
 #endif
   if (useConfFork) {
     if (tin90::LNH.want) tin90::lnhStandalone();
-    ST_FORK = prevFork; ST_EAGER_LOOP = prevEager; singleTrackJoin();
+    singleTrackJoin();
   }
   }
   // on a card short of room the stack's scratch goes before the heads allocate theirs, so the two peak

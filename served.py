@@ -102,10 +102,6 @@ def _cif_atoms(path):
         for raw in f:
             line = raw.strip()
             if not line or line.startswith("#"):
-                if in_loop and out:
-                    break
-                in_loop = False
-                cols = []
                 continue
             if line == "loop_":
                 if in_loop and out:
@@ -125,7 +121,7 @@ def _cif_atoms(path):
                     continue
                 toks = _cif_tokenize(line)
                 if len(toks) < len(cols):
-                    continue
+                    raise ValueError(f"truncated _atom_site row in {path} ({len(toks)} < {len(cols)} columns)")
                 row = dict(zip(cols, toks))
                 if row.get("group_PDB") not in ("ATOM", "HETATM", None):
                     continue
@@ -161,7 +157,10 @@ def _reject_nonfinite(tok):
 def compare(cold, warm):
     """The warm fold's atoms against the cold one's, in place (no superposition: one seed, one frame): (rms, max) or
     a problem."""
-    a, b = atoms(cold), atoms(warm)
+    try:
+        a, b = atoms(cold), atoms(warm)
+    except ValueError as e:
+        return str(e)
     if not a or not b:
         return f"empty structure ({len(a)} cold atoms, {len(b)} warm)"
     if len(a) != len(b) or any(x[0] != y[0] for x, y in zip(a, b)):

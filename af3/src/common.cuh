@@ -1726,7 +1726,11 @@ struct Model {
   static bool copyUp(Segment& s) {
     if (s.bundle) return bundleUp(s);
     if (s.bytes < ((size_t)64 << 20)) {
-      mapped(s);
+      if (!s.data) {
+        void* p = mmap(nullptr, std::max<size_t>(s.bytes, 1), PROT_READ, MAP_PRIVATE, s.fd, 0);
+        if (p == MAP_FAILED) return false;
+        s.data = (const float*)p;
+      }
       for (const Run& r : s.runs)
         if (cudaMemcpy((char*)s.device + r.dst, (const char*)s.data + r.src, r.bytes, cudaMemcpyHostToDevice) != cudaSuccess) return false;
       return true;
@@ -1796,16 +1800,25 @@ struct Model {
     synced = true;
     return ok;
   }
+  struct DevAllocGuard {
+    float*& ptr;
+    bool armed = true;
+    explicit DevAllocGuard(float*& p) : ptr(p) {}
+    ~DevAllocGuard() { if (armed && ptr) { lfFree(ptr); ptr = nullptr; } }
+    DevAllocGuard(const DevAllocGuard&) = delete;
+    DevAllocGuard& operator=(const DevAllocGuard&) = delete;
+  };
   // the device copy of an entry: one allocation and one copy per file
   const float* dev(const std::string& k) {
     const Entry& e = at(k);
     Segment& s = segs[e.seg];
     if (!s.device) {
+      DevAllocGuard guard(s.device);
       if (devMalloc(&s.device, std::max<size_t>(s.deviceBytes, 4)) != cudaSuccess || !copyUp(s)) {
-        if (s.device) { lfFree(s.device); s.device = nullptr; }
         lfFailJob("cannot put a model.bin (" + std::to_string(s.bytes) + " bytes) on the device: " +
                   cudaGetErrorString(cudaGetLastError()) + " (errno " + strerror(errno) + ")");
       }
+      guard.armed = false;
     }
     if (e.devOffset == DROPPED) { fprintf(stderr, "%s: its f32 device copy was dropped (read its f16 mirror)\n", k.c_str()); lfExit(1); }
     if (e.kind == 'q') { fprintf(stderr, "%s is resident int8: read it with residentInt8\n", k.c_str()); lfExit(1); }
@@ -1877,8 +1890,13 @@ struct Model {
     const Entry& e = at(k);
     if (e.kind != 'q') { fprintf(stderr, "%s is not resident int8\n", k.c_str()); lfExit(1); }
     Segment& s = segs[e.seg];
-    if (!s.device && (devMalloc(&s.device, std::max<size_t>(s.deviceBytes, 4)) != cudaSuccess || !copyUp(s))) {
-      fprintf(stderr, "cannot put a model.bin (%zu bytes) on the device: %s (errno %s)\n", s.bytes, cudaGetErrorString(cudaGetLastError()), strerror(errno)); lfExit(1);
+    if (!s.device) {
+      DevAllocGuard guard(s.device);
+      if (devMalloc(&s.device, std::max<size_t>(s.deviceBytes, 4)) != cudaSuccess || !copyUp(s)) {
+        lfFailJob("cannot put a model.bin (" + std::to_string(s.bytes) + " bytes) on the device: " +
+                  cudaGetErrorString(cudaGetLastError()) + " (errno " + strerror(errno) + ")");
+      }
+      guard.armed = false;
     }
     if (!s.resident) { fprintf(stderr, "%s: resident int8 weights are unavailable\n", k.c_str()); lfExit(1); }
     const auto& r = s.residentRecs[e.rec];

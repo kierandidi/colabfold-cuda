@@ -184,9 +184,8 @@ def kabsch_rmsd(p, q):
     scale = max(max(abs(v) for row in p for v in row), max(abs(v) for row in q for v in row))
     if scale == 0.0:
         return 0.0
-    inv_scale = 1.0 / scale
-    ps = [[v * inv_scale for v in row] for row in p]
-    qs = [[v * inv_scale for v in row] for row in q]
+    ps = [[v / scale for v in row] for row in p]
+    qs = [[v / scale for v in row] for row in q]
     n = len(ps)
     h = [[sum(ps[t][i] * qs[t][j] for t in range(n)) for j in range(3)] for i in range(3)]
     sxx, sxy, sxz = h[0]

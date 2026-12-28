@@ -2492,6 +2492,35 @@ static int foldMain(int argc, char** argv) {
         GRID_JOIN = {};
         GRID_Q8 = {};
         fl90::GATE_OUT = {};
+        fl90::V8T_BUF = nullptr; fl90::V8T_L = fl90::V8T_T = 0; fl90::V8T_PACK = false;
+        fl90::KV16_BUF = nullptr; fl90::KV16_L = fl90::KV16_T = 0;
+        fl90::BIAS_T = false; fl90::V_SHIFT = 0.f; fl90::V_CORR = nullptr;
+        fl90::Q_PACKED = false; fl90::Q_BYTES = false;
+        FLASH_QLO = FLASH_QHI = FLASH_BIAS_ROWS = 0;
+#if LF_DIFF_ATTN80 && LF_DIFF_BSTORE80
+        diffattn80::CUR_BIAS8 = nullptr;
+        diffattn80::CUR_BIAS8_SC = nullptr;
+        diffattn80::CUR_BIAS8_STRIDE = 0;
+#endif
+#if LF_DIFF_BIAS_E8_SM89 && LF_FG2R48_L2_SM12 && LF_FG2R48_L2_SM89 && defined(LF_AF3_MAIN_TU)
+        FG2R48_BIAS_E8 = false;
+        FG2R48_BIAS_E8_RAN = false;
+#endif
+        tk90::TOK90_BIASPRE = false; tk90::TOK90_E8 = 0.f; tk90::TOK90_RAN = false;
+        tk90::TOK90_V512 = false; tk90::TOK90_VT8 = nullptr; tk90::TOK90_VT8_SCALE = 0.f;
+        tk90::TOK90_VT8_RAN = false; tk90::TOK90_QK8 = nullptr; tk90::TOK90_BIAS_E8 = false;
+        DT_PHASE = 0; DT_FORK = false; DT_FORK_PLAN = false;
+        DN_SCALED_GIVEN = nullptr; DEC_RAW_UPD = false; DEC_FUSE_LN = {};
+        DT_PRE_ON = false; DT_PRE_GN = nullptr; DT_PRE_GR = nullptr;
+        DT_DEFER_LAST = false; DT_LAST_RES = {};
+        ADALN_E8 = 0.f; ADALN_E8B = 0.f;
+        ADALN_DUAL8 = nullptr; ADALN_DUALSC = nullptr; ADALN_DUAL_DONE = false;
+        ADALN_MX = {}; ADALN_ACT_F16 = false; ADALN_ACT_BF = nullptr; ADALN_ACT_BF_INIT = nullptr;
+        ADALN_I8_OUT = ADALN_I8_OUT2 = nullptr; ADALN_I8_SC = ADALN_I8_SC2 = nullptr;
+        ADALN_I8_DONE = false; ADALN_I8_DUAL_OUT = false;
+#if LF_DIFF_CLUSTER80 && defined(LF_AF3_MAIN_TU)
+        DC_STEP_CALL = -1; DC_FORCE_REFRESH = false; DC_ROOM_OK = false;
+#endif
 #if LF_GATE_OUT_SM12
         go12::GATE_OUT12 = {};
 #endif
@@ -2516,7 +2545,8 @@ static int foldMain(int argc, char** argv) {
         tout90::FUSE_TIN16 = {};
         tout90::FUSE_GIN = {};
         tin90::LNH = {};
-        ST_PENDING = ST_FORK = false;
+        ST_PENDING = ST_FORK = ST_EAGER_LOOP = false;
+        pdlClearPack();
         SCRATCH_NS = nullptr;
         NS = 1; affinityFirstX.clear();
       }
