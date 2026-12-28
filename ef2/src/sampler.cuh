@@ -505,17 +505,15 @@ inline std::vector<std::vector<float>> sampleBatch(const Denoiser& d, const Samp
   return out;
 }
 // the template's records (pdb.template, from ef2-featurise / export_input.mjs) with these coordinates
-inline void writePdb(const std::string& templatePath, const std::string& out, const std::vector<float>& x,
-                     const std::vector<float>* bfactor = nullptr) {
+inline std::string formatPdbFromTemplate(const std::string& templatePath, const std::vector<float>& x,
+                                         const std::vector<float>* bfactor = nullptr) {
   std::ifstream in(templatePath);
   if (!in) lfFailJob("no " + templatePath + " (cpp/featurise/ef2-featurise writes it)");
-  FILE* f = openOut(out, "w");
-  std::string line;
+  std::string out, line;
   while (std::getline(in, line)) {
     if ((line.rfind("ATOM", 0) == 0 || line.rfind("HETATM", 0) == 0) && line.size() >= 66) {
       int atom = (int)lround(atof(line.substr(30, 8).c_str())) * 1000 + (int)lround(atof(line.substr(38, 8).c_str()));
       if (atom < 0 || (size_t)atom * 3 + 2 >= x.size() || (bfactor && (size_t)atom >= bfactor->size())) {
-        fclose(f);
         lfFailJob("pdb.template atom index " + std::to_string(atom) + " out of range (" + std::to_string(x.size() / 3) + ")");
       }
       char coords[64];
@@ -523,7 +521,20 @@ inline void writePdb(const std::string& templatePath, const std::string& out, co
                x[(size_t)atom * 3 + 2], bfactor ? (*bfactor)[(size_t)atom] : 0.0);
       line = line.substr(0, 30) + coords + line.substr(66);
     }
-    fprintf(f, "%s\n", line.c_str());
+    out += line;
+    out += '\n';
+  }
+  return out;
+}
+
+inline void writePdb(const std::string& templatePath, const std::string& out, const std::vector<float>& x,
+                     const std::vector<float>* bfactor = nullptr) {
+  const std::string text = formatPdbFromTemplate(templatePath, x, bfactor);
+  FILE* f = openOut(out, "w");
+  if (!text.empty() && fwrite(text.data(), 1, text.size(), f) != text.size()) {
+    int err = errno;
+    fclose(f);
+    lfFailJob("cannot write " + out + ": " + strerror(err));
   }
   closeOut(f, out);
 }
@@ -571,5 +582,6 @@ inline void writeStructure(const std::string& dir, const std::string& out, const
   if (!cifPath(out)) { writePdb(dir + "/pdb.template", out, x, &bfactor); return; }
   auto atoms = structureAtoms(dir, ft);
   try { writeCif(out, x, bfactor.data(), atoms, pdbLinks(dir + "/pdb.template")); }   // (a file it cannot write: named, and the job ends - #6)
+  catch (const JobFailure&) { throw; }
   catch (const std::exception& e) { lfFailJob(std::string("Error: ") + e.what()); }
 }

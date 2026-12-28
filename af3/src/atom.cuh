@@ -2962,7 +2962,8 @@ inline EncoderOut prepareEncoder(const std::string& E, const std::string& refPre
   size_t qRows = (size_t)sh.subsets * sh.queries, kRows = (size_t)sh.subsets * sh.keys;
   Gather t2q = gatherOf("batch.tokenAtomsToQueries"), q2k = gatherOf("batch.queriesToKeys");
   if ((size_t)t2q.count != qRows || (size_t)q2k.count != kRows) {
-    fprintf(stderr, "atom gathers %d/%d against %zu/%zu rows\n", t2q.count, q2k.count, qRows, kRows); lfExit(1);
+    lfFailJob("atom gathers " + std::to_string(t2q.count) + "/" + std::to_string(q2k.count) +
+              " against " + std::to_string(qRows) + "/" + std::to_string(kRows) + " rows");
   }
   float* cond = perAtomConditioning(refPrefix, (int)atoms);
   o.qCond = scratch<float>(E + ".qCond", qRows * C);
@@ -3128,7 +3129,8 @@ __global__ void __launch_bounds__(128, 8) chiralGradK(const float* __restrict__ 
       b0[j] = q0 - q1; b1[j] = q2 - q1; b2[j] = q3 - q2;
     }
     double val = improperDihedralB(b0, b1, b2) - ideal;
-    double mid = __shfl_sync(~0u, val, 3, 4);
+    const unsigned m4 = 0xfu << (threadIdx.x & 28);
+    double mid = __shfl_sync(m4, val, 3, 4);
     if (a < 3) {
       // (the angle's change taken the short way round: atan2 jumps by 2 pi at 180 degrees)
       double derivative = 2 * mid * remainder(val - mid, 6.283185307179586) * invStep;
@@ -3227,10 +3229,10 @@ inline void encoderStep(const std::string& E, EncoderOut& o, const float* atomPo
   } else if (atomPositions) {
     // the start, the positions (and optional chirality gradients) gathered to queries, their three-row projections,
     // the query mask and the add, in one pass (a K = 3 GEMM wrote its whole output at a fraction of the bandwidth)
-    if (lenW(E + ".atomPositionsToFeatures") != (size_t)3 * C) { fprintf(stderr, "encoder: positions projection is not 3 x C\n"); lfExit(1); }
+    if (lenW(E + ".atomPositionsToFeatures") != (size_t)3 * C) lfFailJob("encoder: positions projection is not 3 x C");
     float* grads = nullptr;
     if (chiral) {
-      if (!M.has("chiral.centers")) { fprintf(stderr, "this bundle reads chirality centres the input lacks: export it again\n"); lfExit(1); }
+      if (!M.has("chiral.centers")) lfFailJob("this bundle reads chirality centres the input lacks: export it again");
       const Chirality& ch = chirality(atoms);
       grads = scratch<float>("enc.chiralGrads", atoms * NS * 3);
       if (CHIRALITY.ns < NS) {
@@ -3497,8 +3499,8 @@ inline float* buildTargetFeat(const std::string& plmOut = {}) {
       esm = Fdev("batch.esmEmbeddings"); E = (int)(M.len("batch.esmEmbeddings") / tokens);
     } else {
       // ESM2 3B here (plm/esm2.cuh): each protein chain alone, its rows gathered onto the tokens, zeros elsewhere
-      if (!M.has("esm.ids")) { fprintf(stderr, "chai-1 reads ESM2 embeddings: the input has neither them nor esm.ids\n"); lfExit(1); }
-      if (!M.has("e/esm2/embed/weights")) { fprintf(stderr, "chai-1 reads ESM2: give af3 --esm-weights=<a directory holding af3-any-model's lm/esm2.bin.zst>\n"); lfExit(1); }
+      if (!M.has("esm.ids")) lfFailJob("chai-1 reads ESM2 embeddings: the input has neither them nor esm.ids");
+      if (!M.has("e/esm2/embed/weights")) lfFailJob("chai-1 reads ESM2: give af3 --esm-weights=<a directory holding af3-any-model's lm/esm2.bin.zst>");
       esm = esmEmbeddings(tokens, E, plmOut);
     }
     linear<float, float>(esm, feat, tokens, E, C, P + "esmWeights", false, 1.f);

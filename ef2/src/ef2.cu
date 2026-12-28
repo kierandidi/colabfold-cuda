@@ -226,14 +226,19 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
   ef2tr12::OVF_HOLD = check || hasMsaEncoder() || !parcaeRecycle();
 #endif
   bool split = false;
+  bool tight = (size_t)T * T * C * 4 > ((size_t)128 << 20);
   float *hidden = nullptr, *lmZ = nullptr, *sInputs = nullptr, *zi = nullptr, *z = nullptr;
   bool zOwned = false;
   float *ziRows = nullptr, *ziCols = nullptr, *sTok = nullptr, *xd = nullptr;
   struct FreeAll {
     float **a, **b, **c, **d, **e, **f, **g, **h, **i;
     bool* eOwned;
+    bool* tight;
     ~FreeAll() {
       FRAME_HOOK = nullptr;
+      TAP().drainNoThrow();
+      EF2_PASS_MSA = nullptr;
+      ZINIT_STREAM = {};
       bool any = false;
       for (float** p : {a, b, c, d, f, g, h, i}) any |= (*p != nullptr);
       any |= (*eOwned && *e != nullptr);
@@ -242,8 +247,9 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
         if (*p) { cudaFree(*p); *p = nullptr; }
       }
       if (*eOwned && *e) { cudaFree(*e); *e = nullptr; *eOwned = false; }
+      if (*tight) releaseScratch();
     }
-  } freeAll{&hidden, &lmZ, &sInputs, &zi, &z, &ziRows, &ziCols, &sTok, &xd, &zOwned};
+  } freeAll{&hidden, &lmZ, &sInputs, &zi, &z, &ziRows, &ziCols, &sTok, &xd, &zOwned, &tight};
   EF2_ZS = nullptr; EF2_QLO = EF2_QROWS = 0; EF2_SPLIT = false;
   EF2_MG_SINPUTS = nullptr; EF2_MG_SI = 0; EF2_PASS_MSA = nullptr; EF2_ZI16 = nullptr;
   bool splitCleaned = false;
@@ -262,7 +268,6 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
     decltype(cleanupSplit)& fn;
     ~SplitGuard() { fn(); }
   } splitGuard{cleanupSplit};
-  bool tight = (size_t)T * T * C * 4 > ((size_t)128 << 20);
   std::chrono::steady_clock::time_point t0;
   INT8_HELD = M.has("meta/msaBlocks") && M.meta("meta/msaBlocks") > 0;      // (int8Fast's rule, for the shared kernels that ask int8Asked themselves)
   if (loadPair) {
@@ -450,7 +455,7 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
   // killed the process - "cannot put a model.bin on the device" - whenever room was short and the upload slow)
   // (several GPUs fold once and always give it back: 23,000 tokens on 8 x 80 GB ran out 0.13 GB short with it held)
   if (!warm && (towerCodes || !TOWER_W8_MEM.empty()) &&
-      (split || towerLent || TOWER_W8_BYTES > copyAllowance || !roomFor(3 * (size_t)T * T * e.pair * 4, { "tower.w16" }))) {
+      (split || towerLent || TOWER_W8_BYTES > copyAllowance || !roomFor(3 * (size_t)T * T * e.pair * 4, { "tower.w16", "tower.w32" }))) {
     releaseScratch({ "tower.", "esmc." });
     if (!streamZ) releaseScratch({ "shim." });     // (a streamed z_init reads shim.tokens later)
     // Rebuild the FP8 projections on demand, keeping the precision decision across served jobs.
@@ -598,6 +603,7 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
   mem("trunk");
   if (zi) { CK(cudaFree(zi)); zi = nullptr; }
   for (float** p : { &ziRows, &ziCols, &sTok }) if (*p) { CK(cudaFree(*p)); *p = nullptr; }
+  ZINIT_STREAM = {};
   if (tight) releaseScratch();
   }
   if (o.saveEmbeddings && !warm) {
@@ -618,12 +624,13 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
   std::vector<float> contacts;
   struct ContactTapGuard {                       // (from the contact map's offer to the drain after the sampler, a failure included)
     bool active = false;
-    ~ContactTapGuard() noexcept { if (active) try { TAP().drain(); } catch (...) {} }
+    ~ContactTapGuard() noexcept { if (active) TAP().drainNoThrow(); }
   } contactTapGuard{!FRAMES_DIR.empty() && !warm};
   // (a map is made where it is read: the full confidences file, or a tapped frame. --confidence=summary has none - CODEX)
   const bool givenBins = M.has("contact_bins") && (!noConfidence || !FRAMES_DIR.empty());
   const bool haveBins = givenBins && (opts.confidenceMode == lf::ConfidenceMode::Full || !FRAMES_DIR.empty());
-  if (!warm && (givenBins || opts.distogram || opts.distogramProbs)) {
+  const bool saveDisto = out != "/dev/null" && (opts.distogram || opts.distogramProbs);
+  if (!warm && (givenBins || saveDisto)) {
     const int bins = (int)dimOf("f/distogram/weights", 1);
     if (givenBins && (int)M.meta("meta/contactBinsFor") != bins) {
       fprintf(stderr, "the input's contact bins were counted for a %d-bin distogram and this one has %d\n",
@@ -634,16 +641,20 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
       if (tight) releaseScratch();
       return 1;
     }
-    if (haveBins || opts.distogram || opts.distogramProbs) {
+    if (haveBins || saveDisto) {
     size_t P = (size_t)T * T;
     // The projection already visits the pairs in order. On several GPUs rank 0 reads each share in turn.
     // --distogram-logits: the logits as <stem>_distogram_logits.npy; --save-distogram: their softmax over the bins as
     // <stem>_distogram.npy (cf-af3's and cf-af2's file) - either or both, streamed a block of whole pairs at a time
     std::string path, probsPath;
     FILE* logits = nullptr; FILE* probFile = nullptr;
+    struct PendingFiles {
+      FILE *&a, *&b;
+      ~PendingFiles() { if (a) { fclose(a); a = nullptr; } if (b) { fclose(b); b = nullptr; } }
+    } pendingFiles{logits, probFile};
     std::vector<float> block;
     std::function<void(const float*, size_t)> save;
-    if (opts.distogram || opts.distogramProbs) {
+    if (saveDisto) {
       if (opts.distogram) path = confidenceStem(out) + "_distogram_logits.npy";
       if (opts.distogramProbs) probsPath = confidenceStem(out) + "_distogram.npy";
       if (mg::RANK == 0 && opts.distogram) logits = openNpy(path, {(size_t)T, (size_t)T, (size_t)bins});
@@ -712,8 +723,8 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
     }
     if (probs) contacts = download(probs, P);
     }
-    if (logits) closeNpy(logits, path);
-    if (probFile) closeNpy(probFile, probsPath);
+    if (logits) { FILE* lf = logits; logits = nullptr; closeNpy(lf, path); }
+    if (probFile) { FILE* pf = probFile; probFile = nullptr; closeNpy(pf, probsPath); }
     }
     if (tight) releaseScratch();
   }
@@ -770,16 +781,17 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
     ~FrameHookGuard() noexcept {
       if (!active) return;
       FRAME_HOOK = nullptr;
-      try { TAP().drain(); } catch (...) {}
+      TAP().drainNoThrow();
     }
   } frameGuard{!FRAMES_DIR.empty() && !warm};
   if (!FRAMES_DIR.empty() && !warm) {
     frameMask = download(dn.atoms.ctx.mask, A);
     TAP().reserve(64, (size_t)A * 12);
-    FRAME_HOOK = [&, A](const float* dd, int step, int steps) {
+    const std::string tplPath = o.dir + "/pdb.template";
+    FRAME_HOOK = [&, A, tplPath](const float* dd, int step, int steps) {
       char name[64]; snprintf(name, sizeof name, "/frame-%04d-%04d.pdb", step, steps);
       std::string path = FRAMES_DIR + name;
-      TAP().offer({{dd, (size_t)A * 12}}, [&, A, path](const char* host, const std::vector<size_t>&) {
+      TAP().offer({{dd, (size_t)A * 12}}, [&, A, path, tplPath](const char* host, const std::vector<size_t>&) {
         const float* x = (const float*)host;
         std::vector<double> pts; std::vector<int> live;
         for (int a = 0; a < A; ++a) if (frameMask[a] > 0) { live.push_back(a); for (int k = 0; k < 3; ++k) pts.push_back(x[a * 3 + k]); }
@@ -794,12 +806,11 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
           for (int k = 0; k < 3; ++k) moved[live[q] * 3 + k] = (float)(R[k * 3] * p[0] + R[k * 3 + 1] * p[1] + R[k * 3 + 2] * p[2] + frameCentre[k]);
         }
         // The tap has one writer. The fold reads its status after drain().
-        const auto tmp = path + ".tmp";
         const bool prev = lfdone::failThrows;
         lfdone::failThrows = true;
         try {
-          writePdb(o.dir + "/pdb.template", tmp, moved);
-          if (rename(tmp.c_str(), path.c_str())) throw std::runtime_error("cannot publish " + path);
+          const std::string pdb = formatPdbFromTemplate(tplPath, moved);
+          if (!writeWhole(path, pdb.data(), pdb.size())) writeFailed = true;
         } catch (const std::exception& e) {
           fprintf(stderr, "Error: %s\n", e.what());
           writeFailed = true;
@@ -878,8 +889,10 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
   auto snapshot = [&]() {
     if (NSAMP == 1 || !pairBytes) return;
     if (snapHave < pairBytes) {
-      if (snap) { if (snapPinned) CK(lfFreeHost(snap)); else free(snap); }
-      snap = nullptr; snapHave = 0;     // (a growth that fails leaves none, and the next job asks again - CODEX)
+      if (snap) {
+        if (snapPinned) CK(lfFreeHost(snap)); else free(snap);
+        snap = nullptr; snapHave = 0; snapPinned = false;     // (a growth that fails leaves none, and the next job asks again - CODEX)
+      }
       snapPinned = lfMallocHost((char**)&snap, pairBytes) == cudaSuccess;   // (pinned for the copies' speed)
       if (!snapPinned) { cudaGetLastError(); snap = malloc(pairBytes); }
       if (!snap) {
@@ -974,7 +987,8 @@ static int foldInput(const Opts& o, bool warm, size_t residentLimit = 0) {
       writeStructure(o.dir, native(out), coords, bf, outFt);
       writeConfidences(native(out), T, conf, contactText, outFt, NSAMP > 1 ? native(sampleOut(best)) : "", detail);
     }
-  } catch (const std::exception& e) { lfFailJob(std::string("Error: ") + e.what()); }
+  } catch (const JobFailure&) { throw; }
+  catch (const std::exception& e) { lfFailJob(std::string("Error: ") + e.what()); }
   }
   }
   if (!external && !writeFailed && !stagedOutput(opts.confidenceMode)) say("-> %s\n", out.c_str());
@@ -1159,6 +1173,7 @@ static int foldMain(int argc, char** argv) {
   struct Warm { std::thread t[3]; void join() { for (auto& x : t) if (x.joinable()) x.join(); } ~Warm() { join(); } } cublasWarm;
   for (int part = 0; part < (ccMajor() >= 8 ? 3 : 2); ++part) cublasWarm.t[part] = std::thread(warm, part);      // (the third is bf16's: Ampere on)
   auto tCtx = std::chrono::steady_clock::now();
+  const bool serverPasses = (passes > 0);
   passes = resolvedDefaultPasses(passes, defaults, parcaeRecycle(), RUN_DEFAULT_PASSES);
   if (savePlm && (mg::WORLD > 1 || !serveDir.empty() || out == "/dev/null")) {
     fprintf(stderr, "--save-plm-embeddings requires one local ESMFold2 job\n");
@@ -1264,7 +1279,7 @@ static int foldMain(int argc, char** argv) {
           return 1;
         }
       }
-      if (jobDefaults && !jobPasses) j.passes = resolvedDefaultPasses(0, true, parcaeRecycle(), RUN_DEFAULT_PASSES);
+      if (jobDefaults && !jobPasses && !serverPasses) j.passes = resolvedDefaultPasses(0, true, parcaeRecycle(), RUN_DEFAULT_PASSES);
       if (!j.loadPairPath.empty() && (j.saveEmbeddings || j.embeddingsOnly)) { fprintf(stderr, "--load-pair-embedding cannot be combined with --save-embeddings or --embeddings-only\n"); return 1; }
       if (j.saveEmbeddings && (!FRAMES_DIR.empty() || outStem(j.out) == "/dev/null")) { fprintf(stderr, "embedding export requires an output prefix and no --frames\n"); return 1; }
       if (j.embeddingsOnly && j.options.confidenceMode != lf::ConfidenceMode::Full) {

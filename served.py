@@ -62,13 +62,100 @@ def split(flags, port):
     return inputs, fold
 
 
+def _split_ext(path):
+    lower = path.lower()
+    if lower.endswith((".pdb", ".cif")):
+        return path[:-4], path[-4:]
+    return path, ".pdb"
+
+
+def _cif_tokenize(line):
+    toks, i, n = [], 0, len(line)
+    while i < n:
+        while i < n and line[i].isspace():
+            i += 1
+        if i >= n or line[i] == "#":
+            break
+        if line[i] in ("'", '"'):
+            q = line[i]
+            i += 1
+            start = i
+            while i < n:
+                if line[i] == q and (i + 1 == n or line[i + 1].isspace()):
+                    break
+                i += 1
+            toks.append(line[start:i])
+            if i < n and line[i] == q:
+                i += 1
+        else:
+            start = i
+            while i < n and not line[i].isspace():
+                i += 1
+            toks.append(line[start:i])
+    return toks
+
+
+def _cif_atoms(path):
+    out, cols = [], []
+    in_loop = False
+    with open(path) as f:
+        for raw in f:
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                if in_loop and out:
+                    break
+                in_loop = False
+                cols = []
+                continue
+            if line == "loop_":
+                if in_loop and out:
+                    break
+                in_loop = True
+                cols = []
+                continue
+            if in_loop and line.startswith("_atom_site."):
+                cols.append(line[len("_atom_site."):])
+                continue
+            if in_loop and cols:
+                if line.startswith(("_", "data_", "save_")):
+                    if out:
+                        break
+                    in_loop = False
+                    cols = []
+                    continue
+                toks = _cif_tokenize(line)
+                if len(toks) < len(cols):
+                    continue
+                row = dict(zip(cols, toks))
+                if row.get("group_PDB") not in ("ATOM", "HETATM", None):
+                    continue
+                for col in ("Cartn_x", "Cartn_y", "Cartn_z"):
+                    if col not in row:
+                        raise ValueError(f"missing _atom_site.{col} column in {path}")
+                key = (row.get("label_atom_id", row.get("auth_atom_id", "")),
+                       row.get("label_comp_id", row.get("auth_comp_id", "")),
+                       row.get("label_asym_id", row.get("auth_asym_id", "")),
+                       row.get("auth_seq_id", row.get("label_seq_id", "")))
+                x, y, z = float(row["Cartn_x"]), float(row["Cartn_y"]), float(row["Cartn_z"])
+                if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(z)):
+                    raise ValueError(f"non-finite coordinate in {path}")
+                out.append((key, x, y, z))
+    return out
+
+
 def atoms(pdb):
+    if pdb.lower().endswith(".cif"):
+        return _cif_atoms(pdb)
     out = []
     with open(pdb) as f:
         for line in f:
             if line.startswith(("ATOM", "HETATM")):
                 out.append((line[12:27], float(line[30:38]), float(line[38:46]), float(line[46:54])))
     return out
+
+
+def _reject_nonfinite(tok):
+    raise ValueError(f"non-finite JSON constant {tok!r}")
 
 
 def compare(cold, warm):
@@ -96,14 +183,17 @@ def same_bytes(left, right):
                 return True
 
 
-def check_outputs(port, flags, cold, out):
+def check_outputs(port, flags, cold, out, server_flags=()):
     """Check the main fold and every requested sample against the cold fold in both modes."""
     problems = []
+    cold_stem, cold_ext = _split_ext(cold)
+    out_stem, out_ext = _split_ext(out)
 
-    def structure(suffix):
+    def structure(suffix, warm_suffix=None):
+        ws = suffix if warm_suffix is None else warm_suffix
         try:
-            got = compare(cold[:-4] + suffix, out[:-4] + suffix)
-        except (OSError, ValueError) as e:
+            got = compare(cold_stem + suffix, out_stem + ws)
+        except (OSError, ValueError, KeyError) as e:
             got = str(e)
         if isinstance(got, str):
             problems.append(f"{suffix}: {got}")
@@ -115,23 +205,38 @@ def check_outputs(port, flags, cold, out):
         return detail
 
     def identical(suffix):
+        left, right = cold_stem + suffix, out_stem + suffix
         try:
-            if not same_bytes(cold[:-4] + suffix, out[:-4] + suffix):
+            same = same_bytes(left, right)
+            if suffix.endswith(".json"):
+                with open(left, "r", encoding="utf-8") as a:
+                    json.load(a, parse_constant=_reject_nonfinite)
+                if not same:
+                    with open(right, "r", encoding="utf-8") as b:
+                        json.load(b, parse_constant=_reject_nonfinite)
+            if not same:
                 problems.append(f"{suffix} differs from its cold fold")
-        except OSError as e:
+        except (OSError, ValueError) as e:
             problems.append(f"{suffix}: {e}")
 
-    def expected_seeds():
-        seeds, job = None, None
-        for f in flags:
+    def scope_seeds(scope):
+        seed_list, single_seed, job = None, None, None
+        for f in scope:
             if f.startswith("--seeds="):
-                seeds = [int(s) for s in f.split("=", 1)[1].split(",") if s.strip()]
+                seed_list = [int(s) for s in f.split("=", 1)[1].split(",") if s.strip()]
             elif f.startswith("--seed="):
-                seeds = [int(f.split("=", 1)[1])]
+                single_seed = [int(f.split("=", 1)[1])]
             elif f.startswith("--job="):
                 job = f.split("=", 1)[1]
+        return (seed_list if seed_list is not None else single_seed), job
+
+    def expected_seeds():
         if port != "af3":
             return [None]
+        job_seeds, job = scope_seeds(flags)
+        srv_seeds, srv_job = scope_seeds(server_flags)
+        seeds = job_seeds if job_seeds is not None else srv_seeds
+        job = job or srv_job
         if seeds is not None:
             return seeds or [42]
         if job and job.lower().endswith(".json"):
@@ -148,10 +253,25 @@ def check_outputs(port, flags, cold, out):
                 problems.append(f"--job={job}: {e}")
         return [42]
 
-    detail = structure(".pdb")
-    options = dict(f.split("=", 1) for f in flags if f.startswith("--") and "=" in f)
-    samples = int(options.get("--samples", 1))
+    def expected_samples(all_flags, options):
+        if "--samples" in options:
+            return int(options["--samples"])
+        if port == "af3":
+            if "--af3-defaults" in all_flags:
+                return 5
+            if "--defaults" in all_flags:
+                fam = (options.get("--family") or options.get("--model") or "").lower()
+                return 1 if fam in ("boltz2", "boltz-2") else 5
+        return 1
+
+    detail = structure(cold_ext, out_ext)
+    all_flags = [*server_flags, *flags]
+    options = dict(f.split("=", 1) for f in all_flags if f.startswith("--") and "=" in f)
+    samples = expected_samples(all_flags, options)
     seeds = expected_seeds()
+    for suffix in ("_confidences.json", "_summary_confidences.json"):
+        if os.path.exists(cold_stem + suffix):
+            identical(suffix)
     # BioEmu2's gate compares the first sample only, written directly to --out.
     # AF3 writes numbered files when seeds > 1 OR samples > 1 (af3/src/af3.cu); EF2 when samples > 1.
     if port != "bioemu2" and (len(seeds) > 1 or samples > 1):
@@ -162,12 +282,12 @@ def check_outputs(port, flags, cold, out):
             prefix = f"_seed{seed}" if len(seeds) > 1 else ""
             for k in range(samples):
                 stem = f"{prefix}_sample{k}"
-                structure(stem + ".pdb")
+                structure(stem + cold_ext, stem + out_ext)
                 if confidence == "full":
                     identical(stem + "_confidences.json")
                 if confidence != "none":
                     identical(stem + "_summary_confidences.json")
-    if "--affinity" in options or os.path.exists(cold[:-4] + "_affinity.json"):
+    if "--affinity" in options or os.path.exists(cold_stem + "_affinity.json"):
         identical("_affinity.json")
         if not problems:
             detail += "  affinity identical"
@@ -211,7 +331,8 @@ def served(port, server, cases, tmp, startup_timeout=300):
                 time.sleep(0.05)
             order = list(cases) + [cases[0]]                  # ...and the first again, after everything else
             for k, (name, featurise, fold, cold) in enumerate(order):
-                out = os.path.join(root, f"{name}-{k}.pdb")
+                ext = _split_ext(cold)[1]
+                out = os.path.join(root, f"{name}-{k}{ext}")
                 job = os.path.join(jobs, f"{k:03d}")
                 with open(job + ".tmp", "w") as f:
                     f.write("\n".join([os.path.join(root, name), f"--out={out}", *fold]) + "\n")
@@ -235,7 +356,7 @@ def served(port, server, cases, tmp, startup_timeout=300):
                     problems.append(f"{name} (served #{k + 1}): exit {code}: {said.strip()[-300:]}")
                     print(f"  served #{k + 1:<2d} {name:24s} FAILED", flush=True)
                     continue
-                detail, errors = check_outputs(port, [*server[1:], *featurise, *fold], cold, out)
+                detail, errors = check_outputs(port, [*featurise, *fold], cold, out, server_flags=server[1:])
                 print(f"  served #{k + 1:<2d} {name:24s} against its cold fold: "
                       + (f"FAILED: {errors[0]}" if errors else f"{detail}  ok"), flush=True)
                 if errors:
@@ -270,7 +391,8 @@ def batched(port, command, cases, tmp):
     for name, flags, cold in cases:
         if not os.path.exists(cold):
             return [f"{name}: no cold fold at {cold} (run the folds arm first)"]
-        lines.append(shlex.join([os.path.join(root, name + ".pdb"), *flags]))
+        ext = _split_ext(cold)[1]
+        lines.append(shlex.join([os.path.join(root, name + ext), *flags]))
     broken = len(lines) // 2 + 1                         # (its line number in the file, counted from 1)
     unreadable = os.path.join(root, "unreadable.pdb")
     lines.insert(broken - 1, shlex.join([unreadable, f"--job={os.path.join(root, 'no-such-job.json')}"]))
@@ -285,12 +407,13 @@ def batched(port, command, cases, tmp):
     if os.path.exists(unreadable):
         problems.append(f"the unreadable line {broken} wrote {unreadable}")
     for name, flags, cold in cases:
-        out = os.path.join(root, name + ".pdb")
+        ext = _split_ext(cold)[1]
+        out = os.path.join(root, name + ext)
         if not os.path.exists(out):
             problems.append(f"{name} (batched): no fold")
             print(f"  batched {name:24s} FAILED", flush=True)
             continue
-        detail, errors = check_outputs(port, [*command[1:], *flags], cold, out)
+        detail, errors = check_outputs(port, flags, cold, out, server_flags=command[1:])
         print(f"  batched {name:24s} against its cold fold: "
               + (f"FAILED: {errors[0]}" if errors else f"{detail}  ok"), flush=True)
         problems.extend(f"{name} (batched): {e}" for e in errors)

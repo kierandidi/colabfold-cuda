@@ -5,8 +5,10 @@
 #include <cublasLt.h>
 #include <cuda_bf16.h>
 #include "pair16.h"
+#include <cctype>
 #include <cerrno>
 #include <charconv>
+#include <climits>
 #include <stdexcept>
 #include <dirent.h>
 #include <dlfcn.h>
@@ -190,6 +192,16 @@ inline cudaGraph_t lfCaptureJobGraph(cudaStream_t stream, Body body) {
   return graph;
 }
 
+template <class T>
+struct ScopedSet {
+  T& ref;
+  T prev;
+  ScopedSet(T& r, T val) : ref(r), prev(std::move(r)) { ref = std::move(val); }
+  ~ScopedSet() { ref = std::move(prev); }
+  ScopedSet(const ScopedSet&) = delete;
+  ScopedSet& operator=(const ScopedSet&) = delete;
+};
+
 // Recoverable per-job failure: inside --serve (lfdone::path set), throw so the server cleans up the
 // job, writes its .done with `code`, and stays up for the next job; in a cold run, print and exit.
 struct JobFailure : std::runtime_error {
@@ -200,6 +212,12 @@ struct JobFailure : std::runtime_error {
   if (lfdone::failThrows || !lfdone::path.empty()) throw JobFailure(msg, code);
   fprintf(stderr, "%s\n", msg.c_str());
   lfExit(code);
+}
+template<class Fold> inline int runServedJob(Fold&& fold) {
+  try { return fold(); }
+  catch (const JobFailure& e) { fprintf(stderr, "%s\n", e.what()); return e.code; }
+  catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); return 1; }
+  catch (...) { fprintf(stderr, "Error: unhandled exception in served job\n"); return 1; }
 }
 
 // a file a fold writes its results to, or a sentence naming it and the job's end (colabfold-cuda#6: an unchecked fopen
@@ -1617,8 +1635,8 @@ struct Model {
   // drop a directory's entries, its mapping and its device copy (one input of a batch, done);
   // returns the names it held so the caches keyed on them can be cleared too
   std::vector<std::string> unload(int seg) {
+    if (seg < 0 || (size_t)seg >= segs.size()) return {};
     std::vector<std::string> names;
-    if (seg < 0) return names;
     for (size_t si = (size_t)seg; si < segs.size(); ++si) if (!segs[si].residentRecs.empty()) {
       waitUploads();
       for (auto& f : residentForgetHooks) f();
@@ -1700,7 +1718,7 @@ struct Model {
   static const float* mapped(Segment& s) {
     if (!s.data) {
       void* p = mmap(nullptr, std::max<size_t>(s.bytes, 1), PROT_READ, MAP_PRIVATE, s.fd, 0);
-      if (p == MAP_FAILED) { fprintf(stderr, "cannot map a model.bin (%zu bytes)\n", s.bytes); lfExit(1); }
+      if (p == MAP_FAILED) lfFailJob("cannot map a model.bin (" + std::to_string(s.bytes) + " bytes)");
       s.data = (const float*)p;
     }
     return s.data;
@@ -1714,11 +1732,24 @@ struct Model {
       return true;
     }
     const size_t CH = (size_t)8 << 20; const int NB = 3, THREADS = 3;
-    char* stage[NB]; cudaEvent_t ev[NB]; cudaStream_t st;
+    char* stage[NB] = {}; cudaEvent_t ev[NB] = {}; cudaStream_t st = nullptr;
+    bool synced = false;
+    struct CopyUpCleanup {
+      char** stage; cudaEvent_t* ev; cudaStream_t& st; bool& synced; int nb;
+      ~CopyUpCleanup() {
+        if (st && !synced) cudaStreamSynchronize(st);
+        for (int b = 0; b < nb; ++b) {
+          if (stage[b]) lfFreeHost(stage[b]);
+          if (ev[b]) cudaEventDestroy(ev[b]);
+        }
+        if (st) cudaStreamDestroy(st);
+      }
+    } cleanup{stage, ev, st, synced, NB};
     if (cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) != cudaSuccess) return false;
-    for (int b = 0; b < NB; ++b)
-      if (cudaHostAlloc(&stage[b], CH, cudaHostAllocDefault) != cudaSuccess ||
-          cudaEventCreateWithFlags(&ev[b], cudaEventDisableTiming) != cudaSuccess) return false;
+    for (int b = 0; b < NB; ++b) {
+      if (cudaHostAlloc(&stage[b], CH, cudaHostAllocDefault) != cudaSuccess) { stage[b] = nullptr; return false; }
+      if (cudaEventCreateWithFlags(&ev[b], cudaEventDisableTiming) != cudaSuccess) { ev[b] = nullptr; return false; }
+    }
     const char* src = (const char*)s.data; char* dst = (char*)s.device;     // (src: only if already mapped)
     // (the readers take the file's number, not the segment: a [=] of a reference copies all it refers to, its runs too, for
     // every piece - while another thread may be adding to it)
@@ -1762,8 +1793,7 @@ struct Model {
       if (cudaEventRecord(ev[b], st) != cudaSuccess) return false;
     }
     bool ok = cudaStreamSynchronize(st) == cudaSuccess;
-    for (int b = 0; b < NB; ++b) { lfFreeHost(stage[b]); cudaEventDestroy(ev[b]); }
-    cudaStreamDestroy(st);
+    synced = true;
     return ok;
   }
   // the device copy of an entry: one allocation and one copy per file
@@ -1772,7 +1802,9 @@ struct Model {
     Segment& s = segs[e.seg];
     if (!s.device) {
       if (devMalloc(&s.device, std::max<size_t>(s.deviceBytes, 4)) != cudaSuccess || !copyUp(s)) {
-        fprintf(stderr, "cannot put a model.bin (%zu bytes) on the device: %s (errno %s)\n", s.bytes, cudaGetErrorString(cudaGetLastError()), strerror(errno)); lfExit(1);
+        if (s.device) { lfFree(s.device); s.device = nullptr; }
+        lfFailJob("cannot put a model.bin (" + std::to_string(s.bytes) + " bytes) on the device: " +
+                  cudaGetErrorString(cudaGetLastError()) + " (errno " + strerror(errno) + ")");
       }
     }
     if (e.devOffset == DROPPED) { fprintf(stderr, "%s: its f32 device copy was dropped (read its f16 mirror)\n", k.c_str()); lfExit(1); }
@@ -1856,7 +1888,7 @@ struct Model {
   bool has(const std::string& k) const { return index.count(k) > 0; }
   const Entry& at(const std::string& k) const {
     auto it = index.find(k);
-    if (it == index.end()) { fprintf(stderr, "model has no %s\n", k.c_str()); lfExit(1); }
+    if (it == index.end()) lfFailJob("model has no " + k);
     return it->second;
   }
   double meta(const std::string& k) const { return at(k).value; }
@@ -3977,10 +4009,12 @@ struct AsyncTap {
     int fit = 0; for (auto& sl : slots) fit += sl.cap >= bytes;
     for (auto& sl : slots) if (sl.cap < bytes && fit < count) {
       CK(lfFree(sl.dev)); CK(lfFreeHost(sl.host));
-      CK(devMalloc(&sl.dev, bytes)); CK(lfMallocHost(&sl.host, bytes)); sl.cap = bytes; ++fit;
+      CK(devMalloc(&sl.dev, bytes)); CK(cudaMemsetAsync(sl.dev, 0, bytes, STREAM));
+      CK(lfMallocHost(&sl.host, bytes)); sl.cap = bytes; ++fit;
     }
     for (; fit < count; ++fit) {
-      Slot sl; CK(devMalloc(&sl.dev, bytes)); CK(lfMallocHost(&sl.host, bytes)); sl.cap = bytes;
+      Slot sl; CK(devMalloc(&sl.dev, bytes)); CK(cudaMemsetAsync(sl.dev, 0, bytes, STREAM));
+      CK(lfMallocHost(&sl.host, bytes)); sl.cap = bytes;
       CK(cudaEventCreateWithFlags(&sl.ready, cudaEventDisableTiming)); CK(cudaEventCreateWithFlags(&sl.copied, cudaEventDisableTiming));
       slots.push_back(sl);
     }
@@ -4039,13 +4073,27 @@ struct AsyncTap {
   // one large fold's taps - 0.75 GB device and pinned host after 3000 residues and 20 recycles - into every job after
   // it, and small ones are kept because pinning costs ~0.8 ms a MB to redo
   void shrink(size_t keep) {
-    drain();
-    size_t held = 0; for (auto& sl : slots) held += sl.cap;
-    if (held <= keep) return;
-    for (auto& sl : slots) {
-      CK(lfFree(sl.dev)); CK(lfFreeHost(sl.host)); CK(cudaEventDestroy(sl.ready)); CK(cudaEventDestroy(sl.copied));
+    std::exception_ptr err;
+    {
+      std::unique_lock<std::mutex> lock(mu);
+      cv.wait(lock, [this] { return pending == 0; });
+      err = error;
+      error = nullptr;
     }
-    slots.clear();
+    size_t held = 0; for (auto& sl : slots) held += sl.cap;
+    if (held > keep) {
+      for (auto& sl : slots) {
+        CK(lfFree(sl.dev)); CK(lfFreeHost(sl.host)); CK(cudaEventDestroy(sl.ready)); CK(cudaEventDestroy(sl.copied));
+      }
+      slots.clear();
+    }
+    propagateError(err);
+  }
+  // Wait for every offered job without throwing (safe from RAII destructors).
+  void drainNoThrow() {
+    std::unique_lock<std::mutex> lock(mu);
+    cv.wait(lock, [this] { return pending == 0; });
+    error = nullptr;
   }
   // every offered job handed over (the end of a fold, before its outputs are declared written)
   void drain() {
@@ -4110,6 +4158,10 @@ inline bool framesDirReady(const std::string& dir) {
   struct stat st;
   if (stat(dir.c_str(), &st) || !S_ISDIR(st.st_mode)) {
     fprintf(stderr, "--frames=%s: not a directory, and one cannot be made there\n", dir.c_str());
+    return false;
+  }
+  if (access(dir.c_str(), W_OK | X_OK) != 0) {
+    fprintf(stderr, "--frames=%s: directory is not writable (%s)\n", dir.c_str(), strerror(errno));
     return false;
   }
   return true;

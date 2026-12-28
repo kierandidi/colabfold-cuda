@@ -16,9 +16,9 @@ import sys
 # into a managed interpreter - so this script raised `ModuleNotFoundError` there and took two whole gates with
 # it: `metal/af2/gate.py` reported "unscored: No module named numpy" on all seven cases, and
 # `metal/af3/gate.py` printed `RMSD   -` on nineteen and called every one of them MOVED, which reads as a moved
-# fold rather than an absent scorer. The arrays here are a few hundred alpha carbons; the only real work is a
-# 3 x 3 SVD, and Kabsch needs its singular VALUES alone (the rotation never appears in the RMSD). Same precedent as
-# `cpp/featurise/jsnum.h`'s `__APPLE__` branch for `to_chars`.
+# fold rather than an absent scorer. The arrays here are a few hundred alpha carbons; Kabsch's optimal proper
+# rotation is computed via Horn's 4 x 4 symmetric quaternion matrix and its leading eigenvector (`_jacobi4`).
+# Same precedent as `cpp/featurise/jsnum.h`'s `__APPLE__` branch for `to_chars`.
 try:
     import numpy as np
 except ModuleNotFoundError:
@@ -31,34 +31,54 @@ def _centre(v):
     return [[r[k] - c[k] for k in range(3)] for r in v]
 
 
-def _singular_values(h):
-    """One-sided Jacobi on three columns. Forming H^T H loses small singular values on long thin chains."""
-    cols = list(zip(*h))
-    for _ in range(12):
-        changed = False
-        for i, j in ((0, 1), (0, 2), (1, 2)):
-            a, b = cols[i], cols[j]
-            aa = sum(x * x for x in a)
-            bb = sum(y * y for y in b)
-            ab = sum(x * y for x, y in zip(a, b))
-            if not math.isfinite(aa + bb):
-                raise ValueError("non-finite matrix")
-            if abs(ab) <= 1e-15 * math.sqrt(aa) * math.sqrt(bb):
-                continue
-            angle = 0.5 * math.atan2(2 * ab, aa - bb)
-            c, s = math.cos(angle), math.sin(angle)
-            cols[i] = [c * x + s * y for x, y in zip(a, b)]
-            cols[j] = [c * y - s * x for x, y in zip(a, b)]
-            changed = True
-        if not changed:
+def _jacobi4(a):
+    """Largest-eigenvalue unit eigenvector of a real symmetric 4 x 4 matrix (Jacobi rotations)."""
+    m = [row[:] for row in a]
+    v = [[1.0 if i == j else 0.0 for j in range(4)] for i in range(4)]
+    for _ in range(64):
+        p, q, top = 0, 1, 0.0
+        for i in range(4):
+            for j in range(i + 1, 4):
+                val = abs(m[i][j])
+                if val > top:
+                    p, q, top = i, j, val
+        if top <= 1e-16:
             break
-    return sorted((math.hypot(*col) for col in cols), reverse=True)
+        diff = m[q][q] - m[p][p]
+        if abs(m[p][q]) <= 1e-30 * abs(diff):
+            t = m[p][q] / diff
+        else:
+            tau = diff / (2.0 * m[p][q])
+            t = (1.0 if tau >= 0.0 else -1.0) / (abs(tau) + math.hypot(1.0, tau))
+        c = 1.0 / math.hypot(1.0, t)
+        s = t * c
+        mpq = m[p][q]
+        m[p][p] -= t * mpq
+        m[q][q] += t * mpq
+        m[p][q] = m[q][p] = 0.0
+        for k in range(4):
+            if k != p and k != q:
+                mkp, mkq = m[k][p], m[k][q]
+                m[k][p] = m[p][k] = c * mkp - s * mkq
+                m[k][q] = m[q][k] = s * mkp + c * mkq
+        for k in range(4):
+            vkp, vkq = v[k][p], v[k][q]
+            v[k][p] = c * vkp - s * vkq
+            v[k][q] = s * vkp + c * vkq
+    best = max(range(4), key=lambda i: m[i][i])
+    vec = [v[k][best] for k in range(4)]
+    norm = math.sqrt(sum(x * x for x in vec))
+    return [x / norm for x in vec] if norm > 0.0 else [1.0, 0.0, 0.0, 0.0]
 
 
-def _det3(m):
-    return (m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
-            - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
-            + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]))
+def _quat_rot(q):
+    """Proper 3 x 3 rotation matrix from unit quaternion (w, x, y, z)."""
+    w, x, y, z = q
+    return [
+        [w * w + x * x - y * y - z * z, 2.0 * (x * y - w * z), 2.0 * (x * z + w * y)],
+        [2.0 * (x * y + w * z), w * w - x * x + y * y - z * z, 2.0 * (y * z - w * x)],
+        [2.0 * (x * z - w * y), 2.0 * (y * z + w * x), w * w - x * x - y * y + z * z],
+    ]
 
 
 def _median(xs):
@@ -71,19 +91,50 @@ def _steps(order):
     return [math.dist(order[i], order[i + 1]) for i in range(len(order) - 1)]
 
 
+def _is_ca_record(line):
+    if not line.startswith(("ATOM  ", "HETATM")) or len(line) < 54:
+        return False
+    if line.startswith("HETATM"):
+        # Accept modified residues (e.g. MSE/SEP/TPO) with standard 4-char C-alpha alignment " CA ",
+        # while rejecting calcium ions (HETATM ... CA   CA ... CA).
+        if line[12:16] != " CA " or line[17:20].strip() == "CA" or line[76:78].strip().upper() == "CA":
+            return False
+        return True
+    return line[12:16].strip() == "CA"
+
+
+def _chains(path):
+    """Unique chain IDs in order of first CA appearance in the first model."""
+    seen, order = set(), []
+    with open(path) as f:
+        for line in f:
+            if line.startswith("ENDMDL"):
+                break
+            if not _is_ca_record(line):
+                continue
+            ch = line[21]
+            if ch not in seen:
+                seen.add(ch)
+                order.append(ch)
+    return order
+
+
 def ca(path, chain=None):
     """{residue number (with insertion code if present): (name, xyz)} for one chain."""
     out = {}
     with open(path) as f:
         for line in f:
-            if not line.startswith("ATOM") or line[12:16].strip() != "CA":
+            if line.startswith("ENDMDL"):
+                break
+            if not _is_ca_record(line):
                 continue
             if chain is None:
                 chain = line[21]
             if line[21] != chain:
                 continue
             number = int(line[22:26])
-            key = (number, line[26]) if line[26] != " " else number
+            ins = line[26] if len(line) > 26 else " "
+            key = (number, ins) if ins != " " else number
             if key in out:
                 continue          # an alternate location: the first one counts
             out[key] = (line[17:20], [float(line[30:38]), float(line[38:46]), float(line[46:54])])
@@ -116,33 +167,59 @@ def kabsch_rmsd(p, q):
             raise ValueError("non-finite coordinates")
         p = p - p.mean(0)
         q = q - q.mean(0)
-        u, s, vt = np.linalg.svd(p.T @ q)
-        d = np.sign(np.linalg.det(u @ vt))
-        r = u @ np.diag([1, 1, d]) @ vt
-        return float(np.sqrt(((p @ r - q) ** 2).sum(1).mean()))
-    # 🔴 THE SINGULAR VALUES ALONE, because the rotation cancels out of the residual:
-    # `N rmsd^2 = sum|p|^2 + sum|q|^2 - 2 (s1 + s2 + sign(det H) s3)` for `H = p^T q`.
+        scale = float(max(np.abs(p).max(), np.abs(q).max()))
+        if scale == 0.0:
+            return 0.0
+        ps = p / scale
+        qs = q / scale
+        u, _, vt = np.linalg.svd(ps.T @ qs)
+        d = 1.0 if np.linalg.det(u @ vt) >= 0.0 else -1.0
+        r = u @ np.diag([1.0, 1.0, d]) @ vt
+        return float(scale * np.sqrt(((ps @ r - qs) ** 2).sum(1).mean()))
+    # Horn's unit-quaternion method (linear in H = p^T q, never forms H^T H) on unit-scaled coordinates,
+    # followed by direct residual evaluation ||R p_i - q_i||^2 to avoid catastrophic cancellation and overflow.
     if not (all(math.isfinite(v) for row in p for v in row) and all(math.isfinite(v) for row in q for v in row)):
         raise ValueError("non-finite coordinates")
     p, q = _centre(p), _centre(q)
-    n = len(p)
-    h = [[sum(p[t][i] * q[t][j] for t in range(n)) for j in range(3)] for i in range(3)]
-    sv = _singular_values(h)
-    if _det3(h) < 0:
-        sv[2] = -sv[2]
-    sq = sum(v * v for r in p for v in r) + sum(v * v for r in q for v in r)
-    val = (sq - 2 * sum(sv)) / n
+    scale = max(max(abs(v) for row in p for v in row), max(abs(v) for row in q for v in row))
+    if scale == 0.0:
+        return 0.0
+    inv_scale = 1.0 / scale
+    ps = [[v * inv_scale for v in row] for row in p]
+    qs = [[v * inv_scale for v in row] for row in q]
+    n = len(ps)
+    h = [[sum(ps[t][i] * qs[t][j] for t in range(n)) for j in range(3)] for i in range(3)]
+    sxx, sxy, sxz = h[0]
+    syx, syy, syz = h[1]
+    szx, szy, szz = h[2]
+    kmat = [
+        [sxx + syy + szz, syz - szy, szx - sxz, sxy - syx],
+        [syz - szy, sxx - syy - szz, sxy + syx, szx + sxz],
+        [szx - sxz, sxy + syx, -sxx + syy - szz, syz + szy],
+        [sxy - syx, szx + sxz, syz + szy, -sxx - syy + szz],
+    ]
+    rot = _quat_rot(_jacobi4(kmat))
+    err2 = 0.0
+    for t in range(n):
+        pt, qt = ps[t], qs[t]
+        for i in range(3):
+            diff = rot[i][0] * pt[0] + rot[i][1] * pt[1] + rot[i][2] * pt[2] - qt[i]
+            err2 += diff * diff
+    val = err2 / n
     if not math.isfinite(val):
         raise ValueError("non-finite RMSD")
-    return math.sqrt(max(0.0, val))
+    return scale * math.sqrt(max(0.0, val))
 
 
 def main():
     refChains = sys.argv[3].split(",") if len(sys.argv) > 3 else [None]
     if len(refChains) > 1:
+        predChains = _chains(sys.argv[1])
+        if len(predChains) < len(refChains):
+            raise ValueError(f"predicted PDB has {len(predChains)} chains, fewer than {len(refChains)} requested")
         ps, rs, alone = [], [], []
         for k, rc in enumerate(refChains):
-            pk, rk, order = paired(ca(sys.argv[1], "ABCDEFGHIJKLMNOPQRSTUVWXYZ"[k]), ca(sys.argv[2], rc))
+            pk, rk, order = paired(ca(sys.argv[1], predChains[k]), ca(sys.argv[2], rc))
             steps = _steps(order)
             median = f"{_median(steps):.3f}" if steps else "-"
             alone.append(f"{rc} {kabsch_rmsd(pk, rk):.3f} A over {len(pk)} (CA-CA median {median})")

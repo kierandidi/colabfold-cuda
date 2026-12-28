@@ -567,7 +567,7 @@ inline void boltz2ReembedRows(float* base, float* single, const void* trunkRows,
 // tmTerm: AlphaFold 3's INTERFACE TM term (tmChainK) - what the chain-level scores are reduced from (writeConfidences);
 // ptm and iptm are reduced, in the head, from the global one. ptmRna: Nucleo's pTM over the RNA tokens (NaN: not this
 // model's, or no RNA)
-struct ConfidenceOut { std::vector<float> plddt, pae, pde, tmTerm; double meanPlddt = NAN, ptm = NAN, iptm = NAN, ptmRna = NAN; };
+struct ConfidenceOut { std::vector<float> plddt, pae, pde, tmTerm; double meanPlddt = NAN, ptm = NAN, iptm = NAN, ptmRna = NAN; bool hasFrames = true; };
 
 // ---------------------------------------------------------------- helixfold3's head (colabfold-jax _helixfold3_embed)
 // The sample's dense atoms (host, [tokens][dense][3]) and the rotation and translation its confidence encoder sees the
@@ -651,15 +651,20 @@ inline EncoderOut hf3ConfidenceEmbed(PT* pair, const float* trunkPair, const flo
   CK(cudaMemcpyAsync(dPos, xs.data(), atoms * 3 * 4, cudaMemcpyHostToDevice, STREAM));
   CK(cudaMemcpyAsync(dRep, rep.data(), (size_t)n * 3 * 4, cudaMemcpyHostToDevice, STREAM));
   // (one sample, the whole token range, no streamed or split diffusion state)
-  const int ns = NS; const int s0 = ATOM_S0, s1 = ATOM_S1; float* tpGiven = ENC_TP_GIVEN; TokenPairRows tpRows = ENC_TP_ROWS;
-  NS = 1; ATOM_S0 = ATOM_S1 = 0; ENC_TP_GIVEN = nullptr; ENC_TP_ROWS = TokenPairRows{};
-  EncoderOut enc = prepareEncoder(P + ".encoder", P + ".reference", trunkSingle, trunkPair);
-  encoderStep(P + ".encoder", enc, dPos);
-  NS = ns; ATOM_S0 = s0; ATOM_S1 = s1; ENC_TP_GIVEN = tpGiven; ENC_TP_ROWS = tpRows;
+  EncoderOut enc{};
+  {
+    ScopedSet<int> nsG(NS, 1), s0G(ATOM_S0, 0), s1G(ATOM_S1, 0);
+    ScopedSet<float*> tpG(ENC_TP_GIVEN, nullptr);
+    ScopedSet<TokenPairRows> tpRG(ENC_TP_ROWS, TokenPairRows{});
+    enc = prepareEncoder(P + ".encoder", P + ".reference", trunkSingle, trunkPair);
+    encoderStep(P + ".encoder", enc, dPos);
+  }
   if (trunkPairRead) trunkPairRead();
   if (enc.perToken != Cs || lenW(P + ".hf3SingleNormScale") != (size_t)(Cs + F)) {
-    fprintf(stderr, "helixfold3's confidence: token act %d and target_feat %d into a %zu-wide LayerNorm\n", enc.perToken, F, lenW(P + ".hf3SingleNormScale"));
-    lfExit(1);
+    char buf[160];
+    snprintf(buf, sizeof buf, "helixfold3's confidence: token act %d and target_feat %d into a %zu-wide LayerNorm",
+             enc.perToken, F, lenW(P + ".hf3SingleNormScale"));
+    lfFailJob(buf);
   }
   float* feat = scratch<float>("hf3c.feat", (size_t)n * (Cs + F));
   float* featn = scratch<float>("hf3c.featn", (size_t)n * (Cs + F));
@@ -670,7 +675,7 @@ inline EncoderOut hf3ConfidenceEmbed(PT* pair, const float* trunkPair, const flo
   addVectorK<<<blocks((size_t)n * C), 256, 0, STREAM>>>(right, W(P + ".rightTargetFeatProjectBias"), n, C);
   linear<float, float>(featn, left, n, Cs + F, C, P + ".leftTargetFeatProject");
   addVectorK<<<blocks((size_t)n * C), 256, 0, STREAM>>>(left, W(P + ".leftTargetFeatProjectBias"), n, C);
-  if (lenW(P + ".distogramFeatProject") != (size_t)45 * C) { fprintf(stderr, "helixfold3's confidence distogram is not 45 bins\n"); lfExit(1); }
+  if (lenW(P + ".distogramFeatProject") != (size_t)45 * C) lfFailJob("helixfold3's confidence distogram is not 45 bins");
   hf3PairInitK<PT><<<blocks((size_t)n * n * C), 256, 0, STREAM>>>(pair, right, left, dRep, W(P + ".distogramFeatProject"),
                                                                  W(P + ".distogramFeatProjectBias"), n, C);
   return enc;
@@ -679,39 +684,40 @@ inline EncoderOut hf3ConfidenceEmbed(PT* pair, const float* trunkPair, const flo
 // LayerNormed and gathered to token atoms, then a biased 50-bin projection
 inline void hf3ConfidencePlddt(ConfidenceOut& out, const float* single, const EncoderOut& enc, int n, int Cs) {
   const std::string P = "confidence", Dd = P + ".decoder";
-  const int ns = NS; const int s0 = ATOM_S0, s1 = ATOM_S1;
-  NS = 1; ATOM_S0 = ATOM_S1 = 0;
   AtomShape sh = atomShape();
   const int C = (int)M.meta(Dd + ".channels"), Cp = (int)M.meta(Dd + ".pairChannels"), heads = (int)M.meta(Dd + ".heads"),
             D = (int)M.meta(Dd + ".dimension"), dense = sh.dense;
   const size_t qRows = (size_t)sh.subsets * sh.queries, atoms = (size_t)n * dense;
-  float* sln = scratch<float>("hf3c.sln", (size_t)n * Cs);
-  layerNormSlow(single, sln, n, Cs, W(P + ".hf3SingleLnScale"), W(P + ".hf3SingleLnOffset"));
-  float* proj = scratch<float>("hf3c.proj", (size_t)n * C);
-  linear<float, float>(sln, proj, n, Cs, C, Dd + ".projectTokenFeaturesForBroadcast");
-  int nblocks = 0; while (M.has(Dd + ".blocks." + std::to_string(nblocks) + ".qProjection")) ++nblocks;
-  std::vector<float*> logits = atomPairLogits(Dd, enc.pair, qRows * sh.keys, Cp, nblocks, heads, sh);
-  const bool keyMasked = M.flag(Dd + ".blocks.0.keyMaskedAtomAttention");
-  packAtomPairLogitsMMA(logits, enc.qMask, enc.kMask, sh.subsets, heads, D, sh.queries, sh.keys, keyMasked);
-  std::vector<AtomBlockCache> blocksC;
-  for (int b = 0; b < nblocks; ++b) blocksC.push_back(prepareAtomBlock(Dd + ".blocks." + std::to_string(b), enc.qCond, qRows, C, logits[b]));
-  Gather t2q = gatherOf("batch.tokenAtomsToQueries"), q2t = gatherOf("batch.queriesToTokenAtoms");
-  float* act = scratch<float>("hf3c.act", qRows * C);
-  hf3DecoderStartK<<<blocks(qRows * C), 256, 0, STREAM>>>(proj, t2q.idx, t2q.mask, enc.skip, enc.qMask, act, qRows, C, dense);
-  AtomStep st{ gatherOf("batch.queriesToKeys"), enc.qMask, enc.kMask, keyMasked, M.flag(Dd + ".blocks.0.diffusionNoResidual"), false };
-  const bool maskPerBlock = M.flag(Dd + ".blocks.0.maskAtomActPerBlock");
-  for (int b = 0; b < nblocks; ++b) {
-    bool last = b + 1 == nblocks;
-    const float* prevGate = b > 0 ? blocksC[b - 1].tg : nullptr;
-    const float* prevAttGate = (b > 0 && st.noResidual) ? blocksC[b - 1].zg : nullptr;
-    crossAttentionBlock(act, st, blocksC[b], sh, C, heads, D, Dd + ".blocks." + std::to_string(b), prevGate,
-                        b > 0 && maskPerBlock ? enc.qMask : nullptr, !last, last ? enc.qMask : nullptr, prevAttGate, false);
+  float* feat = nullptr;
+  {
+    ScopedSet<int> nsG(NS, 1), s0G(ATOM_S0, 0), s1G(ATOM_S1, 0);
+    float* sln = scratch<float>("hf3c.sln", (size_t)n * Cs);
+    layerNormSlow(single, sln, n, Cs, W(P + ".hf3SingleLnScale"), W(P + ".hf3SingleLnOffset"));
+    float* proj = scratch<float>("hf3c.proj", (size_t)n * C);
+    linear<float, float>(sln, proj, n, Cs, C, Dd + ".projectTokenFeaturesForBroadcast");
+    int nblocks = 0; while (M.has(Dd + ".blocks." + std::to_string(nblocks) + ".qProjection")) ++nblocks;
+    std::vector<float*> logits = atomPairLogits(Dd, enc.pair, qRows * sh.keys, Cp, nblocks, heads, sh);
+    const bool keyMasked = M.flag(Dd + ".blocks.0.keyMaskedAtomAttention");
+    packAtomPairLogitsMMA(logits, enc.qMask, enc.kMask, sh.subsets, heads, D, sh.queries, sh.keys, keyMasked);
+    std::vector<AtomBlockCache> blocksC;
+    for (int b = 0; b < nblocks; ++b) blocksC.push_back(prepareAtomBlock(Dd + ".blocks." + std::to_string(b), enc.qCond, qRows, C, logits[b]));
+    Gather t2q = gatherOf("batch.tokenAtomsToQueries"), q2t = gatherOf("batch.queriesToTokenAtoms");
+    float* act = scratch<float>("hf3c.act", qRows * C);
+    hf3DecoderStartK<<<blocks(qRows * C), 256, 0, STREAM>>>(proj, t2q.idx, t2q.mask, enc.skip, enc.qMask, act, qRows, C, dense);
+    AtomStep st{ gatherOf("batch.queriesToKeys"), enc.qMask, enc.kMask, keyMasked, M.flag(Dd + ".blocks.0.diffusionNoResidual"), false };
+    const bool maskPerBlock = M.flag(Dd + ".blocks.0.maskAtomActPerBlock");
+    for (int b = 0; b < nblocks; ++b) {
+      bool last = b + 1 == nblocks;
+      const float* prevGate = b > 0 ? blocksC[b - 1].tg : nullptr;
+      const float* prevAttGate = (b > 0 && st.noResidual) ? blocksC[b - 1].zg : nullptr;
+      crossAttentionBlock(act, st, blocksC[b], sh, C, heads, D, Dd + ".blocks." + std::to_string(b), prevGate,
+                          b > 0 && maskPerBlock ? enc.qMask : nullptr, !last, last ? enc.qMask : nullptr, prevAttGate, false);
+    }
+    float* featq = scratch<float>("hf3c.featq", qRows * C);
+    layerNormSlow(act, featq, qRows, C, W(Dd + ".atomFeaturesLayerNormScale"), Wopt(Dd + ".atomFeaturesLayerNormOffset"));
+    feat = scratch<float>("hf3c.atomFeat", atoms * C);
+    convert(q2t, featq, feat, C);
   }
-  float* featq = scratch<float>("hf3c.featq", qRows * C);
-  layerNormSlow(act, featq, qRows, C, W(Dd + ".atomFeaturesLayerNormScale"), Wopt(Dd + ".atomFeaturesLayerNormOffset"));
-  float* feat = scratch<float>("hf3c.atomFeat", atoms * C);
-  convert(q2t, featq, feat, C);
-  NS = ns; ATOM_S0 = s0; ATOM_S1 = s1;
   const int PB = 50;
   float pc[50]; for (int b = 0; b < PB; ++b) pc[b] = 0.5f / PB + (float)b / PB;
   float* dpc = scratch<float>("conf.dpc", PB);
@@ -833,6 +839,9 @@ inline void confidenceTm(ConfidenceOut& out, const float* term, std::vector<floa
   const float* seq = hostSeq ? hostSeq : hostSeqMask(seqMask, n, seqBuf);
   const int* asym = M.i("batch.asymId");
   const std::vector<char> frame = tokenFrameMask(n);
+  bool anyFrame = false;
+  for (int i = 0; i < n; ++i) if (frame[i] && seq[i] > 0) { anyFrame = true; break; }
+  out.hasFrames = anyFrame;
   std::vector<double> mean((size_t)n * 2, 0.0);
   std::vector<char> has((size_t)n * 2, 0);                // [i][0]: every live j; [i][1]: the other chains' j
   matrixjson::forRanges(n, matrixjson::hostThreads((size_t)n, 128), [&](int, int i0, int i1) {
@@ -1006,6 +1015,9 @@ inline const char* frameMaskDevice(int n) {
 
 inline void confidenceTmFromRows(ConfidenceOut& out, const double* mean, const uint8_t* has,
                                  std::vector<float> chain, int n) {
+  bool anyFrame = false;
+  for (int i = 0; i < n; ++i) if (has[(size_t)i * 2]) { anyFrame = true; break; }
+  out.hasFrames = anyFrame;
   auto reduce = [&](int which) {
     double best = -1e30; bool any = false;
     for (int i = 0; i < n; ++i) {
@@ -1799,27 +1811,27 @@ inline ConfidenceOut confidenceSharded(const mg::Shared& trunkZ, int lo, int row
   foldDualOutputs();
   int nb = 0; while (M.has(P + ".blocks." + std::to_string(nb) + ".singleChannels")) ++nb;
   bool swap = M.flag("trunk.dialect.swapTransposedBias"), divide = M.flag("trunk.dialect.triangleMulDivideByLength");
-  const bool was16 = PAIR16;
-  PAIR16 = true;
-  for (int k = 0; k < nb; ++k) {
-    const std::string B = P + ".blocks." + std::to_string(k);
-    sh::pairUpdates<half>(cz, czTp, "sh.czT", pairMask, n, C, B, swap, divide, 4);
-    singleTrack<half>(single, pair, seqMask, n, C, Cs, B, nullptr, lo);
-  }
-  if (!czTp) {        // (a card short of room, the blocks' exchange buffers given back first: the triangle's product share
-                      //  idle beside a new z^T share was 9 GB too many a rank at 11,856 tokens on 4)
+  {
+    ScopedSet<bool> pair16Guard(PAIR16, true);
+    for (int k = 0; k < nb; ++k) {
+      const std::string B = P + ".blocks." + std::to_string(k);
+      sh::pairUpdates<half>(cz, czTp, "sh.czT", pairMask, n, C, B, swap, divide, 4);
+      singleTrack<half>(single, pair, seqMask, n, C, Cs, B, nullptr, lo);
+    }
+    if (!czTp) {        // (a card short of room, the blocks' exchange buffers given back first: the triangle's product share
+                        //  idle beside a new z^T share was 9 GB too many a rank at 11,856 tokens on 4)
 #if LF_GRID_QG_PACK
-    if (adaGridPackOn()) releaseScratch({ "tri.", "trib.", "grid.", "tg.", "attn.vt8", "tr.", "st.", "ada384." });
-    else
+      if (adaGridPackOn()) releaseScratch({ "tri.", "trib.", "grid.", "tg.", "attn.vt8", "tr.", "st.", "ada384." });
+      else
 #endif
-      releaseScratch({ "tri.", "trib.", "grid.", "tr.", "st.", "ada384." });
-    trimPool();
-    mg::release({ "sh.tp", "sh.tsa", "sh.tsb", "sh.zTc", "sh.bias" }, mg::FREE);
-    czTp = &mg::shared("sh.czT", slab);
+        releaseScratch({ "tri.", "trib.", "grid.", "tr.", "st.", "ada384." });
+      trimPool();
+      mg::release({ "sh.tp", "sh.tsa", "sh.tsb", "sh.zTc", "sh.bias" }, mg::FREE);
+      czTp = &mg::shared("sh.czT", slab);
+    }
+    sh::transpose(cz, *czTp, n, C);            // (the PDE's transposed rows)
   }
   const mg::Shared& czT = *czTp;
-  sh::transpose(cz, czT, n, C);              // (the PDE's transposed rows)
-  PAIR16 = was16;
 #if LF_GRID_QG_PACK
   if (adaGridPackOn()) releaseScratch({ "tri.", "trib.", "grid.", "tg.", "attn.vt8", "tr.", "st.", "ada384." });
   else

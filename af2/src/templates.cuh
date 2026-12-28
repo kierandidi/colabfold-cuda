@@ -308,7 +308,7 @@ inline void templateEmbeddingMonomer(float* pair, const float* pairMask, int L, 
   const std::string PS = monomerTemplateStack();
   const int C = 64, Cz = 128;
   size_t pairs = (size_t)L * L;
-  if (T > 8) { fprintf(stderr, "at most 8 templates\n"); lfExit(1); }
+  if (T > 8) lfFailJob("at most 8 templates");
   const bool one = FAST && T == 1;      // (one template: its attention weight is 1, and its values are all that is read)
   float* reps = one && held ? nullptr : scratch<float>(keep && !one ? "tmplheld.reps" : "mtmpl.reps", (size_t)T * pairs * C);
   int nb = monomerTemplateBlocks();

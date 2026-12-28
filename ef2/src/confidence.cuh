@@ -691,9 +691,13 @@ inline Confidence confidenceHead(int T, int A, const float* zTrunk, const float*
     float* stack = tight ? z : scratch<float>("trunk.stack", P * C);
     static float* heldBuf = nullptr; static size_t heldHave = 0;     // (pinned, kept for the process, grown as needed)
     if (tight && heldHave < P * C) {
-      if (heldBuf) CK(cudaFreeHost(heldBuf));
+      if (heldBuf) { CK(cudaFreeHost(heldBuf)); heldBuf = nullptr; heldHave = 0; }
       if (cudaMallocHost(&heldBuf, P * C * 4) != cudaSuccess) {
-        fprintf(stderr, "cannot pin %.2f GB of host memory for the confidence head's residual\n", P * C * 4 / 1e9); lfExit(1);
+        (void)cudaGetLastError();
+        heldBuf = nullptr;
+        char buf[128];
+        snprintf(buf, sizeof buf, "cannot pin %.2f GB of host memory for the confidence head's residual", P * C * 4 / 1e9);
+        lfFailJob(buf);
       }
       heldHave = P * C;
     }

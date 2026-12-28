@@ -7541,12 +7541,15 @@ inline DiffusionFold prepareDiffusion(const float* trunkSingle, const float* tru
       else
         pairmega::run(reinterpret_cast<const __nv_bfloat16*>(trunkPair), tp, TCACHE.biasHalf.data(), n, TCACHE.stride);
       encodeBiasW8(TCACHE, n);
-      PAIR_MEGA_SKIP = true;
-      diffusionConditioning(trunkSingle, trunkPair, targetFeat, SIGMA_DATA, n, true);
-      PAIR_MEGA_SKIP = false;
-      ENC_TP_GIVEN = tp;
-      f.enc = prepareEncoder(E, "atomReference", trunkSingle, nullptr);
-      ENC_TP_GIVEN = nullptr; ENC_TP_ROWS = TokenPairRows{};
+      {
+        ScopedSet<bool> megaSkipGuard(PAIR_MEGA_SKIP, true);
+        diffusionConditioning(trunkSingle, trunkPair, targetFeat, SIGMA_DATA, n, true);
+      }
+      {
+        struct EncTpGuard { ~EncTpGuard() { ENC_TP_GIVEN = nullptr; ENC_TP_ROWS = TokenPairRows{}; } } encTpGuard;
+        ENC_TP_GIVEN = tp;
+        f.enc = prepareEncoder(E, "atomReference", trunkSingle, nullptr);
+      }
       f.dec = prepareDecoder(f.enc);
       return f;
     }
@@ -7562,15 +7565,17 @@ inline DiffusionFold prepareDiffusion(const float* trunkSingle, const float* tru
     float* tp = shardedPair ? (float*)tpS->local - (size_t)sh::DLO * n * Cp : scratch<float>("enc.tp", pairs * Cp);  // (by global pair)
     const size_t pnFirst = shardedPair ? (size_t)sh::DLO * n : 0;
     half* pn16 = scratch<half>("dt.pn16", (shardedPair ? std::max<size_t>((size_t)sh::DROWS * n, 1) : pairs) * Cz);
-    PAIR_CHUNK_SINK = [&](const float* chunk, size_t p0, size_t r) {
-      float* ln = scratch<float>("enc.tpln", r * Cz);
-      layerNormSlow(chunk, ln, r, Cz, W(E + ".lnormTrunkPairCondScale"), Wopt(E + ".lnormTrunkPairCondOffset"));
-      linear<float, float>(ln, tp + p0 * Cp, r, Cz, Cp, E + ".embedTrunkPairCond");
-      layerNormSlowHalfK<<<(unsigned)((r + 7) / 8), 256, 0, STREAM>>>(chunk, pn16 + (p0 - pnFirst) * Cz, r, Cz,
-                                                                      W(T + ".pairInputLayerNormScale"));
-    };
-    diffusionConditioning(trunkSingle, trunkPair, targetFeat, SIGMA_DATA, n, true);
-    PAIR_CHUNK_SINK = nullptr;
+    {
+      struct SinkGuard { ~SinkGuard() { PAIR_CHUNK_SINK = nullptr; } } sinkGuard;
+      PAIR_CHUNK_SINK = [&](const float* chunk, size_t p0, size_t r) {
+        float* ln = scratch<float>("enc.tpln", r * Cz);
+        layerNormSlow(chunk, ln, r, Cz, W(E + ".lnormTrunkPairCondScale"), Wopt(E + ".lnormTrunkPairCondOffset"));
+        linear<float, float>(ln, tp + p0 * Cp, r, Cz, Cp, E + ".embedTrunkPairCond");
+        layerNormSlowHalfK<<<(unsigned)((r + 7) / 8), 256, 0, STREAM>>>(chunk, pn16 + (p0 - pnFirst) * Cz, r, Cz,
+                                                                        W(T + ".pairInputLayerNormScale"));
+      };
+      diffusionConditioning(trunkSingle, trunkPair, targetFeat, SIGMA_DATA, n, true);
+    }
     if (shardedPair) {          // every rank's rows of tp, where the encoder reads them
       mg::fence();
       ENC_TP_ROWS.world = mg::WORLD;
@@ -7585,17 +7590,20 @@ inline DiffusionFold prepareDiffusion(const float* trunkSingle, const float* tru
     else
       releaseScratch({ "dc.f2", "dc.f2n", "dc.pairChunk", "dc.trunkRows", "dc.trunkRows16", "dc.rel", "dc.relProj", "dc.tln", "dc.tproj",
                        "enc.tpln", "pt." });
-    ENC_TP_GIVEN = tp;
-    f.enc = prepareEncoder(E, "atomReference", trunkSingle, nullptr);
-    ENC_TP_GIVEN = nullptr; ENC_TP_ROWS = TokenPairRows{};
+    {
+      struct EncTpGuard { ~EncTpGuard() { ENC_TP_GIVEN = nullptr; ENC_TP_ROWS = TokenPairRows{}; } } encTpGuard;
+      ENC_TP_GIVEN = tp;
+      f.enc = prepareEncoder(E, "atomReference", trunkSingle, nullptr);
+    }
     if (shardedPair) mg::release({ "sh.enc.tp" });   // (read by the encoder's preparation alone, folded into its atom pairs)
 #if LF_DIFF_BIAS_STEP_RES
     else releaseScratch({ "enc.tp", "enc.h1", "enc.h2" });
 #endif
     f.dec = prepareDecoder(f.enc);
-    PN16_GIVEN = pn16;
-    prepareTransformer(nullptr, n);
-    PN16_GIVEN = nullptr;
+    {
+      ScopedSet<half*> pn16Guard(PN16_GIVEN, pn16);
+      prepareTransformer(nullptr, n);
+    }
     return f;
   }
   Conditioning cond = diffusionConditioning(trunkSingle, trunkPair, targetFeat, SIGMA_DATA, n, true);  // builds the pair
@@ -8131,6 +8139,7 @@ inline float* denoiseCore(DiffusionFold& f, const float* positionsNoisy, float n
   // decoder's halo is right after it, the decoder's that this rank's own subsets are)
   const bool tok = splitTokens();
   AtomRange ar{};
+  struct AtomSliceGuard { ~AtomSliceGuard() { ATOM_S0 = ATOM_S1 = 0; } } atomSliceGuard;
   if (tok) {
     int tlo, thi; sh::rowsOf(n, mg::RANK, tlo, thi); thi = std::min(thi, n);
     ar = atomRangeFor(tlo, thi);

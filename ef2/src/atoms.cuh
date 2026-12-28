@@ -62,10 +62,8 @@ __global__ void ropeTableK(const float* pos, const int* uid, float* cosT, float*
 __global__ void rankK(const float* __restrict__ mask, int* __restrict__ rank, int A) {      // inclusive scan, 256 threads
   if (blockIdx.x) return;
   __shared__ int warpSums[8];
-  __shared__ int base;
   int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-  if (tid == 0) base = 0;
-  __syncthreads();
+  int base = 0;
   for (int a0 = 0; a0 < A; a0 += 256) {
     int a = a0 + tid;
     int v = (a < A && mask[a] != 0.f) ? 1 : 0;
@@ -89,7 +87,7 @@ __global__ void rankK(const float* __restrict__ mask, int* __restrict__ rank, in
     __syncthreads();
     int prefix = base + (warp > 0 ? warpSums[warp - 1] : 0) + s;
     if (a < A) rank[a] = prefix - 1;
-    if (tid == 255) base += warpSums[7];
+    base += warpSums[7];
     __syncthreads();
   }
 }

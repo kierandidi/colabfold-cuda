@@ -106,11 +106,10 @@ def loop_of(text, prefix):
             continue
         if not in_header:
             continue
-        if t == "" or t == "loop_" or re.fullmatch(r"[#\s]+", t):   # "# #" is a comment too (files.rcsb.org's ATP)
-            if in_body:
-                break
+        if t == "" or t.startswith("#"):
             continue
-        if t.startswith("_"):
+        low = t.lower()
+        if t.startswith("_") or low == "loop_" or low.startswith(("data_", "save_", "stop_", "global_")):
             break
         fields = [unquote_cif(v) for v in re.findall(r"'[^']*'|\"[^\"]*\"|\S+", t)]
         if len(fields) != len(columns):         # a row is one line with every column

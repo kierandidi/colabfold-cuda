@@ -1276,7 +1276,8 @@ inline void msaColumnGlobalAttention(Trunk& t, const std::string& S, int blk, fl
   if ((fitsSmem(smem) && smem <= 160 * 1024) || H != 8 || D != 8) {
     static LF_TLS bool attr = false;
     if (!attr) { smemAttr((globalAttentionK), std::min<size_t>(160 * 1024, smemLimit())); attr = true; }
-    if (!fitsSmem(smem) || smem > 160 * 1024) { fprintf(stderr, "global attention: %d sequences do not fit one block\n", rowsN); lfExit(1); }
+    if (!fitsSmem(smem) || smem > 160 * 1024)
+      lfFailJob("global attention: " + std::to_string(rowsN) + " sequences do not fit one block");
     globalAttentionK<<<L, 256, smem, STREAM>>>(xn, mt, P(A + "/attention/query_w", blk), P(A + "/attention/key_w", blk),
                                                P(A + "/attention/value_w", blk), avg, rowsN, C, H, D);
   } else {     // more rows than one block holds: the streamed form

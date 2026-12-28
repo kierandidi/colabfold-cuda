@@ -1014,6 +1014,9 @@ inline Denoiser makeDenoiser(int T, int A, const float* zTrunk, const float* sIn
   d.single = dalloc((size_t)T * Ct); d.snScaled = dalloc((size_t)2 * nb * T * Ct);
   d.snScaledH = dallocT<half>((size_t)3 * T * Ct);
   d.G = dalloc((size_t)T * d.entries * Ct); d.scales = dalloc((size_t)2 * nb * Ct);
+  CK(cudaMemsetAsync(d.single, 0, (size_t)T * Ct * sizeof(float), STREAM));
+  CK(cudaMemsetAsync(d.snScaledH, 0, (size_t)3 * T * Ct * sizeof(half), STREAM));
+  CK(cudaMemsetAsync(d.G, 0, (size_t)T * d.entries * Ct * sizeof(float), STREAM));
   std::vector<const void*> w(d.entries), x(d.entries), y(d.entries);
   for (int b = 0; b < nb; ++b) {
     std::string B = "diffusion/tokenBlocks/" + std::to_string(b) + "/";

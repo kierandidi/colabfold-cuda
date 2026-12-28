@@ -105,9 +105,9 @@ void parallelPairUpdates(float* pair, const float* mask, int n, int C, const std
     }
     first = false;
     // reading the block's input, adding into the pair (into()); the ending-node attention untransposed
-    RESIDUAL_INTO = pair; RESIDUAL_UNTRANSPOSED = u == PairUpdate::GridCol;
+    ScopedSet<float*> resGuard(RESIDUAL_INTO, pair);
+    ScopedSet<bool> untGuard(RESIDUAL_UNTRANSPOSED, u == PairUpdate::GridCol);
     runPairUpdate<T>(u, base, mask, n, C, pre, swap, divide, transitionFactor);
-    RESIDUAL_INTO = nullptr; RESIDUAL_UNTRANSPOSED = false;
   }
 }
 
@@ -1120,13 +1120,12 @@ inline void bondTypeEmbed(float* pair, size_t pairs, int C, const std::string& p
 inline void helicoContacts(float* pair, size_t pairs, int C, const std::string& pre, bool p16, size_t first) {
   const bool table = hasW(pre + "helicoContact");
   if (table && !M.flag("trunk.dialect.msaFree")) {
-    fprintf(stderr, "these weights are Helico's (contact_conditioning) and the input was featurised for another model: "
-                    "fold them as --model=helico\n");
-    lfExit(1);
+    lfFailJob("these weights are Helico's (contact_conditioning) and the input was featurised for another model: "
+              "fold them as --model=helico");
   }
   if (!M.has("batch.contactState")) return;
   if (!table || lenW(pre + "helicoContact") != (size_t)3 * C) {
-    fprintf(stderr, "the input carries a contact map and these weights have no 3 x %d contact table (Helico's)\n", C); lfExit(1);
+    lfFailJob("the input carries a contact map and these weights have no 3 x " + std::to_string(C) + " contact table (Helico's)");
   }
   ConstraintTable ct{Fdev("batch.contactState"), W(pre + "helicoContact"), 3};
   WITH_PT(p16, addConstraintTable<PT>(pair, ct, first, pairs, C));
@@ -1721,13 +1720,13 @@ void templateEmbedding(Trunk& t, float* out) {
   int Ct = (int)M.meta(P + "channels");
   bool fused = M.flag(P + "fused");
   if (!M.has("template.passes")) {
-    fprintf(stderr, "this input was exported before template passes: featurise it again with cpp/featurise/af3-featurise\n"); lfExit(1);
+    lfFailJob("this input was exported before template passes: featurise it again with cpp/featurise/af3-featurise");
   }
   int passes = (int)M.meta("template.passes"), templates = (int)M.meta("template.templates");
   int width = (int)M.meta("template.featureWidth");
   bool outer = M.flag("template.outerResidual");
   if (fused && lenW(P + "aProjection") != (size_t)width * Ct) {
-    fprintf(stderr, "template features are %d wide, the projection takes %zu\n", width, lenW(P + "aProjection") / Ct); lfExit(1);
+    lfFailJob("template features are " + std::to_string(width) + " wide, the projection takes " + std::to_string(lenW(P + "aProjection") / Ct));
   }
   // The query term, LN(pair) projected - the same for every pass. On a card short of room it is not
   // kept: each pass recomputes it into its activation in row chunks (the normalised pair is read once,
@@ -1859,7 +1858,8 @@ void templateEmbedding(Trunk& t, float* out) {
     if (fused) {
       // the exporter's sparse rows scattered back into the dense [pairs, width] matrix, then the same projection
       int K = (int)M.meta(S + "featuresK");
-      if (M.len(S + "featuresIdx") != allPairs * K) { fprintf(stderr, "%sfeatures: %zu entries, not %zu x %d\n", S.c_str(), M.len(S + "featuresIdx"), allPairs, K); lfExit(1); }
+      if (M.len(S + "featuresIdx") != allPairs * K)
+        lfFailJob(S + "features: " + std::to_string(M.len(S + "featuresIdx")) + " entries, not " + std::to_string(allPairs) + " x " + std::to_string(K));
 #ifndef LF_TMPL_FEAT_CHUNK
 #define LF_TMPL_FEAT_CHUNK 1
 #endif
@@ -2000,7 +2000,7 @@ void templateEmbedding(Trunk& t, float* out) {
           parallelPairUpdates<T>(act, t.pairMask, n, Ct, B, t.swap, t.divide, factor, { PairUpdate::TriOut, PairUpdate::TriIn,
             PairUpdate::GridRow, PairUpdate::GridCol, PairUpdate::Transition });
         else if (sharded(t)) sh::pairUpdates<T>(*actS, actTS, "sh.tzT" + std::to_string(Ct), t.pairMask, n, Ct, B, t.swap, t.divide, factor);
-        else { TIGHT_STACK = tight; pairUpdates<T>(act, stackMask, n, Ct, B, t.swap, t.divide, factor, tight); TIGHT_STACK = false; }
+        else { ScopedSet<bool> tightGuard(TIGHT_STACK, tight); pairUpdates<T>(act, stackMask, n, Ct, B, t.swap, t.divide, factor, tight); }
       }
     }
     if (doProjExit) {
@@ -3159,10 +3159,9 @@ void msaAttentionSharded(Trunk& t, const std::string& pre) {
   bool headMajor = false;
   if constexpr (std::is_same_v<T, half>) {
     if (hp && !shortPair(hp, C)) {
-      PAIR16 = t.p16;
+      ScopedSet<bool> pair16Guard(PAIR16, t.p16);
       headMajor = lnNormHeads(t.pair, nullptr, flat, hp, C, heads, pre + ".pairNormScale",
                               pre + ".pairNormOffset", pre + ".pairLogits");
-      PAIR16 = false;
     }
   }
   if (!headMajor) {
@@ -3370,10 +3369,9 @@ void msaAttention(Trunk& t, const std::string& pre, const std::string& parallelT
   bool headMajor = false;
   if constexpr (std::is_same_v<T, half>) {
     if (!shortPair(pairs, C)) {
-      PAIR16 = t.p16;
+      ScopedSet<bool> pair16Guard(PAIR16, t.p16);
       headMajor = lnNormHeads(t.pair, nullptr, flat, pairs, C, heads, pre + ".pairNormScale",
                               pre + ".pairNormOffset", pre + ".pairLogits");
-      PAIR16 = false;
     }
   }
   if (!headMajor) {
@@ -3530,74 +3528,78 @@ template <class T>
 void msaBlock(Trunk& t, int k, bool last) {
   std::string B = "trunk.msaBlocks." + std::to_string(k);
   const size_t pairRoom = shortPair((size_t)t.n * t.n, t.C) ? 0 : DEEP_MSA_FLOOR;
-  LEVER_FLOOR += pairRoom;     // (until the pair's updates)
   if (M.flag("trunk.dialect.groupedOuterProduct")) {
     // chai-1 (modules.py): z += grouped OPM(m); m += attention(m, z) + transition(m), both off the same m; then the pair track in two
     // parallel stages - z += triOut(z) + triIn(z) + transition(z), then z += attnStart(z) + attnEnd(z)
-    if (shortPair((size_t)t.n * t.n, t.C)) releaseScratch({ "tri.", "grid.", "tr." });     // (the last block's: its levers took this room)
-    groupedOuterProduct(t, B + ".outerProductMean", std::is_same_v<T, half>); stage("msa.opm");
-    // (short of room, each module's scratch given back once it is done, as the other stacks' are: held, the grouped
-    // outer product's five 0.42 GB rows sat beside the pair updates' and chai-1 ran out in its triangle at 1,600 tokens
-    // under a T4's 15 GB, 97% of its line - 2026-12-01)
-    const bool shortHere = shortPair((size_t)t.n * t.n, t.C);
-    if (shortHere) releaseScratch({ "gopm." });
-    // (the last block's MSA update is read by nothing: the stack returns the pair, and the next pass embeds a fresh MSA -
-    // the H100A agent's 455ab5b)
-    if (!last) { msaAttention<T>(t, B + ".msaAttention1", B + ".msaTransition"); stage("msa.attention+transition"); }
-    if (shortHere) releaseScratch({ "msaatt." });
-    LEVER_FLOOR -= pairRoom;
-    PAIR16 = t.p16;
-    bool didFastMsa = false;
+    {
+      ScopedSet<size_t> floorGuard(LEVER_FLOOR, LEVER_FLOOR + pairRoom);     // (until the pair's updates)
+      if (shortPair((size_t)t.n * t.n, t.C)) releaseScratch({ "tri.", "grid.", "tr." });     // (the last block's: its levers took this room)
+      groupedOuterProduct(t, B + ".outerProductMean", std::is_same_v<T, half>); stage("msa.opm");
+      // (short of room, each module's scratch given back once it is done, as the other stacks' are: held, the grouped
+      // outer product's five 0.42 GB rows sat beside the pair updates' and chai-1 ran out in its triangle at 1,600 tokens
+      // under a T4's 15 GB, 97% of its line - 2026-12-01)
+      const bool shortHere = shortPair((size_t)t.n * t.n, t.C);
+      if (shortHere) releaseScratch({ "gopm." });
+      // (the last block's MSA update is read by nothing: the stack returns the pair, and the next pass embeds a fresh MSA -
+      // the H100A agent's 455ab5b)
+      if (!last) { msaAttention<T>(t, B + ".msaAttention1", B + ".msaTransition"); stage("msa.attention+transition"); }
+      if (shortHere) releaseScratch({ "msaatt." });
+    }
+    {
+      ScopedSet<bool> pair16Guard(PAIR16, t.p16);
+      bool didFastMsa = false;
 #if LF_CHAI1_PARFAST_MSA
-    if constexpr (std::is_same_v<T, half>) {
-      const size_t pairs = (size_t)t.n * t.n;
-      if (M.flag("trunk.dialect.parallelPairformer") && !(t.divide && fp8TriHopper()) && !sharded(t) && PAIR16 && t.C == tri90::CZ && !TIGHT_STACK && !shortPair(pairs, t.C) &&
-          t.n >= FUSED_WIDE_MIN_TOKENS && (fp8TriHopper() || hopperTriangle16(t.n)) &&
-          tri90::use(t.n) && fitsSmem(wideTriFitsSmem(t.C)) && tri90::smCount() >= 114) {
-        float* dst = scratch<float>("par.base", pairs * t.C / 2);
-        const int np = (fp8TriHopper() || t.n > 320) ? trianglePlaneSize(t.n, t.C) : ((t.n + 15) & ~15);
-        const std::string trPre = B + ".pairTransition";
-        bool didDualTriTrans = false;
-        if (fp8TriHopper()) {
-          const bool canFuseTr = t.n >= h90Min() && lenW(trPre + ".transition1") == (size_t)2 * 512 * t.C &&
-                                 !lastTrunkTransition(trPre);
-          didDualTriTrans = triangle256Dual(t.pair, t.pairMask, t.n, np, B + ".triangleMultiplicationOutgoing",
-                                            B + ".triangleMultiplicationIncoming", dst, canFuseTr ? trPre : "");
-        } else {
-          const bool canFuseTr = t.n >= h90Min() && lenW(trPre + ".transition1") == (size_t)2 * 512 * t.C;
-          didDualTriTrans = triangle256DualBf16(t.pair, t.pairMask, t.n, np, B + ".triangleMultiplicationOutgoing",
-                                                B + ".triangleMultiplicationIncoming", t.divide ? 1.f / t.n : 1.f,
-                                                dst, canFuseTr ? trPre : "");
-        }
-        if (!didDualTriTrans) {
-          RESIDUAL_INTO = dst;
-          RESIDUAL_UNTRANSPOSED = false;
-          runPairUpdate<T>(PairUpdate::Transition, t.pair, t.pairMask, t.n, t.C, B, t.swap, t.divide, 4);
-          RESIDUAL_INTO = nullptr;
-        }
-        CK(cudaMemcpyAsync(t.pair, dst, pairs * t.C * 2, cudaMemcpyDeviceToDevice, STREAM));
-        RESIDUAL_INTO = t.pair;
-        if (!gridAttentionJoined256(dst, t.pair, t.pairMask, t.n, t.C, B + ".pairAttention1", B + ".pairAttention2", t.swap)) {
-          for (auto u : {PairUpdate::GridRow, PairUpdate::GridCol}) {
-            RESIDUAL_UNTRANSPOSED = u == PairUpdate::GridCol;
-            runPairUpdate<T>(u, dst, t.pairMask, t.n, t.C, B, t.swap, t.divide, 4);
+      if constexpr (std::is_same_v<T, half>) {
+        const size_t pairs = (size_t)t.n * t.n;
+        if (M.flag("trunk.dialect.parallelPairformer") && !(t.divide && fp8TriHopper()) && !sharded(t) && PAIR16 && t.C == tri90::CZ && !TIGHT_STACK && !shortPair(pairs, t.C) &&
+            t.n >= FUSED_WIDE_MIN_TOKENS && (fp8TriHopper() || hopperTriangle16(t.n)) &&
+            tri90::use(t.n) && fitsSmem(wideTriFitsSmem(t.C)) && tri90::smCount() >= 114) {
+          float* dst = scratch<float>("par.base", pairs * t.C / 2);
+          const int np = (fp8TriHopper() || t.n > 320) ? trianglePlaneSize(t.n, t.C) : ((t.n + 15) & ~15);
+          const std::string trPre = B + ".pairTransition";
+          bool didDualTriTrans = false;
+          if (fp8TriHopper()) {
+            const bool canFuseTr = t.n >= h90Min() && lenW(trPre + ".transition1") == (size_t)2 * 512 * t.C &&
+                                   !lastTrunkTransition(trPre);
+            didDualTriTrans = triangle256Dual(t.pair, t.pairMask, t.n, np, B + ".triangleMultiplicationOutgoing",
+                                              B + ".triangleMultiplicationIncoming", dst, canFuseTr ? trPre : "");
+          } else {
+            const bool canFuseTr = t.n >= h90Min() && lenW(trPre + ".transition1") == (size_t)2 * 512 * t.C;
+            didDualTriTrans = triangle256DualBf16(t.pair, t.pairMask, t.n, np, B + ".triangleMultiplicationOutgoing",
+                                                  B + ".triangleMultiplicationIncoming", t.divide ? 1.f / t.n : 1.f,
+                                                  dst, canFuseTr ? trPre : "");
           }
+          if (!didDualTriTrans) {
+            ScopedSet<float*> resGuard(RESIDUAL_INTO, dst);
+            ScopedSet<bool> untGuard(RESIDUAL_UNTRANSPOSED, false);
+            runPairUpdate<T>(PairUpdate::Transition, t.pair, t.pairMask, t.n, t.C, B, t.swap, t.divide, 4);
+          }
+          CK(cudaMemcpyAsync(t.pair, dst, pairs * t.C * 2, cudaMemcpyDeviceToDevice, STREAM));
+          {
+            ScopedSet<float*> resGuard(RESIDUAL_INTO, t.pair);
+            ScopedSet<bool> untGuard(RESIDUAL_UNTRANSPOSED, false);
+            if (!gridAttentionJoined256(dst, t.pair, t.pairMask, t.n, t.C, B + ".pairAttention1", B + ".pairAttention2", t.swap)) {
+              for (auto u : {PairUpdate::GridRow, PairUpdate::GridCol}) {
+                RESIDUAL_UNTRANSPOSED = u == PairUpdate::GridCol;
+                runPairUpdate<T>(u, dst, t.pairMask, t.n, t.C, B, t.swap, t.divide, 4);
+              }
+            }
+          }
+          didFastMsa = true;
         }
-        RESIDUAL_UNTRANSPOSED = false;
-        RESIDUAL_INTO = nullptr;
-        didFastMsa = true;
+      }
+#endif
+      if (!didFastMsa) {
+        parallelPairUpdates<T>(t.pair, t.pairMask, t.n, t.C, B, t.swap, t.divide, 4,
+                               { PairUpdate::TriOut, PairUpdate::TriIn, PairUpdate::Transition });
+        parallelPairUpdates<T>(t.pair, t.pairMask, t.n, t.C, B, t.swap, t.divide, 4, { PairUpdate::GridRow, PairUpdate::GridCol });
       }
     }
-#endif
-    if (!didFastMsa) {
-      parallelPairUpdates<T>(t.pair, t.pairMask, t.n, t.C, B, t.swap, t.divide, 4,
-                             { PairUpdate::TriOut, PairUpdate::TriIn, PairUpdate::Transition });
-      parallelPairUpdates<T>(t.pair, t.pairMask, t.n, t.C, B, t.swap, t.divide, 4, { PairUpdate::GridRow, PairUpdate::GridCol });
-    }
-    PAIR16 = false;
     return;
   }
   // the outer product off the pre-update MSA (AF3), or off the updated one (OpenDDE, boltz2)
+  {
+  ScopedSet<size_t> floorGuard(LEVER_FLOOR, LEVER_FLOOR + pairRoom);     // (until the pair's updates)
   bool updateFirst = M.flag("trunk.dialect.msaUpdateBeforeOuterProduct");
   T *lnOpm = nullptr, *lnAtt = nullptr, *lnAttFuse = nullptr;
   // (the outer product's and the attention's LayerNorms in one pass where both fit whole, at the most rows a pass reads;
@@ -3707,14 +3709,15 @@ void msaBlock(Trunk& t, int k, bool last) {
     outerProductMean<T>(t, B + ".outerProductMean", lnUpd);
     stage("msa.opm");
   }
-  LEVER_FLOOR -= pairRoom;
-  PAIR16 = t.p16;
-  // (a sharded rank short of room: the MSA side's scratch given back before the pair's updates - held into the triangle
-  // it was 3.7 GB of a simulated rank of 4's out-of-memory at 12,350 tokens; the pool keeps its pages for them)
-  if (sharded(t) && shortPair((size_t)t.n * t.n, t.C)) releaseScratch({ "msaatt.", "opm." });
-  if (sharded(t)) sh::pairUpdates<T>(*t.zS, t.zTS, "sh.zT", t.pairMask, t.n, t.C, B, t.swap, t.divide, 4);
-  else pairUpdates<T>(t.pair, t.pairMask, t.n, t.C, B, t.swap, t.divide, 4, shortPair((size_t)t.n * t.n, t.C));
-  PAIR16 = false;
+  }
+  {
+    ScopedSet<bool> pair16Guard(PAIR16, t.p16);
+    // (a sharded rank short of room: the MSA side's scratch given back before the pair's updates - held into the triangle
+    // it was 3.7 GB of a simulated rank of 4's out-of-memory at 12,350 tokens; the pool keeps its pages for them)
+    if (sharded(t) && shortPair((size_t)t.n * t.n, t.C)) releaseScratch({ "msaatt.", "opm." });
+    if (sharded(t)) sh::pairUpdates<T>(*t.zS, t.zTS, "sh.zT", t.pairMask, t.n, t.C, B, t.swap, t.divide, 4);
+    else pairUpdates<T>(t.pair, t.pairMask, t.n, t.C, B, t.swap, t.divide, 4, shortPair((size_t)t.n * t.n, t.C));
+  }
 }
 
 // ---------------------------------------------------------------- pairformer single track
@@ -5373,10 +5376,10 @@ inline std::vector<float> contactProbabilitiesSharded(Trunk& t) {
   const size_t slab = (size_t)sh::maxStored(n) * n * C * 2, hp = heldPairs(t), hf = heldFirst(t);
   mg::Shared& zT = mg::shared("sh.ct.zT", slab);
   mg::Shared& outS = mg::shared("sh.ct.out", std::max<size_t>((size_t)sh::maxStored(n) * n, 1) * 4);
-  const bool was16 = PAIR16;
-  PAIR16 = true;
-  sh::transpose(*t.zS, zT, n, C);
-  PAIR16 = was16;
+  {
+    ScopedSet<bool> pair16Guard(PAIR16, true);
+    sh::transpose(*t.zS, zT, n, C);
+  }
   size_t R = std::max<size_t>(1, std::min<size_t>(std::max(t.shardRows, 1), CHUNK / ((size_t)n * std::max(C, bins))));
   float* a = scratch<float>("disto.half", R * n * bins); float* b = scratch<float>("disto.halfT", R * n * bins);
   for (size_t r0 = 0; r0 < (size_t)t.shardRows; r0 += R) {
@@ -5475,35 +5478,37 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
   int blocks_ = 0; while (M.has("trunk.pairformerBlocks." + std::to_string(blocks_) + ".singleChannels")) ++blocks_;
   int mixer = 0; while (M.has("trunk.pairMixerBlocks." + std::to_string(mixer) + ".singleChannels")) ++mixer;
   if (!mixer) onSeam("trunk_in_single", t.single, (size_t)t.n * t.Cs);    // (Mol-1's is after its PairMixer, as the reference taps it)
-  PAIR16 = t.p16;                // (the pair's storage is bf16 for the whole fold: t.p16)
   // (...and a Hopper card, measured on a GH200 - AF3_ST_FORK=0/1 on any card)
   static const int stForkEnv = -1;
   // (on Hopper it forks only inside a captured pass - singleTrack's caller: an eager launch on the second stream cost the
   // diffusion 17 ms a fold there. Whole folds on a GH200, off / on: AlphaFold 3 337.6 / 335.7 ms at 261 tokens, 640.7 / 639.4 at
   // 512; Boltz-2 401.7 / 398.0 and 783.8 / 782.2; nothing below 200 tokens, where the pass is not captured)
-  ST_FORK = !sharded(t) && (stForkEnv >= 0 ? stForkEnv != 0 : (ccMajor() == 8 || ccMajor() == 12 || hopperKernels()));
+  const bool wantStFork = !sharded(t) && (stForkEnv >= 0 ? stForkEnv != 0 : (ccMajor() == 8 || ccMajor() == 12 || hopperKernels()));
   if (mixer) {
     // Mol-1: eight PairMixer blocks at the pair's width, then the pairformer at its own narrower one between two
     // bias-free adapters - the narrow pair a buffer of its own, the full pair rewritten from it after
-    if (sharded(t)) { fprintf(stderr, "Mol-1's split trunk has no several-GPU form yet\n"); lfExit(1); }
-    for (int k = 0; k < mixer; ++k)
-      pairformerBlockAt<T>(t.pair, t.single, t.pairMask, t.seqMask, t.n, t.C, t.Cs,
-                           "trunk.pairMixerBlocks." + std::to_string(k), t.swap, t.divide);
-    memReport("  trunk: PairMixer");
-    const int Cn = (int)M.meta("trunk.trunkPairChannels");
-    float* narrow = scratch<float>("trunk.narrowPair", (pairs * Cn * (t.p16 ? 2 : 4) + 3) / 4);
-    pairWidthLinear<T>(t.pair, narrow, t.p16, pairs, t.C, Cn, "trunk.trunkPairIn");
-    onSeam("trunk_in_pair", narrow, pairs * Cn);
-    onSeam("trunk_in_single", t.single, (size_t)t.n * t.Cs);
-    for (int k = 0; k < blocks_; ++k)
-      pairformerBlockAt<T>(narrow, t.single, t.pairMask, t.seqMask, t.n, Cn, t.Cs,
-                           "trunk.pairformerBlocks." + std::to_string(k), t.swap, t.divide);
-    // (the last block's single track may still be on the second stream: joined here, as the other models' is below)
-    if (tin90::LNH.want) tin90::lnhStandalone();
-    ST_FORK = false; singleTrackJoin();
-    onSeam("trunk_out_pair", narrow, pairs * Cn);
-    pairWidthLinear<T>(narrow, t.pair, t.p16, pairs, Cn, t.C, "trunk.trunkPairOut");
-    PAIR16 = false;
+    if (sharded(t)) lfFailJob("Mol-1's split trunk has no several-GPU form yet");
+    {
+      ScopedSet<bool> pair16Guard(PAIR16, t.p16);                // (the pair's storage is bf16 for the whole fold: t.p16)
+      ScopedSet<bool> stForkGuard(ST_FORK, wantStFork);
+      for (int k = 0; k < mixer; ++k)
+        pairformerBlockAt<T>(t.pair, t.single, t.pairMask, t.seqMask, t.n, t.C, t.Cs,
+                             "trunk.pairMixerBlocks." + std::to_string(k), t.swap, t.divide);
+      memReport("  trunk: PairMixer");
+      const int Cn = (int)M.meta("trunk.trunkPairChannels");
+      float* narrow = scratch<float>("trunk.narrowPair", (pairs * Cn * (t.p16 ? 2 : 4) + 3) / 4);
+      pairWidthLinear<T>(t.pair, narrow, t.p16, pairs, t.C, Cn, "trunk.trunkPairIn");
+      onSeam("trunk_in_pair", narrow, pairs * Cn);
+      onSeam("trunk_in_single", t.single, (size_t)t.n * t.Cs);
+      for (int k = 0; k < blocks_; ++k)
+        pairformerBlockAt<T>(narrow, t.single, t.pairMask, t.seqMask, t.n, Cn, t.Cs,
+                             "trunk.pairformerBlocks." + std::to_string(k), t.swap, t.divide);
+      // (the last block's single track may still be on the second stream: joined here, as the other models' is below)
+      if (tin90::LNH.want) tin90::lnhStandalone();
+      ST_FORK = false; singleTrackJoin();
+      onSeam("trunk_out_pair", narrow, pairs * Cn);
+      pairWidthLinear<T>(narrow, t.pair, t.p16, pairs, Cn, t.C, "trunk.trunkPairOut");
+    }
     memReport("  trunk: pairformer");
     // (given back only where a pass gives its stages' scratch back: a recycle pass may be a captured graph)
     if (tight) releaseScratch({ "trunk.narrowPair", "pw.", "tri.", "trib.", "grid.", "tr.", "st." });
@@ -5511,6 +5516,9 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
     onSeam("single", t.single, (size_t)t.n * t.Cs);
     return;
   }
+  {
+  ScopedSet<bool> pair16Guard(PAIR16, t.p16);                // (the pair's storage is bf16 for the whole fold: t.p16)
+  ScopedSet<bool> stForkGuard(ST_FORK, wantStFork);
   int k = 0;
   if constexpr (std::is_same_v<T, half>) {
     // Chai-1 reads the block input five times. Preserve it until singleTrack
@@ -5598,7 +5606,7 @@ void runTrunk(Trunk& t, const std::function<void(const char*, const float*, size
 #endif
   if (tin90::LNH.want) tin90::lnhStandalone();
   ST_FORK = false; singleTrackJoin();
-  PAIR16 = false;
+  }
   memReport("  trunk: pairformer");
   // ...and the pair track's own, before the next pass's template stack allocates beside it: held, they
   // put a recycle pass's peak at its embedding (17.71 against 12.88 GB at 1572 tokens)

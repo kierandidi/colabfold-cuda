@@ -293,7 +293,7 @@ static float tmFromTerms(const std::vector<double>& tm, int L, const std::vector
 // /dev/shm, for --warm: folding it loads what the real input's fold will need while that is exported
 static std::string writeWarmInput(int L, int N, int E, int T) {
   std::string dir = "/dev/shm/af2-warm-" + std::to_string(getpid()) + "-" + std::to_string(std::hash<std::thread::id>{}(std::this_thread::get_id()) % 1000000);
-  if (mkdir(dir.c_str(), 0755) && errno != EEXIST) { fprintf(stderr, "cannot make %s\n", dir.c_str()); lfExit(1); }
+  if (mkdir(dir.c_str(), 0755) && errno != EEXIST) lfFailJob("cannot make " + dir);
   FILE* bin = openOut(dir + "/model.bin", "wb");
   std::string idx; size_t offset = 0;
   auto put = [&](char kind, const std::string& name, size_t n, float fv, bool cycle = false) {
@@ -1144,6 +1144,11 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
 #if LF_AF2_OPM_ADA && defined(LF_FLASH90_LINKED)
   af2opm89::prepareModel();
 #endif
+  // Queued pass callbacks borrow the arrays above. Finish before those arrays leave scope.
+  struct PassGuard {
+    bool active;
+    ~PassGuard() { if (active) TAP().drainNoThrow(); }
+  } passGuard{tapPasses};
   for (bool again = true; again;) {
   again = false;
   for (int pass = 0; pass < passes; ++pass) {
@@ -1190,7 +1195,7 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
   }
   }
   double foldMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tf).count();
-  if (tapPasses) TAP().shrink((size_t)64 << 20);   // (every pass's line and files out before the fold says it is done)
+  if (tapPasses) { passGuard.active = false; TAP().shrink((size_t)64 << 20); }   // (every pass's line and files out before the fold says it is done)
   if (profile && !warm) trace.stop(30);
   if (embeddingsOnly && !warm) { release(); return 0; }
   if (warm) {
@@ -1291,7 +1296,7 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
       chainScores = ptm::reduceRows(rows.data(), L, chainLayout, nullptr);
     }
   }
-  if (RAW_CONFIDENCES) {
+  if (RAW_CONFIDENCES && out != "/dev/null") {
     if (AF2_TIGHT || paeLogits == nullptr) {
       fprintf(stderr, "--raw-confidences needs the PAE head's logits whole, which a card this short of room never holds\n");
       release();
@@ -1380,16 +1385,17 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
       if (asym[i] == asym[i - 1] && modelRi[i] == modelRi[i - 1] + 1 && carbon[i - 1] >= 0 && nitrogen[i] >= 0)
         links.push_back({(size_t)carbon[i - 1], (size_t)nitrogen[i]});
     try { writeCif(out, pos, bfactor.data(), atoms, links); }   // (a file it cannot write: named, and the job ends - #6)
+    catch (const JobFailure&) { throw; }
     catch (const std::exception& e) { lfFailJob(std::string("Error: ") + e.what()); }
   } else {
     pdbText = formatPdb();
     FILE* f = openOut(out, "w");
-    if (!f) { fprintf(stderr, "cannot write %s: %s\n", out.c_str(), strerror(errno)); return 1; }
     fwrite(pdbText.data(), 1, pdbText.size(), f);
     closeOut(f, out);
   }
   // (the last pass's pair as f32: the recycled copy where the pair itself is bf16)
-  if (writeConfidences(out, AF2_P16 ? prevPair : t.pair, L, mask37, aatype, asym, ri, firstAsym, plddt, pae, ptm, iptm, mean,
+  if (out != "/dev/null" &&
+      writeConfidences(out, AF2_P16 ? prevPair : t.pair, L, mask37, aatype, asym, ri, firstAsym, plddt, pae, ptm, iptm, mean,
                        chainScores, chainLayout)) { release(); return 1; }
   printf("mean pLDDT %.2f  pTM %.4f", mean, ptm);
   if (chains) printf("  ipTM %.4f", iptm);
@@ -1409,6 +1415,26 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
       fprintf(stderr, "Error: --relax failed: %s\n", e.what());
       release();
       return 1;
+    } catch (...) {
+      fprintf(stderr, "Error: --relax failed\n");
+      release();
+      return 1;
+    }
+    auto hasAtomRecord = [](const std::string& s) {
+      size_t pos = 0;
+      while (pos < s.size()) {
+        if (s.compare(pos, 6, "ATOM  ") == 0 || s.compare(pos, 6, "HETATM") == 0) return true;
+        size_t nl = s.find('\n', pos);
+        if (nl == std::string::npos) break;
+        pos = nl + 1;
+      }
+      return false;
+    };
+    if (!hasAtomRecord(relaxed)) {
+      fprintf(stderr, "Error: --relax produced an empty structure (no ATOM/HETATM records)%s%s\n",
+              summary.empty() ? "" : ": ", summary.c_str());
+      release();
+      return 1;
     }
     auto stripExt = [](const std::string& p) {
       std::string lo = p;
@@ -1417,9 +1443,9 @@ static int foldInput(const std::string& oracle, const std::string& out, int recy
       if (lo.size() > 4 && (lo.compare(lo.size() - 4, 4, ".pdb") == 0 || lo.compare(lo.size() - 4, 4, ".cif") == 0)) return p.substr(0, p.size() - 4);
       return p;
     };
-    const std::string stem = stripExt(out);
-    { FILE* rf = openOut(stem + "_relaxed.pdb", "w"); fwrite(relaxed.data(), 1, relaxed.size(), rf); closeOut(rf, stem + "_relaxed.pdb"); }
-    printf("relaxed: %s  -> %s_relaxed.pdb  (%.0f ms)\n", summary.c_str(), stem.c_str(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - r0).count());
+    const std::string outRelaxed = out == "/dev/null" ? out : stripExt(out) + "_relaxed.pdb";
+    { FILE* rf = openOut(outRelaxed, "w"); fwrite(relaxed.data(), 1, relaxed.size(), rf); closeOut(rf, outRelaxed); }
+    printf("relaxed: %s  -> %s  (%.0f ms)\n", summary.c_str(), outRelaxed.c_str(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - r0).count());
   }
   release();
   return 0;
@@ -1540,7 +1566,7 @@ static int foldMain(int argc, char** argv) {
     const double tolerance0 = TOLERANCE; const bool raw0 = RAW_CONFIDENCES, relax0 = RELAX, distogram0 = saveDistogram;
     serveJobs(serveDir, "af2", [&](const std::string& input, const std::vector<std::string>& flags) {
       DropoutOptions jobDropout{dropout.enabled};
-      std::string jobOut = "fold.pdb"; int jobRecycles = -1; TOLERANCE = tolerance0; RAW_CONFIDENCES = raw0; RELAX = relax0; saveDistogram = distogram0; FRAMES_DIR.clear();
+      std::string jobOut = "fold.pdb"; int jobRecycles = recycles; TOLERANCE = tolerance0; RAW_CONFIDENCES = raw0; RELAX = relax0; saveDistogram = distogram0; FRAMES_DIR.clear();
       for (auto& f : flags) {
         if (!f.compare(0, 6, "--out=")) jobOut = f.substr(6);
         else if (!f.compare(0, 11, "--recycles=")) { if (!lf::intFlag("--recycles", f.c_str() + 11, jobRecycles, 0, 1024)) return 1; }
@@ -1562,13 +1588,12 @@ static int foldMain(int argc, char** argv) {
       if (jobDropout.enabled && jobDropout.seed < 0) jobDropout.seed = dropout.seed;
       if (!FRAMES_DIR.empty() && !framesDirReady(FRAMES_DIR)) return 1;
       int seg = (int)M.segs.size();
-      int code = 1;
-      try {
+      int code = runServedJob([&] {
         { std::string err; if (!M.tryLoad(input, err)) lfFailJob(err); }   // (a job's input it cannot read: the job ends and the server stays up - #196 wired writeCif, not this load)
         loadChainNames(input);   // (the job's chain ids, which the output files name chains by: structure.h)
-        code = foldInput("", jobOut, jobRecycles, false, false, std::chrono::steady_clock::now(), jobDropout);
-      } catch (const JobFailure& e) { fprintf(stderr, "%s\n", e.what()); code = e.code; }
-      catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); code = 1; }
+        return foldInput("", jobOut, jobRecycles, false, false, std::chrono::steady_clock::now(), jobDropout);
+      });
+      TAP().drainNoThrow();
       CK(cudaStreamSynchronize(STREAM));
       if (code) {
         // Clear any pending device overflow before resetJobPvHacc forgets it.
