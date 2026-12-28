@@ -1291,16 +1291,14 @@ static int foldMain(int argc, char** argv) {
       }
       if (!FRAMES_DIR.empty() && !framesDirReady(FRAMES_DIR)) return 1;
       int seg = (int)M.segs.size();
-      int code = 1;
-      try {
+      int code = runServedJob([&] {
         { std::string err; if (!M.tryLoad(input, err)) lfFailJob(err); }   // (a job's input it cannot read: the job ends and the server stays up - #196 wired writeCif, not this load)
         loadChainNames(input);   // (the job's chain ids, which the output files name chains by: structure.h)
         size_t inputBytes = 0;
         for (size_t i = seg; i < M.segs.size(); ++i) inputBytes += M.segs[i].deviceBytes;
         const size_t limit = residentRoom > inputBytes ? residentRoom - inputBytes : 1;
-        code = foldInput(j, false, limit);
-      } catch (const JobFailure& e) { fprintf(stderr, "%s\n", e.what()); code = e.code; }
-      catch (const std::exception& e) { fprintf(stderr, "Error: %s\n", e.what()); code = 1; }
+        return foldInput(j, false, limit);
+      });
       CK(cudaStreamSynchronize(STREAM));
       if (code) {
         PAIR16 = false;

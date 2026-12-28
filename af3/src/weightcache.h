@@ -193,7 +193,7 @@ inline std::vector<std::string> weightCacheShards(const std::string& dir,
       int32_t h[5];
       if (rem < sizeof h || !reader.ensure(at, sizeof h)) { valid = false; break; }
       std::memcpy(h, reader.ptr(at), sizeof h);
-      valid = h[0] >= 0 && h[1] >= 0 && h[2] >= 0 && h[3] >= 0 &&
+      valid = h[0] >= 0 && h[1] >= 0 && h[2] >= 0 && h[3] >= 0 && h[4] >= 0 &&
               h[0] <= 65536 && h[1] <= 65536 && h[2] <= 256 && h[3] <= 128;
       if (!valid) break;
       const uint64_t hdrLen = 20ull + (uint64_t)h[0] + (uint64_t)h[1] + (uint64_t)h[2] + 4ull * (uint64_t)h[3];

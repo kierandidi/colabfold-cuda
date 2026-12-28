@@ -103,25 +103,32 @@ def _cif_atoms(path):
             line = raw.strip()
             if not line or line.startswith("#"):
                 continue
-            if line == "loop_":
+            low = line.lower()
+            if low == "loop_":
                 if in_loop and out:
                     break
                 in_loop = True
+                cols = []
+                continue
+            if low.startswith(("data_", "save_")) or low in ("stop_", "global_"):
+                if in_loop and out:
+                    break
+                in_loop = False
                 cols = []
                 continue
             if in_loop and line.startswith("_atom_site."):
                 cols.append(line[len("_atom_site."):])
                 continue
             if in_loop and cols:
-                if line.startswith(("_", "data_", "save_")):
+                if line.startswith("_"):
                     if out:
                         break
                     in_loop = False
                     cols = []
                     continue
                 toks = _cif_tokenize(line)
-                if len(toks) < len(cols):
-                    raise ValueError(f"truncated _atom_site row in {path} ({len(toks)} < {len(cols)} columns)")
+                if len(toks) != len(cols):
+                    raise ValueError(f"malformed _atom_site row in {path} ({len(toks)} != {len(cols)} columns)")
                 row = dict(zip(cols, toks))
                 if row.get("group_PDB") not in ("ATOM", "HETATM", None):
                     continue

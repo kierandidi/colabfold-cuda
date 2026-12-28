@@ -27,6 +27,24 @@ class ScoreKabschTests(unittest.TestCase):
         # (numpy's LinAlgError is a ValueError: without the message, the SVD failing on a NaN passes this too)
         with self.assertRaisesRegex(ValueError, "non-finite coordinates"):
             score.kabsch_rmsd(nan_pred, ref)
+        huge = score.np.array([[1e308, 0.0, 0.0], [1e308, 0.0, 0.0], [1e308, 1.0, 0.0]])
+        with self.assertRaisesRegex(ValueError, "non-finite coordinates"):
+            score.kabsch_rmsd(huge, ref)
+
+    def test_anisotropic_equal_diagonal_jacobi_rotation(self):
+        p = [[1e9, 0, 0], [-1e9, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 2], [0, 0, -2]]
+        q = [[1e9, 0, 0], [-1e9, 0, 0], [0, 0, 1], [0, 0, -1], [0, -2, 0], [0, 2, 0]]
+        if score.np is not None:
+            self.assertLess(score.kabsch_rmsd(p, q), 1e-12)
+        saved_np = score.np
+        try:
+            score.np = None
+            self.assertLess(score.kabsch_rmsd(p, q), 1e-12)
+            huge = [[1e308, 0.0, 0.0], [1e308, 0.0, 0.0], [1e308, 1.0, 0.0]]
+            with self.assertRaisesRegex(ValueError, "non-finite coordinates"):
+                score.kabsch_rmsd(huge, [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
+        finally:
+            score.np = saved_np
 
 
 if __name__ == "__main__":

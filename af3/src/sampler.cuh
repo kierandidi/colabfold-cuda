@@ -1131,6 +1131,10 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
       const int headSteps = unroll > 1 ? loopSteps % unroll + 2 * unroll : 0;   // (the rest is a multiple of unroll, >= unroll)
       auto buildLoop = [&](int stopAt, int bodySteps) -> cudaGraphExec_t {
       cudaGraph_t outer = nullptr;
+      struct GraphGuard {
+        cudaGraph_t& g;
+        ~GraphGuard() { if (g) (void)cudaGraphDestroy(g); }
+      } outerGuard{outer};
       CK(cudaGraphCreate(&outer, 0));
       cudaGraphConditionalHandle condH{};
       CK(cudaGraphConditionalHandleCreate(&condH, outer, 1, cudaGraphCondAssignDefault));
@@ -1168,6 +1172,7 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
       DT_PRE_ON = dfOpt->usePre && dfOpt->preG;
       pdlClearPack();
       CK(cudaStreamBeginCaptureToGraph(STREAM, bodyGraph, nullptr, nullptr, 0, cudaStreamCaptureModeThreadLocal));
+      try {
       for (int bodyStep = 0; bodyStep < bodySteps; ++bodyStep) {
       static const bool bridgeOn = true;
       const float4* bridgePartial = (bridgeOn && fuseStep && diffBndOn) ? dPartial : nullptr;
@@ -1215,22 +1220,35 @@ inline std::vector<float> sample(int steps, const std::vector<uint64_t>& seeds, 
             dX, dNoisy, dOut, dMask, dC, dStepTab, dLoopState, dLoopState + 1, stopAt, atoms, 0.f, condH);
       }
       }
+      } catch (...) {
+        cudaGraph_t ended = nullptr;
+        const cudaError_t rc = cudaStreamEndCapture(STREAM, &ended);
+        if (rc == cudaErrorStreamCaptureInvalidated || rc == cudaErrorStreamCaptureUnjoined) {
+          (void)cudaGetLastError();
+        } else if (rc != cudaSuccess) CK(rc);
+        throw;
+      }
       CK(cudaStreamEndCapture(STREAM, &bodyGraph));
       cudaGraphExec_t exec = nullptr;
       CK(cudaGraphInstantiate(&exec, outer, 0));
       CK(cudaGraphDestroy(outer));
+      outer = nullptr;
       return exec;
       };
       // (each step's last kernel sets the condition to "step index < stopAt": the head loop stops after headSteps steps and
       // leaves the index where the long loop takes over; within a long body only the last step can reach `steps`)
       cudaGraphExec_t headExec = nullptr;
+      struct HeadExecGuard {
+        cudaGraphExec_t& e;
+        ~HeadExecGuard() { if (e) (void)cudaGraphExecDestroy(e); }
+      } headExecGuard{headExec};
       if (headSteps) { headExec = buildLoop(1 + headSteps, 1); CK(cudaGraphLaunch(headExec, STREAM)); }
       dfOpt->graph = buildLoop(steps, unroll);
       dfOpt->graphInput = nullptr;
       CK(cudaGraphLaunch(dfOpt->graph, STREAM));
       std::vector<float> positions = download(dX, all3);
       // (freed here, with the stream idle: destroying it at the next fold's build made the host wait for the stream to drain)
-      if (headExec) CK(cudaGraphExecDestroy(headExec));
+      if (headExec) { CK(cudaGraphExecDestroy(headExec)); headExec = nullptr; }
       return positions;
     }
     // Fallback if precompute did not fit: finish step 1 and run steps 2..steps via normal loop.

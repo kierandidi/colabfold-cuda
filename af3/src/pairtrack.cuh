@@ -2083,6 +2083,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
             }
           }
 #endif
+          ScopedSet<const void*> wideT2E8Guard(toutw90::WIDE_T2_E8_PTR, nullptr);
           if (!tcIn && !tcWide && !in8 && !in90 && !inMx12 && !inAda && !triInGemm<CC, F8>(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
                                  pre, a8, b8, t2, n, np8, cs8, !outgoing, inputPlanes)) {
             const half* wt = triInTiles(Wh(pre + ".projection"), Wh(pre + ".gate"), Wh(pre + ".gatingLinear"), C, 16);
@@ -2292,6 +2293,7 @@ void triangle(float* pair, const float* mask, int n, int C, const std::string& p
                                               ab, bb, t2, n, np, cs, K, false))
               i8In = true;
 #endif
+          ScopedSet<const void*> wideT2E8Guard(toutw90::WIDE_T2_E8_PTR, nullptr);
           if (i8In) {} else
           if (!triInGemm<CC, __nv_bfloat16>(pair, mask, W(pre + ".leftNormInputScale"), W(pre + ".leftNormInputOffset"),
                                            pre, ab, bb, t2, n, np, cs, false, products)) {

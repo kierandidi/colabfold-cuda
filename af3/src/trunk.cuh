@@ -3675,7 +3675,8 @@ void msaBlock(Trunk& t, int k, bool last) {
   // Preserve the outer product's input and normalization path. In
   // update-first models the last outer product still reads the update.
   if (!last || updateFirst) {
-    MSA_OT_PRE = (t.Cm == 64 && !sharded(t)) ? B + ".msaTransition" : std::string(); MSA_OT_DONE = false;
+    ScopedSet<std::string> msaOtPreGuard(MSA_OT_PRE, (t.Cm == 64 && !sharded(t)) ? B + ".msaTransition" : std::string());
+    ScopedSet<bool> msaOtDoneGuard(MSA_OT_DONE, false);
     msaAttention<T>(t, B + ".msaAttention1", "", lnAtt); stage("msa.attention");
     MSA_OT_PRE.clear();
     if (!MSA_OT_DONE)

@@ -1741,12 +1741,14 @@ struct Model {
     struct CopyUpCleanup {
       char** stage; cudaEvent_t* ev; cudaStream_t& st; bool& synced; int nb;
       ~CopyUpCleanup() {
+        const int savedErrno = errno;
         if (st && !synced) cudaStreamSynchronize(st);
         for (int b = 0; b < nb; ++b) {
           if (stage[b]) lfFreeHost(stage[b]);
           if (ev[b]) cudaEventDestroy(ev[b]);
         }
         if (st) cudaStreamDestroy(st);
+        errno = savedErrno;
       }
     } cleanup{stage, ev, st, synced, NB};
     if (cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) != cudaSuccess) return false;
@@ -1757,13 +1759,13 @@ struct Model {
     const char* src = (const char*)s.data; char* dst = (char*)s.device;     // (src: only if already mapped)
     // (the readers take the file's number, not the segment: a [=] of a reference copies all it refers to, its runs too, for
     // every piece - while another thread may be adding to it)
-    const int fd = s.fd; std::atomic<bool> readOk{true};
+    const int fd = s.fd; std::atomic<bool> readOk{true}; std::atomic<int> readErr{0};
     size_t run = 0;
     for (size_t off = 0, i = 0; off < s.bytes; off += CH, ++i) {
       int b = (int)(i % NB);
       if (i >= (size_t)NB && cudaEventSynchronize(ev[b]) != cudaSuccess) return false;
       size_t n = std::min(CH, s.bytes - off), per = (n + THREADS - 1) / THREADS;
-      auto readPart = [src, fd, base = stage[b], off, per, n, &readOk](int t) noexcept {
+      auto readPart = [src, fd, base = stage[b], off, per, n, &readOk, &readErr](int t) noexcept {
         const size_t lo = t * per;
         if (lo >= n) return;
         const size_t len = std::min(per, n - lo);
@@ -1771,7 +1773,7 @@ struct Model {
         for (size_t got = 0; got < len;) {
           ssize_t r = pread(fd, base + lo + got, len - got, (off_t)(off + lo + got));
           if (r < 0 && errno == EINTR) continue;
-          if (r <= 0) { readOk = false; return; }
+          if (r <= 0) { int e = r < 0 ? errno : EIO; int z = 0; readErr.compare_exchange_strong(z, e); readOk = false; return; }
           got += (size_t)r;
         }
       };
@@ -1785,7 +1787,7 @@ struct Model {
       readPart(0);
       for (; next < THREADS; ++next) readPart(next);
       for (auto& th : readers) if (th.joinable()) th.join();
-      if (!readOk) return false;
+      if (!readOk) { if (int e = readErr.load()) errno = e; return false; }
       // every run's part inside this piece, to where it lands
       while (run < s.runs.size() && s.runs[run].src + s.runs[run].bytes <= off) ++run;
       for (size_t k = run; k < s.runs.size() && s.runs[k].src < off + n; ++k) {
@@ -1814,9 +1816,13 @@ struct Model {
     Segment& s = segs[e.seg];
     if (!s.device) {
       DevAllocGuard guard(s.device);
-      if (devMalloc(&s.device, std::max<size_t>(s.deviceBytes, 4)) != cudaSuccess || !copyUp(s)) {
+      const cudaError_t allocErr = devMalloc(&s.device, std::max<size_t>(s.deviceBytes, 4));
+      if (allocErr != cudaSuccess || !copyUp(s)) {
+        const int err = errno;
+        const cudaError_t lastErr = cudaGetLastError();
+        const cudaError_t cerr = allocErr != cudaSuccess ? allocErr : lastErr;
         lfFailJob("cannot put a model.bin (" + std::to_string(s.bytes) + " bytes) on the device: " +
-                  cudaGetErrorString(cudaGetLastError()) + " (errno " + strerror(errno) + ")");
+                  cudaGetErrorString(cerr) + " (errno " + strerror(err) + ")");
       }
       guard.armed = false;
     }
@@ -1892,9 +1898,13 @@ struct Model {
     Segment& s = segs[e.seg];
     if (!s.device) {
       DevAllocGuard guard(s.device);
-      if (devMalloc(&s.device, std::max<size_t>(s.deviceBytes, 4)) != cudaSuccess || !copyUp(s)) {
+      const cudaError_t allocErr = devMalloc(&s.device, std::max<size_t>(s.deviceBytes, 4));
+      if (allocErr != cudaSuccess || !copyUp(s)) {
+        const int err = errno;
+        const cudaError_t lastErr = cudaGetLastError();
+        const cudaError_t cerr = allocErr != cudaSuccess ? allocErr : lastErr;
         lfFailJob("cannot put a model.bin (" + std::to_string(s.bytes) + " bytes) on the device: " +
-                  cudaGetErrorString(cudaGetLastError()) + " (errno " + strerror(errno) + ")");
+                  cudaGetErrorString(cerr) + " (errno " + strerror(err) + ")");
       }
       guard.armed = false;
     }

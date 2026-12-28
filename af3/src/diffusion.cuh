@@ -8347,11 +8347,8 @@ inline float* denoiseStep(DiffusionFold& f, const float* positionsNoisy, float n
 #endif
   if (!f.graph || positionsNoisy != f.graphInput || NS != f.graphNs) {     // (a batch of another size: its own graph)
     if (f.graph) { CK(cudaGraphExecDestroy(f.graph)); f.graph = nullptr; }
-    cudaGraph_t g;
     pdlClearPack();
-    CK(cudaStreamBeginCapture(STREAM, cudaStreamCaptureModeThreadLocal));
-    denoiseCore(f, positionsNoisy, noiseLevel);
-    CK(cudaStreamEndCapture(STREAM, &g));
+    cudaGraph_t g = lfCaptureJobGraph(STREAM, [&] { denoiseCore(f, positionsNoisy, noiseLevel); });
     CK(cudaGraphInstantiate(&f.graph, g, 0));
     CK(cudaGraphDestroy(g));
     f.graphInput = positionsNoisy; f.graphNs = NS;
