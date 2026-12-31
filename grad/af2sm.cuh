@@ -742,7 +742,8 @@ inline void smBackward(StructureModule& m, SmRun& r, const real* mask, const Res
     if (m.stopRotGradient) zeroRotationK<<<blocks((size_t)L * 12), 256, 0, STREAM>>>(drig, L);
   }
   // (the identity rigid at the start has no parameters: drig ends here)
-  softplusScaleBwdK<<<blocks(m.H, 32), 32, 0, STREAM>>>(m.pointWeights.w, dw, m.pointWeights.g, m.H, sqrt((real)1 / (m.Pq * (real)4.5)));
+  if (m.pointWeights.g)
+    softplusScaleBwdK<<<blocks(m.H, 32), 32, 0, STREAM>>>(m.pointWeights.w, dw, m.pointWeights.g, m.H, sqrt((real)1 / (m.Pq * (real)4.5)));
   m.b2d.backward(r.act2d, db2d, dact2d, pairs, true);
   if (dpair) lnBackward(m.pairLn, r.lp, dact2d, dpair, pairs, true);
   else { real* t = ARENA.get(pairs * m.C2); lnBackward(m.pairLn, r.lp, dact2d, t, pairs, false); }
